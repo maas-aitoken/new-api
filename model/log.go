@@ -1001,11 +1001,12 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		return stat, err
 	}
 	// A log database that cannot read logs.other reports the charged amount as the list price.
-	listQuota := "quota"
+	// Qualified, or ClickHouse reads quota in list_quota as the quota alias.
+	listQuota := "logs.quota"
 	if _, _, _, listQuotaDelta, ok := logOtherUsageExprs("logs.other"); ok {
-		listQuota = "quota + " + listQuotaDelta
+		listQuota = "logs.quota + " + listQuotaDelta
 	}
-	tx = tx.Select("COALESCE(sum(quota), 0) quota, COALESCE(sum(" + listQuota + "), 0) list_quota")
+	tx = tx.Select("COALESCE(sum(logs.quota), 0) quota, COALESCE(sum(" + listQuota + "), 0) list_quota")
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery, err := newStatQuery()
