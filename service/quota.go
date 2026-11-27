@@ -527,6 +527,9 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 				return result, err
 			}
 			relayInfo.SubscriptionPostDelta += delta
+			if delta > 0 {
+				RaiseQuotaTierAfterCharge(relayInfo.UserId)
+			}
 		}
 	default:
 		// Wallet

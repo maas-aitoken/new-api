@@ -53,7 +53,7 @@ func TestIncreaseUserSubscriptionQuota(t *testing.T) {
 				"keeps original group for expiry": testQuotaIncreaseKeepsOriginalGroupForExpiry,
 				"assigns the lowest tier":         testQuotaTierAssignsLowestTier,
 				"does not assign legacy users":    testQuotaTierSkipsLegacyUser,
-				"serves only auto past the quota": testQuotaTierServesOnlyAutoPastQuota,
+				"raises a used-up tier":           testQuotaTierRaisesUsedUpTier,
 				"admin changes the plan in place": testAdminChangesSubscriptionPlanInPlace,
 				"usage alert once per crossing":   testSubscriptionUsageAlertOncePerCrossing,
 			} {
@@ -70,7 +70,7 @@ func TestIncreaseUserSubscriptionQuota(t *testing.T) {
 
 func seedQuotaIncreaseUser(t *testing.T, username string) User {
 	t.Helper()
-	user := User{Username: username, Password: "unused-password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", QuotaTierAutoAssign: true}
+	user := User{Username: username, Password: "unused-password-hash", AffCode: "aff-" + username, Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", QuotaTierAutoAssign: true}
 	require.NoError(t, DB.Create(&user).Error)
 	return user
 }
@@ -247,7 +247,7 @@ func testQuotaTierAssignsLowestTier(t *testing.T) {
 	has, err = EnsureUserQuotaTier(user.Id)
 	require.NoError(t, err)
 	assert.False(t, has)
-	_, err = PreConsumeUserSubscription("tier-off", user.Id, "m", 0, 10, false)
+	_, err = PreConsumeUserSubscription("tier-off", user.Id, "m", 0, 10)
 	require.EqualError(t, err, "no active subscription")
 	operation_setting.SetQuotaTierEnabled(true)
 	active, err := GetAllActiveUserSubscriptions(user.Id)
@@ -267,10 +267,12 @@ func testQuotaTierSkipsLegacyUser(t *testing.T) {
 	assert.Empty(t, activeQuotaIncreaseSubs(t, user.Id))
 }
 
-func testQuotaTierServesOnlyAutoPastQuota(t *testing.T) {
+func testQuotaTierRaisesUsedUpTier(t *testing.T) {
 	user := seedQuotaIncreaseUser(t, "quota-tier-heavy-user")
-	seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v1", TotalAmount: 100, QuotaResetPeriod: SubscriptionResetMonthly}, true)
-	seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v2", TotalAmount: 300, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	v1 := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v1", TotalAmount: 100, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "retired", TotalAmount: 200, QuotaResetPeriod: SubscriptionResetMonthly}, false)
+	v2 := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v2", TotalAmount: 300, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	v3 := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v3", TotalAmount: 1000, QuotaResetPeriod: SubscriptionResetMonthly}, true)
 	_, err := EnsureUserQuotaTier(user.Id)
 	require.NoError(t, err)
 	sub := activeQuotaIncreaseSubs(t, user.Id)[0]
@@ -280,49 +282,73 @@ func testQuotaTierServesOnlyAutoPastQuota(t *testing.T) {
 		require.NoError(t, DB.First(&row, sub.Id).Error)
 		return row.AmountUsed
 	}
+	usedUp := func() []int {
+		ids, err := UsedUpQuotaTierUsers()
+		require.NoError(t, err)
+		return ids
+	}
 
-	res, err := PreConsumeUserSubscription("cross", user.Id, "m", 0, 50, false)
+	// Past the quota every request keeps billing the tier, and refunds stay exact.
+	res, err := PreConsumeUserSubscription("cross", user.Id, "m", 0, 50)
 	require.NoError(t, err)
 	assert.Equal(t, sub.Id, res.UserSubscriptionId)
 	require.NoError(t, PostConsumeUserSubscriptionDelta(sub.Id, 30))
 	assert.EqualValues(t, 175, used())
-
-	// Used up: only "auto" requests run, and refunds stay exact.
-	exhausted, err := UserQuotaTierExhausted(user.Id)
-	require.NoError(t, err)
-	assert.True(t, exhausted)
-	_, err = PreConsumeUserSubscription("fixed-model", user.Id, "m", 0, 10, false)
-	require.ErrorIs(t, err, ErrSubscriptionTierExhausted)
-	res, err = PreConsumeUserSubscription("auto", user.Id, "m", 0, 20, true)
+	res, err = PreConsumeUserSubscription("past-quota", user.Id, "m", 0, 20)
 	require.NoError(t, err)
 	assert.Equal(t, sub.Id, res.UserSubscriptionId)
 	assert.EqualValues(t, 195, used())
-	require.NoError(t, RefundSubscriptionPreConsume("auto"))
+	require.NoError(t, RefundSubscriptionPreConsume("past-quota"))
 	assert.EqualValues(t, 175, used())
 
-	// 175 of 100 becomes 175 of 300.
-	_, _, err = IncreaseUserSubscriptionQuota(user.Id)
+	// Quota due for a reset is last period's, and a user with quota left is not raised.
+	other := seedQuotaIncreaseUser(t, "quota-tier-due-reset")
+	require.NoError(t, DB.Create(&UserSubscription{UserId: other.Id, PlanId: v1.Id, AmountTotal: 100, AmountUsed: 150, Status: "active",
+		StartTime: GetDBTimestamp() - 3600, EndTime: GetDBTimestamp() + 86400, NextResetTime: GetDBTimestamp() - 60, Source: SubscriptionSourceQuotaTier}).Error)
+	assert.Equal(t, []int{user.Id}, usedUp())
+	raise, err := AutoIncreaseUserSubscriptionQuota(other.Id)
 	require.NoError(t, err)
-	assert.EqualValues(t, 175, used())
-	exhausted, err = UserQuotaTierExhausted(user.Id)
-	require.NoError(t, err)
-	assert.False(t, exhausted)
-	_, err = PreConsumeUserSubscription("after-increase", user.Id, "m", 0, 50, false)
-	require.NoError(t, err)
-	assert.EqualValues(t, 225, used())
+	assert.Nil(t, raise)
 
-	// Off: the hard limit applies again.
+	// 175 of 100 moves straight to the smallest tier above 175, in place.
+	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, raise)
+	assert.Equal(t, v2.Id, raise.Plan.Id)
+	assert.EqualValues(t, 100, raise.PreviousTotal)
+	assert.Equal(t, sub.Id, raise.SubscriptionId)
+	assert.EqualValues(t, 175, raise.AmountUsed)
+	subs := activeQuotaIncreaseSubs(t, user.Id)
+	require.Len(t, subs, 1)
+	assert.EqualValues(t, 300, subs[0].AmountTotal)
+	assert.EqualValues(t, 175, subs[0].AmountUsed)
+	assert.Empty(t, usedUp())
+	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	assert.Nil(t, raise)
+
+	// No tier covers 5000: the largest one, and nothing more after that.
+	require.NoError(t, DB.Model(&sub).Update("amount_used", 5000).Error)
+	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, raise)
+	assert.Equal(t, v3.Id, raise.Plan.Id)
+	assert.EqualValues(t, 300, raise.PreviousTotal)
+	assert.Equal(t, []int{user.Id}, usedUp())
+	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	assert.Nil(t, raise)
+
+	// Off: the hard limit applies again and nothing is raised.
 	operation_setting.SetQuotaTierEnabled(false)
-	exhausted, err = UserQuotaTierExhausted(user.Id)
-	require.NoError(t, err)
-	assert.False(t, exhausted)
+	assert.Empty(t, usedUp())
 	legacy := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "bought", TotalAmount: 1000, QuotaResetPeriod: SubscriptionResetMonthly}, false)
 	_, err = AdminBindSubscription(user.Id, legacy.Id, "")
 	require.NoError(t, err)
 	bought := activeQuotaIncreaseSubs(t, user.Id)[1]
 	require.Equal(t, legacy.Id, bought.PlanId)
 	require.NoError(t, DB.Model(&bought).Update("amount_used", 995).Error)
-	_, err = PreConsumeUserSubscription("legacy", user.Id, "m", 0, 50, true)
+	_, err = PreConsumeUserSubscription("legacy", user.Id, "m", 0, 50)
 	require.EqualError(t, err, "subscription quota insufficient, need=50")
 	require.Error(t, PostConsumeUserSubscriptionDelta(bought.Id, 10))
 }

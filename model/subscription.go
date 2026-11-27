@@ -1415,8 +1415,8 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 }
 
 // PreConsumeUserSubscription pre-consumes from any active subscription total quota.
-// autoRouted requests still run once quota tiers are used up.
-func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64, autoRouted bool) (*SubscriptionPreConsumeResult, error) {
+// Quota tiers never refuse: a used-up tier keeps billing until it is raised.
+func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64) (*SubscriptionPreConsumeResult, error) {
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
 	}
@@ -1462,7 +1462,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			return errors.New("no active subscription")
 		}
 		// The first subscription covering the amount bills it. With tiers, else one with
-		// quota left, else the first one for "auto" requests.
+		// quota left, else the first one.
 		tiers := operation_setting.IsQuotaTierEnabled()
 		var chosen, crossing *UserSubscription
 		for i := range subs {
@@ -1484,11 +1484,8 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 		}
 		if chosen == nil && tiers {
 			chosen = crossing
-			if chosen == nil && autoRouted {
-				chosen = &subs[0]
-			}
 			if chosen == nil {
-				return ErrSubscriptionTierExhausted
+				chosen = &subs[0]
 			}
 		}
 		if chosen == nil {
@@ -1664,7 +1661,7 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 			return err
 		}
 		newUsed := max(sub.AmountUsed+delta, 0)
-		// Quota tiers may pass the quota: smart routing keeps billing.
+		// Quota tiers may pass the quota until the tier is raised.
 		if sub.AmountTotal > 0 && newUsed > sub.AmountTotal && !operation_setting.IsQuotaTierEnabled() {
 			return fmt.Errorf("subscription used exceeds total, used=%d total=%d", newUsed, sub.AmountTotal)
 		}
