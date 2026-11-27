@@ -169,7 +169,7 @@ jev 的回答分三种：
 思考强度按顺序定：
 
 1. 按难度从 `difficulty_efforts` 取档位，难度超出档位表的用最后一档。
-2. 沿用上一次的模型时（同任务延续，即 `task_change < continuation_task_change`；或上面的 `unknown` 情形），上一次的档位更高就取上一次的。
+2. 沿用上一次的模型时（同任务延续，即 `task_change < continuation_task_change`；或上面的 `unknown` 情形），只有同任务延续且 `larger_model_benefit` 明确低于 `upgrade_benefit` 时允许采用本轮难度给出的较低档位；否则上一次的档位更高就取上一次的。同任务延续只延续出自正确分类的模型：上一次 jev 失败、判断不合法或任务类型是 `unknown`，模型是兜底来的（且不是从更早一次正确分类沿用下来的），本次分类出二级类时不看 `task_change`，按本次的榜单重新选；本次仍没有分类时照旧沿用。
 3. `larger_model_benefit` ≥ `upgrade_benefit` 时提升一档，到 `max` 为止：沿用上一次的模型时比上一次的档位高一档，第 2 步的档位已经到了就不再加；没有沿用时比第 1 步的档位高一档。
 
 提升按上一次算：本轮难度给的档位已经比上一次高，就算已经提升过了，不再多加一档。用户连续几轮都不满意时，每一轮都比上一轮高一档。`ResolveVariant` 解析思考强度变体时，档位不在档位表里也探测 `-medium` 后缀。“可用”的含义见第 7.3 节。
@@ -356,7 +356,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 
 日志写在日志库里（`LOG_SQL_DSN` 为空时与主库同库），由异步 writer 批量写入，不在请求路径上：队列写满时丢弃并计数，不会拖慢选路；写入失败只记日志。队列容量、每批条数、最长等待毫秒数、清理时每块删除的行数用 `AUTO_ROUTE_LOG_BUFFER_SIZE`（默认 4096）、`AUTO_ROUTE_LOG_BATCH_SIZE`（200）、`AUTO_ROUTE_LOG_FLUSH_MS`（2000）、`AUTO_ROUTE_LOG_CLEANUP_CHUNK`（1000）调整，范围见 `.env.example`。每行的完整过程（`detail`）不超过 32KB，超出时依次去掉比较候选带、整个路由结果。
 
-保留期是 `autorouter_setting.route_log_retention_days`（默认 7，范围 1-365）。非 ClickHouse 日志库由系统任务 `auto_route_log_cleanup` 每小时分块删除过期行；ClickHouse 日志库靠建表 TTL（`LOG_SQL_CLICKHOUSE_TTL_DAYS`）过期，不走这个任务，也不受保留天数影响。
+保留期是 `autorouter_setting.route_log_retention_days`（默认 7，范围 1-365）。非 ClickHouse 日志库由系统任务 `auto_route_log_cleanup` 每小时分块删除过期行；ClickHouse 日志库通过表 TTL 控制过期，应用建表和启动迁移不会创建、修改或删除 TTL，数据库优化与代码发版可独立进行；这里不走这个清理任务，也不受保留天数影响。
 
 读取接口：`GET /api/auto-route-logs/`（分页，按请求 id、用户、模型、结果、判断来源、任务类型和时间筛选，列表不带 `detail`）和 `GET /api/auto-route-logs/:request_id`（单条，带解码后的 `detail`；没有这条日志时 `data` 为 `null`，不是错误）。都需要管理员，访问令牌需要 `log:read`。
 

@@ -94,6 +94,16 @@ notify.quota_auto_increased_leader: "【Maas平台額度自動提升通知】您
 notify.quota_unlimited: "不限"
 notify.quota_usage_alert: "【Maas平台額度使用提醒】您目前額度已使用超過{{.Percent}}%：已使用 {{.Used}}，總額度 {{.Total}}，剩餘 {{.Remaining}}。超出額度後仍可正常使用"
 
+# Resource pool water level notices sent to the WeCom group bot
+resource_pool.alert_header: "【資源池水位告警】{{.Site}} {{.Time}}"
+resource_pool.alert_exceeded: "[告警] {{.Target}} 水位 {{.Level}}%，已達到閾值 {{.Threshold}}%"
+resource_pool.alert_recovered: "[恢復] {{.Target}} 水位 {{.Level}}%，已回落到閾值 {{.Threshold}}% 以下"
+resource_pool.alert_target_source: "{{.Provider}} 渠道 {{.Name}}"
+resource_pool.alert_target_group: "{{.Provider}} 分組 {{.Name}}"
+resource_pool.alert_target_pool: "{{.Provider}} 整體"
+resource_pool.alert_target_window: "{{.Provider}} 渠道 {{.Name}}（7 天視窗平均）"
+resource_pool.alert_test: "【資源池水位告警】{{.Site}} 測試訊息：Webhook 設定可用。"
+
 # Channel notices sent to administrators who receive them and to model update watchers
 channel.notify_disabled_subject: "管道「{{.Name}}」（#{{.Id}}）已被停用"
 channel.notify_disabled_content: "管道「{{.Name}}」（#{{.Id}}）已被停用，原因：{{.Reason}}"

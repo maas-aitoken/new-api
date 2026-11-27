@@ -187,7 +187,7 @@ func TestIselfLogsAreListedForTheirApplicant(t *testing.T) {
 			}))
 			assert.Equal(t, tt.ids, requestIDs(exported))
 
-			stat, err := SumUsedQuota(LogTypeConsume, now-1, now+1, "", "", tt.userID, tt.iselfOnly, "", 0, "", false, false, nil)
+			stat, err := SumUsedQuota(LogTypeConsume, now-1, now+1, "", "", tt.userID, tt.iselfOnly, "", 0, "", false, false, nil, "")
 			require.NoError(t, err)
 			assert.Equal(t, tt.quota, stat.Quota)
 		}
@@ -215,7 +215,7 @@ func TestIselfLogsAreListedForTheirApplicant(t *testing.T) {
 				if filter.Username == "" {
 					return
 				}
-				stat, err := SumUsedQuota(LogTypeConsume, now-1, now+1, "", filter.Username, 0, false, "", 0, "", false, false, nil)
+				stat, err := SumUsedQuota(LogTypeConsume, now-1, now+1, "", filter.Username, 0, false, "", 0, "", false, false, nil, "")
 				require.NoError(t, err)
 				sum := 0
 				for _, log := range logs {
