@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -142,8 +143,78 @@ func TestGetIselfUsageAnalyticsCacheTokens(t *testing.T) {
 	}, rows)
 }
 
-// iSelf requests are recorded under the forwarding account "gateway".
+// A swapped log names its applicant by username, or by an email prefix that SSO
+// cut to 16 characters for the username; both formats merge per account.
+func TestIselfUsageMergesBothLogFormatsPerApplicant(t *testing.T) {
+	resetUsageAnalyticsState(t)
+	require.NoError(t, DB.Create(&[]User{
+		{Id: 31, Username: "alice", Password: "password-a", AffCode: "aff-merge-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
+		{Id: 32, Username: "averyveryverylon", Password: "password-l", AffCode: "aff-merge-l", Email: "averyveryverylongname@example.com", Status: common.UserStatusEnabled},
+	}).Error)
+	consume := func(username, iselfEmail string, createdAt int64, quota int) Log {
+		return Log{UserId: 30, Username: username, IselfEmail: iselfEmail, ModelName: "model-a", Type: LogTypeConsume,
+			CreatedAt: createdAt, Quota: quota, PromptTokens: quota, CompletionTokens: 1}
+	}
+	require.NoError(t, LOG_DB.Create(&[]Log{
+		consume("gateway", "alice@example.com", 1000, 100),
+		consume("alice", "gateway", 1100, 50),
+		consume("gateway", "averyveryverylongname@example.com", 1200, 10),
+		consume("averyveryverylongname", "gateway", 1300, 20),
+		// No account matches this applicant, so it keeps the recorded prefix.
+		consume("nobody", "gateway", 1400, 5),
+	}).Error)
+	alice := IselfUsageRow{Email: "alice@example.com", Source: "iself", ModelName: "model-a", RequestCount: 2, Quota: 150,
+		InputTokens: 150, CompletionTokens: 2, TokenUsed: 152, LastCalledAt: 1100}
+	long := IselfUsageRow{Email: "averyveryverylongname@example.com", Source: "iself", ModelName: "model-a", RequestCount: 2, Quota: 30,
+		InputTokens: 30, CompletionTokens: 2, TokenUsed: 32, LastCalledAt: 1300}
+	nobody := IselfUsageRow{Email: "nobody", Source: "iself", ModelName: "model-a", RequestCount: 1, Quota: 5,
+		InputTokens: 5, CompletionTokens: 1, TokenUsed: 6, LastCalledAt: 1400}
+
+	for _, tt := range []struct {
+		name   string
+		params IselfUsageParams
+		rows   []IselfUsageRow
+	}{
+		{"all", IselfUsageParams{}, []IselfUsageRow{alice, long, nobody}},
+		{"forwarding account", IselfUsageParams{Username: "gateway"}, []IselfUsageRow{alice, long, nobody}},
+		{"applicant is no forwarding account", IselfUsageParams{Username: "alice"}, []IselfUsageRow{}},
+		{"self", IselfUsageParams{UserID: 31}, []IselfUsageRow{alice}},
+		{"self with a cut username", IselfUsageParams{UserID: 32}, []IselfUsageRow{long}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := tt.params
+			params.Start, params.End = 1000, 2000
+			rows, err := GetIselfUsageAnalytics(params)
+			require.NoError(t, err)
+			assert.Equal(t, tt.rows, rows)
+		})
+	}
+}
+
+// Every result is the same whether the iSelf logs are legacy, swapped or both.
 func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
+	for _, format := range []struct {
+		name string
+		swap func(i int) bool
+	}{
+		{"legacy logs", func(int) bool { return false }},
+		{"swapped logs", func(int) bool { return true }},
+		{"mixed logs", func(i int) bool { return i%2 == 1 }},
+	} {
+		t.Run(format.name, func(t *testing.T) { testIselfUsageAttribution(t, format.swap) })
+	}
+}
+
+// swappedIselfLog writes a legacy iSelf log the way relay logs are written now.
+func swappedIselfLog(log Log) Log {
+	if email := strings.TrimSpace(log.IselfEmail); email != "" {
+		log.Username, log.IselfEmail = iselfLogNames(log.Username, email)
+	}
+	return log
+}
+
+// iSelf requests are recorded under the forwarding account "gateway".
+func testIselfUsageAttribution(t *testing.T, swap func(i int) bool) {
 	resetUsageAnalyticsState(t)
 	const hour = int64(108000)
 	users := []User{
@@ -187,6 +258,9 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 		{UserId: 10, Username: "gateway", IselfEmail: "alice@example.com", ModelName: "gpt-a", Type: LogTypeError, CreatedAt: hour + 60, Quota: 999},
 	}
 	for i := range logs {
+		if swap(i) {
+			logs[i] = swappedIselfLog(logs[i])
+		}
 		require.NoError(t, LOG_DB.Create(&logs[i]).Error)
 	}
 	start, end := hour, hour+3599

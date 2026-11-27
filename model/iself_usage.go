@@ -1,7 +1,9 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
+	"net/mail"
 	"slices"
 	"strings"
 	"sync"
@@ -10,6 +12,41 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
+
+// iSelf logs come in two formats. A legacy log keeps the forwarding account in
+// username and the email in iself_email; a swapped log keeps the email prefix
+// in username and the forwarding username in iself_email.
+const (
+	iselfColumn      = "TRIM(COALESCE(logs.iself_email, ''))"
+	iselfLogCond     = iselfColumn + " <> ''"
+	iselfLegacyCond  = iselfColumn + " LIKE '%@%'"
+	iselfSwappedCond = "(" + iselfColumn + " <> '' AND " + iselfColumn + " NOT LIKE '%@%')"
+	// iselfApplicantExpr is the email (legacy) or username (swapped) of the
+	// person an iSelf log was made for, and '' on other logs.
+	iselfApplicantExpr = "CASE WHEN " + iselfLegacyCond + " THEN LOWER(" + iselfColumn + ") WHEN " + iselfLogCond +
+		" THEN logs.username ELSE '' END"
+	// iselfForwarderExpr is the username of the account that recorded a log.
+	iselfForwarderExpr = "CASE WHEN " + iselfSwappedCond + " THEN " + iselfColumn + " ELSE logs.username END"
+)
+
+// IsIselfEmail reports whether a header value is a bare email address.
+func IsIselfEmail(value string) bool {
+	address, err := mail.ParseAddress(value)
+	return err == nil && address.Address == value
+}
+
+// iselfLogNames returns the username and iself_email a relay log stores.
+func iselfLogNames(forwarder, email string) (username, iselfEmail string) {
+	if !IsIselfEmail(email) {
+		return forwarder, ""
+	}
+	if forwarder == "" {
+		// Without a forwarding account only the legacy format keeps the email.
+		return "", email
+	}
+	prefix, _, _ := strings.Cut(strings.ToLower(email), "@")
+	return prefix, forwarder
+}
 
 // IselfUsageRow groups consumption by recorded email, not forwarding account.
 type IselfUsageRow struct {
@@ -71,17 +108,26 @@ func GetIselfUsageAnalytics(params IselfUsageParams) ([]IselfUsageRow, error) {
 	if !logsHaveIselfEmail() {
 		return rows, nil
 	}
-	var email string
+	query := LOG_DB.Table("logs").
+		Where("logs.type = ?", LogTypeConsume).
+		Where("logs.created_at >= ? AND logs.created_at <= ?", params.Start, params.End).
+		Where(iselfLogCond)
 	if params.UserID > 0 {
-		boundEmail, err := GetUserEmail(params.UserID)
+		keys, err := iselfKeysOf(params.UserID)
 		if err != nil {
 			return nil, err
 		}
-		email = NormalizeEmail(boundEmail)
-		// An unbound email must never turn into an unfiltered log query.
-		if email == "" {
+		// A user without keys must never turn into an unfiltered log query.
+		condition, args := keys.condition()
+		if len(args) == 0 {
 			return rows, nil
 		}
+		query = query.Where(condition, args...)
+	} else if username := strings.TrimSpace(params.Username); username != "" {
+		query = query.Where(iselfForwarderExpr+" = ?", username)
+	}
+	if modelName := strings.TrimSpace(params.ModelName); modelName != "" {
+		query = query.Where("logs.model_name = ?", modelName)
 	}
 
 	cacheRead, cacheWrite, anthropic, _, ok := logOtherUsageExprs("logs.other")
@@ -89,42 +135,62 @@ func GetIselfUsageAnalytics(params IselfUsageParams) ([]IselfUsageRow, error) {
 		return nil, fmt.Errorf("iself usage unsupported on log database type: %s", common.LogDatabaseType())
 	}
 	inputExpr := "logs.prompt_tokens + CASE WHEN " + anthropic + " THEN " + cacheRead + " + " + cacheWrite + " ELSE 0 END"
-
-	const emailExpr = "LOWER(TRIM(COALESCE(iself_email, '')))"
-	query := LOG_DB.Model(&Log{}).
-		Where("type = ?", LogTypeConsume).
-		Where("created_at >= ? AND created_at <= ?", params.Start, params.End).
-		Where(emailExpr + " <> ''")
-	if params.UserID > 0 {
-		query = query.Where(emailExpr+" = ?", email)
-	} else if username := strings.TrimSpace(params.Username); username != "" {
-		query = query.Where("username = ?", username)
+	var grouped []struct {
+		Applicant string `gorm:"column:applicant"`
+		IselfUsageRow
 	}
-	if modelName := strings.TrimSpace(params.ModelName); modelName != "" {
-		query = query.Where("model_name = ?", modelName)
-	}
-
 	// Qualify columns to prevent ClickHouse aggregate-alias substitution.
-	err := query.Select(emailExpr + " AS email, 'iself' AS source, model_name, " +
+	err := query.Select(iselfApplicantExpr + " AS applicant, logs.model_name AS model_name, " +
 		"COUNT(*) AS request_count, COALESCE(SUM(logs.quota), 0) AS quota, " +
 		"COALESCE(SUM(" + inputExpr + "), 0) AS input_tokens, " +
 		"COALESCE(SUM(logs.completion_tokens), 0) AS completion_tokens, " +
 		"COALESCE(SUM(" + cacheRead + "), 0) AS cache_read_tokens, " +
 		"COALESCE(SUM(" + cacheWrite + "), 0) AS cache_write_tokens, " +
 		"MAX(logs.created_at) AS last_called_at").
-		Group(emailExpr + ", model_name").
-		Order("quota DESC, email ASC, model_name ASC").
-		Scan(&rows).Error
+		Group(iselfApplicantExpr + ", logs.model_name").
+		Scan(&grouped).Error
 	if err != nil {
 		return nil, err
+	}
+	applicants := make([]string, 0, len(grouped))
+	for _, row := range grouped {
+		applicants = append(applicants, row.Applicant)
+	}
+	owners, err := resolveIselfOwners(applicants)
+	if err != nil {
+		return nil, err
+	}
+	// Legacy and swapped logs of one person merge under the email of the account.
+	index := make(map[[2]string]int, len(grouped))
+	for _, row := range grouped {
+		email := row.Applicant
+		if owner, ok := owners[row.Applicant]; ok && owner.Email != "" {
+			email = owner.Email
+		}
+		key := [2]string{email, row.ModelName}
+		i, ok := index[key]
+		if !ok {
+			row.Email, row.Source = email, "iself"
+			rows = append(rows, row.IselfUsageRow)
+			index[key] = len(rows) - 1
+			continue
+		}
+		rows[i].RequestCount += row.RequestCount
+		rows[i].Quota += row.Quota
+		rows[i].InputTokens += row.InputTokens
+		rows[i].CompletionTokens += row.CompletionTokens
+		rows[i].CacheReadTokens += row.CacheReadTokens
+		rows[i].CacheWriteTokens += row.CacheWriteTokens
+		rows[i].LastCalledAt = max(rows[i].LastCalledAt, row.LastCalledAt)
 	}
 	for i := range rows {
 		rows[i].TokenUsed = rows[i].InputTokens + rows[i].CompletionTokens
 	}
+	slices.SortFunc(rows, func(a, b IselfUsageRow) int {
+		return cmp.Or(cmp.Compare(b.Quota, a.Quota), cmp.Compare(a.Email, b.Email), cmp.Compare(a.ModelName, b.ModelName))
+	})
 	return rows, nil
 }
-
-const iselfEmailExpr = "LOWER(TRIM(COALESCE(logs.iself_email, '')))"
 
 var iselfColumnCache struct {
 	sync.Mutex
@@ -157,20 +223,31 @@ type iselfOwner struct {
 	OrgPath      string `gorm:"column:org_path"`
 }
 
-func resolveIselfOwners(emails []string) (map[string]iselfOwner, error) {
-	owners := make(map[string]iselfOwner, len(emails))
+const iselfOwnerSelect = "users.id AS user_id, users.username AS username, COALESCE(users.display_name, '') AS display_name, " +
+	"COALESCE(users.avatar, '') AS avatar, LOWER(TRIM(users.email)) AS email, users.status AS user_status, " +
+	usageBusinessUnitExpr + " AS business_unit, " + usageDepartmentExpr + " AS department, " +
+	usageTeamExpr + " AS team, COALESCE(users.org_str, '') AS org_path"
+
+// resolveIselfOwners maps applicant keys to live accounts: an email to its account,
+// a username to its account or else to the one account with that email prefix.
+func resolveIselfOwners(keys []string) (map[string]iselfOwner, error) {
+	owners := make(map[string]iselfOwner, len(keys))
+	emails, names := make([]string, 0, len(keys)), make([]string, 0, len(keys))
+	for _, key := range keys {
+		if strings.Contains(key, "@") {
+			emails = append(emails, key)
+		} else if key != "" {
+			names = append(names, key)
+		}
+	}
+	liveUsers := func(condition string, args ...any) ([]iselfOwner, error) {
+		var users []iselfOwner
+		err := DB.Table("users").Select(iselfOwnerSelect).Where("users.deleted_at IS NULL").Where(condition, args...).Scan(&users).Error
+		return users, err
+	}
 	shared := make(map[string]bool)
 	for chunk := range slices.Chunk(emails, 500) {
-		var users []iselfOwner
-		err := DB.Table("users").
-			Select("users.id AS user_id, users.username AS username, COALESCE(users.display_name, '') AS display_name, "+
-				"COALESCE(users.avatar, '') AS avatar, "+
-				"LOWER(TRIM(users.email)) AS email, users.status AS user_status, "+
-				usageBusinessUnitExpr+" AS business_unit, "+usageDepartmentExpr+" AS department, "+
-				usageTeamExpr+" AS team, COALESCE(users.org_str, '') AS org_path").
-			Where("users.deleted_at IS NULL").
-			Where("LOWER(TRIM(users.email)) IN ?", chunk).
-			Scan(&users).Error
+		users, err := liveUsers("LOWER(TRIM(users.email)) IN ?", chunk)
 		if err != nil {
 			return nil, err
 		}
@@ -183,14 +260,117 @@ func resolveIselfOwners(emails []string) (map[string]iselfOwner, error) {
 			owners[user.Email] = user
 		}
 	}
+	missing := make([]string, 0)
+	for chunk := range slices.Chunk(names, 500) {
+		users, err := liveUsers("users.username IN ?", chunk)
+		if err != nil {
+			return nil, err
+		}
+		for _, user := range users {
+			// MySQL compares usernames case-insensitively; keep exact matches only.
+			if slices.Contains(chunk, user.Username) {
+				owners[user.Username] = user
+			}
+		}
+		for _, name := range chunk {
+			if _, ok := owners[name]; !ok {
+				missing = append(missing, name)
+			}
+		}
+	}
+	// SSO cuts usernames to 16 characters, so a longer prefix names no account.
+	prefixExpr := emailPrefixExpr(common.MainDatabaseType(), "LOWER(TRIM(users.email))")
+	for chunk := range slices.Chunk(missing, 500) {
+		var users []struct {
+			Owner  iselfOwner `gorm:"embedded"`
+			Prefix string     `gorm:"column:email_prefix"`
+		}
+		err := DB.Table("users").Select(iselfOwnerSelect+", "+prefixExpr+" AS email_prefix").
+			Where("users.deleted_at IS NULL AND users.email LIKE ?", "%@%").
+			Where(prefixExpr+" IN ?", chunk).
+			Scan(&users).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, user := range users {
+			if _, seen := owners[user.Prefix]; seen || shared[user.Prefix] {
+				shared[user.Prefix] = true
+				delete(owners, user.Prefix)
+				continue
+			}
+			owners[user.Prefix] = user.Owner
+		}
+	}
 	return owners, nil
+}
+
+// iselfKeys are applicant keys: emails of legacy logs, usernames of swapped ones.
+type iselfKeys []string
+
+// iselfKeysOf lists the keys of the iSelf logs made for a user: the bound email,
+// plus the username or email prefix when it resolves to the user.
+func iselfKeysOf(userID int) (iselfKeys, error) {
+	var user User
+	if err := DB.Select("id", "username", "email").Where("id = ?", userID).Limit(1).Find(&user).Error; err != nil {
+		return nil, err
+	}
+	if user.Id == 0 {
+		return nil, nil
+	}
+	keys := make(iselfKeys, 0, 3)
+	email := NormalizeEmail(user.Email)
+	if email != "" {
+		keys = append(keys, email)
+	}
+	names := []string{user.Username}
+	if prefix, _, ok := strings.Cut(email, "@"); ok && prefix != "" && prefix != user.Username {
+		names = append(names, prefix)
+	}
+	owners, err := resolveIselfOwners(names)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if owner, ok := owners[name]; ok && owner.UserID == userID {
+			keys = append(keys, name)
+		}
+	}
+	return keys, nil
+}
+
+// condition matches the iSelf logs recorded under the keys; args is empty when
+// there are no keys.
+func (keys iselfKeys) condition() (string, []any) {
+	var emails, names []string
+	for _, key := range keys {
+		if strings.Contains(key, "@") {
+			emails = append(emails, key)
+		} else {
+			names = append(names, key)
+		}
+	}
+	var parts []string
+	var args []any
+	if len(names) > 0 {
+		parts = append(parts, "(logs.username IN ? AND "+iselfSwappedCond+")")
+		args = append(args, names)
+	}
+	if len(emails) > 0 {
+		parts = append(parts, "LOWER("+iselfColumn+") IN ?")
+		args = append(args, emails)
+	}
+	if len(parts) == 0 {
+		return "1 = 0", nil
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
 }
 
 // iselfMove is iSelf consumption recorded under UserID that belongs to Owner.
 type iselfMove struct {
-	UserID           int        `gorm:"column:user_id"`
-	Username         string     `gorm:"column:username"`
-	Email            string     `gorm:"column:email"`
+	UserID int `gorm:"column:user_id"`
+	// Username is the forwarding account, as quota_data records it.
+	Username         string     `gorm:"column:forwarder"`
+	Applicant        string     `gorm:"column:applicant"`
 	ModelName        string     `gorm:"column:model_name"`
 	Hour             int64      `gorm:"column:hour_bucket"`
 	RequestCount     int64      `gorm:"column:request_count"`
@@ -220,8 +400,9 @@ func (m iselfMove) metrics() UsageMetrics {
 }
 
 // loadIselfMoves returns iSelf consumption recorded under another account than
-// the email's; selfID > 0 keeps only moves into or out of that account.
-func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfEmail string) ([]iselfMove, error) {
+// the applicant's; selfID > 0 keeps only moves into or out of that account,
+// whose own iSelf logs carry selfKeys.
+func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfKeys iselfKeys) ([]iselfMove, error) {
 	if !logsHaveIselfEmail() {
 		return nil, nil
 	}
@@ -232,8 +413,8 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 	inputExpr := "logs.prompt_tokens + CASE WHEN " + anthropic + " THEN " + cacheRead + " + " + cacheWrite + " ELSE 0 END"
 
 	// ClickHouse substitutes aliases into WHERE, so the hour alias is not created_at.
-	keys := []string{"logs.user_id", "logs.username", iselfEmailExpr}
-	selects := []string{"logs.user_id AS user_id", "logs.username AS username", iselfEmailExpr + " AS email"}
+	keys := []string{"logs.user_id", iselfForwarderExpr, iselfApplicantExpr}
+	selects := []string{"logs.user_id AS user_id", iselfForwarderExpr + " AS forwarder", iselfApplicantExpr + " AS applicant"}
 	if byModel {
 		keys = append(keys, "logs.model_name")
 		selects = append(selects, "logs.model_name AS model_name")
@@ -254,16 +435,13 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 	query := LOG_DB.Table("logs").
 		Where("logs.type = ?", LogTypeConsume).
 		Where("logs.created_at >= ? AND logs.created_at <= ?", start, end).
-		Where(iselfEmailExpr + " <> ''")
+		Where(iselfLogCond)
 	if modelName = strings.TrimSpace(modelName); modelName != "" {
 		query = query.Where("logs.model_name = ?", modelName)
 	}
 	if selfID > 0 {
-		if selfEmail == "" {
-			query = query.Where("logs.user_id = ?", selfID)
-		} else {
-			query = query.Where("(logs.user_id = ? OR "+iselfEmailExpr+" = ?)", selfID, selfEmail)
-		}
+		condition, args := selfKeys.condition()
+		query = query.Where("(logs.user_id = ? OR "+condition+")", append([]any{selfID}, args...)...)
 	}
 	moves := make([]iselfMove, 0)
 	err := query.Select(strings.Join(selects, ", ") + ", COUNT(*) AS request_count, " +
@@ -280,21 +458,21 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 		return nil, err
 	}
 
-	emails := make([]string, 0)
+	applicants := make([]string, 0)
 	seen := make(map[string]bool)
 	for _, move := range moves {
-		if !seen[move.Email] {
-			seen[move.Email] = true
-			emails = append(emails, move.Email)
+		if !seen[move.Applicant] {
+			seen[move.Applicant] = true
+			applicants = append(applicants, move.Applicant)
 		}
 	}
-	owners, err := resolveIselfOwners(emails)
+	owners, err := resolveIselfOwners(applicants)
 	if err != nil {
 		return nil, err
 	}
 	result := moves[:0]
 	for _, move := range moves {
-		owner, ok := owners[move.Email]
+		owner, ok := owners[move.Applicant]
 		if !ok || owner.UserID == move.UserID {
 			continue
 		}
@@ -302,4 +480,109 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 		result = append(result, move)
 	}
 	return result, nil
+}
+
+// emailPrefixExpr is the part of an email expression before '@'.
+func emailPrefixExpr(dbType common.DatabaseType, email string) string {
+	switch dbType {
+	case common.DatabaseTypeMySQL:
+		return "SUBSTRING_INDEX(" + email + ", '@', 1)"
+	case common.DatabaseTypePostgreSQL:
+		return "SPLIT_PART(" + email + ", '@', 1)"
+	case common.DatabaseTypeClickHouse:
+		return "splitByChar('@', " + email + ")[1]"
+	default:
+		return "SUBSTR(" + email + ", 1, INSTR(" + email + ", '@') - 1)"
+	}
+}
+
+// logUserCondition matches the logs listed under username, legacy iSelf logs by
+// their email prefix.
+func logUserCondition(username string) (string, []any, error) {
+	own, ownArg, err := logTextCondition("logs.username", username)
+	if err != nil {
+		return "", nil, err
+	}
+	if !logsHaveIselfEmail() {
+		return own, []any{ownArg}, nil
+	}
+	legacy, legacyArg, err := logTextCondition(emailPrefixExpr(common.LogDatabaseType(), "LOWER("+iselfColumn+")"), strings.ToLower(username))
+	if err != nil {
+		return "", nil, err
+	}
+	return "((" + own + " AND NOT " + iselfLegacyCond + ") OR (" + iselfLegacyCond + " AND " + legacy + "))",
+		[]any{ownArg, legacyArg}, nil
+}
+
+// logIselfCondition matches iSelf logs by the applicant's email, or by the
+// forwarding account when the value has no '@'.
+func logIselfCondition(value string) (string, []any) {
+	value = strings.TrimSpace(value)
+	if email := strings.ToLower(value); strings.Contains(email, "@") {
+		prefix, _, _ := strings.Cut(email, "@")
+		return "(LOWER(" + iselfColumn + ") = ? OR (logs.username = ? AND " + iselfSwappedCond + "))", []any{email, prefix}
+	}
+	return "((logs.username = ? AND " + iselfLegacyCond + ") OR (" + iselfSwappedCond + " AND " + iselfColumn + " = ?))", []any{value, value}
+}
+
+// userLogCondition matches the logs a user sees: the account's own logs plus
+// the iSelf logs made for the user, or only those iSelf logs when iselfOnly.
+func userLogCondition(userID int, iselfOnly bool) (string, []any, error) {
+	if !logsHaveIselfEmail() {
+		if iselfOnly {
+			return "1 = 0", nil, nil
+		}
+		return "logs.user_id = ?", []any{userID}, nil
+	}
+	keys, err := iselfKeysOf(userID)
+	if err != nil {
+		return "", nil, err
+	}
+	condition, args := keys.condition()
+	switch {
+	case iselfOnly:
+		return condition, args, nil
+	case len(args) == 0:
+		return "logs.user_id = ?", []any{userID}, nil
+	default:
+		return "(logs.user_id = ? OR " + condition + ")", append([]any{userID}, args...), nil
+	}
+}
+
+// fillIselfApplicants shows each iSelf log with the account it was made for.
+func fillIselfApplicants(logs []*Log) {
+	keys := make([]string, 0)
+	for _, log := range logs {
+		if key := log.iselfApplicant(); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	owners, err := resolveIselfOwners(keys)
+	if err != nil {
+		common.SysError("failed to load iself log users: " + err.Error())
+	}
+	for _, log := range logs {
+		if owner, ok := owners[log.iselfApplicant()]; ok {
+			log.IselfUserId = owner.UserID
+			log.UserAvatar = owner.Avatar
+			log.UserDisplayName = owner.DisplayName
+		}
+	}
+}
+
+// iselfApplicant is the key of the account an iSelf log was made for, matching
+// iselfApplicantExpr, and "" for other logs.
+func (log *Log) iselfApplicant() string {
+	recorded := strings.TrimSpace(log.IselfEmail)
+	switch {
+	case recorded == "":
+		return ""
+	case strings.Contains(recorded, "@"):
+		return strings.ToLower(recorded)
+	default:
+		return log.Username
+	}
 }
