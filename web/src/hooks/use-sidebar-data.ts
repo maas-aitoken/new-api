@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
+  BadgeDollarSign,
   CircleUserRound,
   Cuboid,
   Gauge,
@@ -179,6 +180,13 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             icon: Cuboid,
           },
           {
+            title: t('Pricing'),
+            url: '/model-pricing',
+            icon: BadgeDollarSign,
+            requiredRole: ROLE.SUPER_ADMIN,
+            badge: badges.modelPricing,
+          },
+          {
             title: t('Users'),
             url: '/users',
             icon: UserRoundCog,
@@ -211,8 +219,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             activeUrls: ['/system-settings'],
             icon: Settings,
             requiredRole: ROLE.SUPER_ADMIN,
-            // Model pricing lives in System Settings.
-            badge: badges.modelPricing,
           },
         ],
       },

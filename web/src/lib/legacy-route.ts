@@ -40,7 +40,7 @@ const legacySettingsTabs: Record<string, string> = {
   chats: '/system-settings/content/chat',
   drawing: '/system-settings/content/drawing',
   payment: '/system-settings/billing/payment',
-  ratio: '/system-settings/billing/model-pricing',
+  ratio: '/model-pricing',
   ratelimit: '/system-settings/security/rate-limit',
   models: '/system-settings/models/global',
   'model-deployment': '/system-settings/models/model-deployment',
