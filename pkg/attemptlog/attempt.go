@@ -90,18 +90,13 @@ type Attempt struct {
 	firstContentTime time.Time
 	sawUnknownChunk  bool
 
-	// annotated by NoteUsage, from the billing layer
+	// annotated by NoteUsage, from the billing layer (already scaled by channel cost multiplier)
 	usageKnown      bool
 	inputTokens     int
 	outputTokens    int
 	cachedTokens    int
 	reasoningTokens int
 	costActual      int
-
-	// finishCostMultiplier is the <channel, model> cost multiplier passed in at
-	// Finish time and used only to scale the recorded cost_actual, never
-	// billing.
-	finishCostMultiplier float64
 
 	finished bool
 }
