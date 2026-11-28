@@ -567,6 +567,9 @@ func UpdateOption(c *gin.Context) {
 	recordManageAudit(c, "option.update", map[string]any{
 		"key": option.Key,
 	})
+	if model.IsModelPricingOption(option.Key) {
+		service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
+	}
 	response := gin.H{
 		"success": true,
 		"message": "",

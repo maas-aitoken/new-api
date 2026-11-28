@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -86,5 +87,6 @@ func UpdateModelPricingConfig(c *gin.Context) {
 		names = append(names, change.ModelName)
 	}
 	recordManageAudit(c, "model.pricing.update", map[string]any{"models": names})
+	service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 	common.ApiSuccess(c, gin.H{"updated_models": names})
 }

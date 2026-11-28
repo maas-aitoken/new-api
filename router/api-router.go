@@ -550,6 +550,17 @@ func SetApiRouter(router *gin.Engine) {
 			autoRouterRoute.POST("/ranking/restore", controller.RestoreAutoRouterRanking)
 		}
 
+		tvWatchRoute := apiRouter.Group("/tvwatch")
+		tvWatchRoute.Use(middleware.RootAuth())
+		{
+			tvWatchRoute.GET("/config", controller.GetTvWatchConfig)
+			tvWatchRoute.PUT("/config", controller.UpdateTvWatchConfig)
+			tvWatchRoute.GET("/candidate-tokens", controller.GetTvWatchCandidateTokens)
+			tvWatchRoute.POST("/skip-existing", controller.SkipExistingTvWatchPairs)
+			tvWatchRoute.GET("/submissions", controller.GetTvWatchSubmissions)
+			tvWatchRoute.POST("/submissions/:id/retry", controller.RetryTvWatchSubmission)
+		}
+
 		// 选路日志只读，和使用日志一样管理员可看；用户经 /self 只能看自己的。
 		autoRouteLogRoute := apiRouter.Group("/auto-route-logs")
 		{
