@@ -26,6 +26,7 @@ const (
 	MsgDistributorInvalidRequest                 = "distributor.invalid_request"
 	MsgDistributorInvalidChannelId               = "distributor.invalid_channel_id"
 	MsgDistributorChannelDisabled                = "distributor.channel_disabled"
+	MsgDistributorLockedChannelUnavailable       = "distributor.locked_channel_unavailable"
 	MsgDistributorTokenNoModelAccess             = "distributor.token_no_model_access"
 	MsgDistributorTokenModelForbidden            = "distributor.token_model_forbidden"
 	MsgDistributorTokenAutoForbidden             = "distributor.token_auto_forbidden"

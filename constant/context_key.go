@@ -23,8 +23,10 @@ const (
 	ContextKeyChannelConstraints     ContextKey = "channel_constraints"
 	ContextKeyTokenModelLimitEnabled ContextKey = "token_model_limit_enabled"
 	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
-	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
-	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
+	// ContextKeyTokenModelChannels 模型渠道的映射
+	ContextKeyTokenModelChannels   ContextKey = "token_model_channels"
+	ContextKeyTokenCrossGroupRetry ContextKey = "token_cross_group_retry"
+	ContextKeyTokenAutoGroups      ContextKey = "token_auto_groups"
 	// ContextKeyTokenRoutingPreference holds the token's parsed *dto.RoutingPreference for Scheduler.
 	ContextKeyTokenRoutingPreference ContextKey = "token_routing_preference"
 	// ContextKeyTokenAutoPreference holds the token's capability/price preference for the "auto" model.

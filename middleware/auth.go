@@ -704,6 +704,12 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		routingMode = common.TokenRoutingModeFixed
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenRoutingMode, routingMode)
+	// fixed 令牌的模型渠道信息注入 context，供 Distribute 解析
+	if routingMode == common.TokenRoutingModeFixed {
+		if channelMap := token.GetModelChannelMap(); len(channelMap) > 0 {
+			common.SetContextKey(c, constant.ContextKeyTokenModelChannels, channelMap)
+		}
+	}
 	if token.AutoGroups != "" {
 		autoGroups, err := token.GetAutoGroups()
 		if err != nil {
