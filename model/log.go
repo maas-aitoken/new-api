@@ -84,8 +84,7 @@ type Log struct {
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other             string `json:"other"`
-	IselfEmail        string `json:"iself_email" gorm:"index;default:''"` // email on legacy logs, forwarding username later
-	IselfUserId       int    `json:"iself_user_id,omitempty" gorm:"-"`    // account an iSelf log was made for
+	IselfEmail        string `json:"iself_email" gorm:"index;default:''"`
 	VendorName        string `json:"vendor_name,omitempty" gorm:"-"`
 	VendorIcon        string `json:"vendor_icon,omitempty" gorm:"-"`
 	UserAvatar        string `json:"user_avatar,omitempty" gorm:"-"`

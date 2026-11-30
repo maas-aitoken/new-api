@@ -130,9 +130,9 @@ func TestRecordRelayLogsMarksAutoRoutedRequests(t *testing.T) {
 func TestIselfLogsAreListedForTheirApplicant(t *testing.T) {
 	resetUsageAnalyticsState(t)
 	require.NoError(t, DB.Create(&[]User{
-		{Id: 40, Username: "gateway", Password: "password-g", AffCode: "aff-log-g", Status: common.UserStatusEnabled},
-		{Id: 41, Username: "alice", Password: "password-a", AffCode: "aff-log-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
-		{Id: 42, Username: "bob", Password: "password-b", AffCode: "aff-log-b", Email: "bob@example.com", Status: common.UserStatusEnabled},
+		{Id: 40, Username: "gateway", DisplayName: "Gateway", Password: "password-g", AffCode: "aff-log-g", Status: common.UserStatusEnabled},
+		{Id: 41, Username: "alice", DisplayName: "Alice", Password: "password-a", AffCode: "aff-log-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
+		{Id: 42, Username: "bob", DisplayName: "Bob", Password: "password-b", AffCode: "aff-log-b", Email: "bob@example.com", Status: common.UserStatusEnabled},
 	}).Error)
 	const now = int64(1_800_000_000)
 	consume := func(requestID string, userID int, username, iselfEmail string, quota int) Log {
@@ -230,10 +230,10 @@ func TestIselfLogsAreListedForTheirApplicant(t *testing.T) {
 		logs, _, err := GetAllLogs(window, 0, 20)
 		require.NoError(t, err)
 		FillLogUsers(logs)
-		applicants := make(map[string]int, len(logs))
+		names := make(map[string]string, len(logs))
 		for _, log := range logs {
-			applicants[log.RequestId] = log.IselfUserId
+			names[log.RequestId] = log.UserDisplayName
 		}
-		assert.Equal(t, map[string]int{"legacy-alice": 41, "swapped-alice": 41, "alice-own": 0, "gateway-own": 0, "swapped-bob": 42}, applicants)
+		assert.Equal(t, map[string]string{"legacy-alice": "Alice", "swapped-alice": "Alice", "alice-own": "Alice", "gateway-own": "Gateway", "swapped-bob": "Bob"}, names)
 	})
 }

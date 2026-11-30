@@ -549,7 +549,7 @@ func userLogCondition(userID int, iselfOnly bool) (string, []any, error) {
 	}
 }
 
-// fillIselfApplicants shows each iSelf log with the account it was made for.
+// fillIselfApplicants shows each iSelf log with the avatar and name of the account it was made for.
 func fillIselfApplicants(logs []*Log) {
 	keys := make([]string, 0)
 	for _, log := range logs {
@@ -566,7 +566,6 @@ func fillIselfApplicants(logs []*Log) {
 	}
 	for _, log := range logs {
 		if owner, ok := owners[log.iselfApplicant()]; ok {
-			log.IselfUserId = owner.UserID
 			log.UserAvatar = owner.Avatar
 			log.UserDisplayName = owner.DisplayName
 		}
