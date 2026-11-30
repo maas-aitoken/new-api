@@ -1,9 +1,14 @@
 package attemptlog
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -117,4 +122,39 @@ func TestLastUserText_NoUser(t *testing.T) {
 func TestLastUserText_EmptyBody(t *testing.T) {
 	assert.Equal(t, "", LastUserText(nil, types.RelayFormatOpenAI))
 	assert.Equal(t, "", LastUserText([]byte{}, types.RelayFormatOpenAI))
+}
+
+func TestFeaturesFromLeavesTaskTypeMuted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Translate this:\n` + "```python\\nprint(1)\\n```" + `"}]}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+
+	features := FeaturesFrom(
+		c,
+		"req-muted-1",
+		1,
+		2,
+		types.RelayFormatOpenAI,
+		"/v1/chat/completions",
+		"gpt-4o",
+		42,
+		false,
+		nil,
+		nil,
+	)
+
+	assert.NotEmpty(t, features.PrefixHashSystem)
+	assert.NotEmpty(t, features.PrefixHashPrefix)
+	assert.Empty(t, features.TaskTypeGuess)
+	assert.Zero(t, features.TaskTypeGuessVer)
+
+	start := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	attempt := &Attempt{
+		startTime: start,
+		features:  features,
+	}
+	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, start.Add(time.Second), nil)
+	assert.Empty(t, record.TaskTypeGuess)
+	assert.Zero(t, record.TaskTypeGuessVer)
 }

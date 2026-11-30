@@ -156,6 +156,10 @@ export function SidebarModulesSection({
         title: t('Models'),
         description: t('Manage catalog visibility and pricing.'),
       },
+      model_pricing: {
+        title: t('Pricing'),
+        description: t('Configure model prices and channel cost multipliers.'),
+      },
       redemption: {
         title: t('Redeem codes'),
         description: t('Create and review invite or credit codes.'),

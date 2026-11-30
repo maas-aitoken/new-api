@@ -4165,6 +4165,8 @@
     "Manage account bindings for this user": "管理此用户的账户绑定",
     "Manage Bindings": "管理绑定",
     "Manage catalog visibility and pricing.": "管理目录可见性和定价。",
+    "Configure model prices and channel cost multipliers.": "配置模型价格与渠道费用倍率。",
+    "Manage model metadata and capability declarations.": "管理模型资料与能力声明。",
     "Manage custom OAuth providers for user authentication": "管理用于用户认证的自定义 OAuth 提供商",
     "Manage Keys": "管理密钥",
     "Manage local models for:": "管理本地模型：",

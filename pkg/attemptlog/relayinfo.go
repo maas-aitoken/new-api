@@ -28,8 +28,8 @@ type RelayInfoView interface {
 // allocation, so character counts are simply absent rather than wrong.
 //
 // c is the gin context, used to read the raw request body for byte-exact
-// prefix hashing. It may be nil in tests, in which case prefix hashes and
-// task_type_guess are left empty.
+// prefix hashing. It may be nil in tests, in which case prefix hashes are left
+// empty.
 func FeaturesFrom(
 	c *gin.Context,
 	requestId string,
@@ -72,19 +72,14 @@ func FeaturesFrom(
 	}
 	features.HasTools = features.ToolsCount > 0
 
-	// PR2: byte-exact prefix hashes and task type guess. Read the raw body
-	// once and feed it to both extractors.
+	// PR2: byte-exact prefix hashes. 请求任务分类已停用，保留表字段并置默认空值（"" / 0）。
 	if c != nil {
 		body := RawBodyBytes(c)
 		prefixes := ComputePrefixHashes(body, relayFormat)
 		features.PrefixHashSystem = prefixes.System
 		features.PrefixHashTools = prefixes.Tools
 		features.PrefixHashPrefix = prefixes.Prefix
-		features.TaskTypeGuess = GuessTaskType(LastUserText(body, relayFormat))
-	} else {
-		features.TaskTypeGuess = GuessTaskType("")
 	}
-	features.TaskTypeGuessVer = TaskTypeGuessVersion
 
 	return features
 }

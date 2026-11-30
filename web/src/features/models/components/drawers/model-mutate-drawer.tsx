@@ -62,7 +62,6 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
 import {
   requireServerSuccess,
   createServerError,
@@ -85,7 +84,7 @@ export function ModelMutateDrawer(props: {
   open: boolean
   onOpenChange: (open: boolean) => void
   currentRow?: Model | null
-  initialSection?: 'metadata' | 'capabilities' | 'pricing'
+  initialSection?: 'metadata' | 'capabilities'
 }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -102,10 +101,6 @@ export function ModelMutateDrawer(props: {
   const [section, setSection] = useState<string>(
     props.initialSection ?? 'metadata'
   )
-  const [pricingVisited, setPricingVisited] = useState(
-    props.initialSection === 'pricing'
-  )
-  const [pricingDirty, setPricingDirty] = useState(false)
   const [closeConfirm, setCloseConfirm] = useState(false)
   const loadedKey = useRef('')
   const form = useForm({
@@ -134,13 +129,9 @@ export function ModelMutateDrawer(props: {
     },
     enabled: props.open && isEditing,
   })
-  const savedModel = modelQuery.data ?? currentRow
-
   useEffect(() => {
     if (!props.open) return
     setSection(props.initialSection ?? 'metadata')
-    setPricingVisited(props.initialSection === 'pricing')
-    setPricingDirty(false)
     setCloseConfirm(false)
   }, [
     props.open,
@@ -175,11 +166,6 @@ export function ModelMutateDrawer(props: {
     meta: { errorToast: false },
     onMutate: () => form.clearErrors('root.server'),
     mutationFn: async (values: ModelFormValues) => {
-      if (pricingDirty && values.model_name !== currentRow?.model_name) {
-        throw new Error(
-          t('Save or discard pricing changes before renaming metadata.')
-        )
-      }
       const payload = transformFormDataToModelPayload(values)
       const response = currentRow?.id
         ? await updateModel({ ...payload, id: currentRow.id })
@@ -207,7 +193,7 @@ export function ModelMutateDrawer(props: {
         queryClient.invalidateQueries({ queryKey: vendorsQueryKeys.all }),
       ])
       toast.success(t('Model metadata saved'))
-      if (!pricingDirty) props.onOpenChange(false)
+      props.onOpenChange(false)
     },
     onError: (error) => {
       form.setError('root.server', {
@@ -230,7 +216,7 @@ export function ModelMutateDrawer(props: {
   const metadataDirty = form.formState.isDirty
   const close = (open: boolean) => {
     if (!open && isSubmitting) return
-    if (!open && (metadataDirty || pricingDirty)) {
+    if (!open && metadataDirty) {
       setCloseConfirm(true)
       return
     }
@@ -249,19 +235,16 @@ export function ModelMutateDrawer(props: {
             </SheetTitle>
             <SheetDescription>
               {t(
-                'Manage metadata, pricing, and channel connections. Each section saves separately.'
+                'Manage model metadata and capability declarations.'
               )}
             </SheetDescription>
           </SheetHeader>
           <Tabs
             value={section}
-            onValueChange={(value) => {
-              setSection(value)
-              if (value === 'pricing') setPricingVisited(true)
-            }}
+            onValueChange={setSection}
             className='shrink-0 px-4'
           >
-            <TabsList className='grid w-full grid-cols-3 group-data-horizontal/tabs:h-auto'>
+            <TabsList className='grid w-full grid-cols-2 group-data-horizontal/tabs:h-auto'>
               <TabsTrigger
                 value='metadata'
                 className='h-auto min-w-0 whitespace-normal'
@@ -274,16 +257,9 @@ export function ModelMutateDrawer(props: {
               >
                 {t('Capabilities')}
               </TabsTrigger>
-              <TabsTrigger
-                value='pricing'
-                disabled={!hasModelName}
-                className='h-auto min-w-0 whitespace-normal'
-              >
-                {t('Pricing')}
-              </TabsTrigger>
             </TabsList>
           </Tabs>
-          {props.open && (section === 'metadata' || section === 'capabilities') && (
+          {props.open && (
             <>
               {modelQuery.isError ? (
                 <ErrorState
@@ -650,23 +626,6 @@ export function ModelMutateDrawer(props: {
                 </Button>
               </SheetFooter>
             </>
-          )}
-          {props.open && pricingVisited && savedModel && (
-            <div
-              className={
-                section === 'pricing'
-                  ? 'flex min-h-0 flex-1 flex-col'
-                  : 'hidden'
-              }
-            >
-              {savedModel.model_name && (
-                <ModelPricingPanel
-                  onDirtyChange={setPricingDirty}
-                  key={savedModel.model_name}
-                  modelName={savedModel.model_name}
-                />
-              )}
-            </div>
           )}
         </SheetContent>
       </Sheet>

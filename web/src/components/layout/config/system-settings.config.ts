@@ -50,7 +50,7 @@ import type { NavGroup, SidebarBadges, SidebarView } from '../types'
  */
 function getSystemSettingsNavGroups(
   t: TFunction,
-  badges: SidebarBadges
+  _badges: SidebarBadges
 ): NavGroup[] {
   return [
     {
@@ -70,10 +70,7 @@ function getSystemSettingsNavGroups(
         {
           title: t('Billing & Payment'),
           icon: CreditCard,
-          badge: badges.modelPricing,
-          items: getBillingSectionNavItems(t, {
-            'model-pricing': badges.modelPricing,
-          }),
+          items: getBillingSectionNavItems(t),
         },
         {
           title: t('Models'),
