@@ -1183,9 +1183,11 @@ func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
 		assert.Len(t, got.Result.Pick.Band, 1)
 	})
 
-	t.Run("the shipped 146 candidate comparison keeps its evidence", func(t *testing.T) {
+	t.Run("the shipped candidate comparison keeps its evidence", func(t *testing.T) {
 		policy := autorouter_setting.GetAutoRouterSetting().Policy(autorouter.PreferenceBalanced)
 		decision := &autorouter.Decision{TaskType: "data.business", Difficulty: 2}
+		shippedCount := len(policy.TaskModels[decision.TaskType])
+		require.NotZero(t, shippedCount)
 		available := func(string) bool { return true }
 		trace := &autorouter.Trace{}
 		route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, autorouter.Candidates{
@@ -1201,7 +1203,7 @@ func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
 		}, trace)
 		require.True(t, ok)
 		require.NotNil(t, pick)
-		require.Len(t, pick.Band, 146)
+		require.Len(t, pick.Band, shippedCount)
 		result := &autorouter.Result{Route: route, ResolvedModel: route.Model, Decision: decision, Pick: pick, Trace: trace}
 		full, err := common.Marshal(autoRouteDetail{Result: result, Trace: trace})
 		require.NoError(t, err)
