@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -1445,4 +1446,65 @@ func TestDistributeRejectsEmptyChannelsBeforeScheduler(t *testing.T) {
 		`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 	require.Contains(t, recorder.Body.String(), "no candidate endpoint")
+}
+
+// 渠道模型费用倍率在选定渠道时按请求侧模型名写入上下文供计费结算读取，不随模型映射或上游流式回报快照名变化。
+func TestSetupContextCostMultiplierKeysByRequestModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name           string
+		channelModels  string
+		costMultiplier map[string]float64
+		requestModel   string
+		upstreamModel  string
+		want           float64
+	}{
+		{
+			name:           "aliases mapped to one upstream keep their own multiplier",
+			channelModels:  "gpt-4o,gpt-4o-latest",
+			costMultiplier: map[string]float64{"gpt-4o": 0.8, "gpt-4o-latest": 0.5, "gpt-4o-2024-08-06": 9},
+			requestModel:   "gpt-4o-latest",
+			upstreamModel:  "gpt-4o-2024-08-06",
+			want:           0.5,
+		},
+		{
+			name:           "upstream name reported by a streaming response does not matter",
+			channelModels:  "claude-sonnet-4-5",
+			costMultiplier: map[string]float64{"claude-sonnet-4-5": 0.6},
+			requestModel:   "claude-sonnet-4-5",
+			upstreamModel:  "claude-sonnet-4-5-20250929",
+			want:           0.6,
+		},
+		{
+			name:           "effort variant falls back to the channel model it matched",
+			channelModels:  "gpt-5",
+			costMultiplier: map[string]float64{"gpt-5": 0.7},
+			requestModel:   "gpt-5-high",
+			upstreamModel:  "gpt-5",
+			want:           0.7,
+		},
+		{
+			name:          "unconfigured multiplier defaults to 1",
+			channelModels: "gpt-4o",
+			requestModel:  "gpt-4o",
+			upstreamModel: "gpt-4o",
+			want:          1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			channel := &model.Channel{Id: 7, Models: tt.channelModels}
+			channel.SetSetting(dto.ChannelSettings{CostMultiplierMap: tt.costMultiplier})
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			require.Nil(t, SetupContextForSelectedChannel(c, channel, tt.requestModel))
+			info := &relaycommon.RelayInfo{
+				OriginModelName: tt.requestModel,
+				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: tt.upstreamModel},
+			}
+
+			assert.InDelta(t, tt.want, service.ChannelBillingMultiplier(c, info), 0.000001)
+		})
+	}
 }

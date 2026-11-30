@@ -596,15 +596,6 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 		RelayFirstResponseTime: attemptlog.FirstTokenTimeOf(info, info.FirstResponseTime),
 		StreamChunks:           info.ReceivedResponseCount,
 		UpstreamModelName:      info.GetUpstreamModelName(),
-		CostMultiplier:         1,
-	}
-
-	// 费用倍率在选定渠道时（SetupContextForSelectedChannel，每次尝试都会经过）按用户请求
-	// 一侧的模型名算好放在上下文里。这里不按 UpstreamModelName 查：那是映射后的上游名，
-	// 流式响应还会把它改成上游回报的模型名（比如带日期的快照名），会查不到。
-	// 计费已按同一倍率扣过（service.ChannelBillingMultiplier），这里只把它记进 relay_attempts。
-	if multiplier, ok := common.GetContextKeyType[float64](c, constant.ContextKeyChannelCostMultiplier); ok && multiplier > 0 {
-		in.CostMultiplier = multiplier
 	}
 
 	if info.StreamStatus != nil {
