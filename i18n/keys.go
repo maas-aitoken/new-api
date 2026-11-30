@@ -43,7 +43,6 @@ const (
 	MsgQuotaUserInsufficient                 = "quota.user_insufficient"
 	MsgQuotaPreConsumeInsufficient           = "quota.pre_consume_insufficient"
 	MsgQuotaSubscriptionInsufficient         = "quota.subscription_insufficient"
-	MsgQuotaTierExhausted                    = "quota.tier_exhausted"
 	MsgRelayModelPriceNotConfigured          = "relay.model_price_not_configured"
 	MsgRelayModelPriceNotConfiguredAdmin     = "relay.model_price_not_configured_admin"
 	MsgRelayTaskUsagePriceUnsupported        = "relay.task_usage_price_unsupported"
@@ -111,6 +110,8 @@ const (
 const (
 	MsgNotifyQuotaIncreased      = "notify.quota_increased"
 	MsgNotifyQuotaIncreasedFirst = "notify.quota_increased_first"
+	MsgNotifyQuotaAutoIncreased  = "notify.quota_auto_increased"
+	MsgNotifyQuotaAutoLeader     = "notify.quota_auto_increased_leader" // the same raise as told to the TL
 	MsgNotifyQuotaUnlimited      = "notify.quota_unlimited"
 	MsgNotifyQuotaUsageAlert     = "notify.quota_usage_alert"
 )
