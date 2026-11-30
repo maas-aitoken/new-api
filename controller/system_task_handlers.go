@@ -40,6 +40,29 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(externalUsageSyncHandler{})
 	service.RegisterSystemTaskHandler(subscriptionUsageAlertHandler{})
 	service.RegisterSystemTaskHandler(resourcePoolAlertHandler{})
+	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
+}
+
+// channelQuotaAlertHandler compares each channel's quota usage in the current
+// hour and day with its limit after every quota_data flush and notifies the
+// WeCom group bot about channels that went over it.
+type channelQuotaAlertHandler struct{}
+
+func (channelQuotaAlertHandler) Type() string { return model.SystemTaskTypeChannelQuotaAlert }
+
+func (channelQuotaAlertHandler) Enabled() bool { return service.ChannelQuotaAlertDue() }
+
+func (channelQuotaAlertHandler) Interval() time.Duration { return service.ChannelQuotaAlertInterval() }
+
+func (channelQuotaAlertHandler) NewPayload() any { return nil }
+
+func (channelQuotaAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := service.CheckChannelQuotaUsage(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, result, err)
 }
 
 // resourcePoolAlertHandler checks the resource pool water levels once per

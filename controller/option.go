@@ -95,9 +95,9 @@ func GetOptions(c *gin.Context) {
 			channelModelWeComBotWebhookKeyConfigured = strings.TrimSpace(value) != ""
 			continue
 		}
-		// The WeCom group bot URL carries the bot key; the resource pool page
-		// reads it masked through its own endpoint.
-		if k == "resource_pool_alert.webhook_url" {
+		// The WeCom group bot URLs carry the bot key; the resource pool and
+		// channel pages read them masked through their own endpoints.
+		if k == "resource_pool_alert.webhook_url" || k == "channel_quota_alert.webhook_url" {
 			continue
 		}
 		isSensitiveKey := strings.HasSuffix(k, "Token") ||

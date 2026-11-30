@@ -101,6 +101,10 @@ resource_pool.alert_target_group: "{{.Provider}} group {{.Name}}"
 resource_pool.alert_target_pool: "{{.Provider}} overall"
 resource_pool.alert_target_window: "{{.Provider}} channel {{.Name}} (7d window average)"
 resource_pool.alert_test: "[Resource pool water level alert] {{.Site}} test message: the webhook works."
+channel_quota.alert_header: "[Channel quota alert] {{.Site}} {{.Time}}"
+channel_quota.alert_hourly: "[Hourly] Channel {{.Name}} (#{{.Id}}) used {{.Used}} this hour, over the {{.Limit}} limit"
+channel_quota.alert_daily: "[Daily] Channel {{.Name}} (#{{.Id}}) used {{.Used}} today, over the {{.Limit}} limit"
+channel_quota.alert_test: "[Channel quota alert] {{.Site}} test message: the webhook works."
 
 # Channel notices sent to administrators who receive them and to model update watchers
 channel.notify_disabled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) has been disabled"
