@@ -164,6 +164,8 @@ func main() {
 	service.StartAutoRouteLogWriter()
 	// 资源池页的容量池：主节点每分钟按账号数与余量重算动态额度。
 	service.StartCapacityPoolPoller()
+	// TV-Watch 纯度检测自动送检协调器（默认关闭，开启后仅主节点扫描差集并发起提测）。
+	service.StartTvWatchReconciler()
 
 	// Wire task polling adaptor factory (breaks service -> relay import cycle).
 	// Must run before the system task runner starts: the async_task_poll handler
