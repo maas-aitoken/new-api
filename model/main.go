@@ -559,6 +559,10 @@ func migrateLOGDB() error {
 }
 
 func migrateClickHouseLogDB() error {
+	if clickHouseRWSplitEnabled() {
+		common.SysLog("ClickHouse read/write split enabled; skipping log table DDL")
+		return nil
+	}
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL()).Error; err != nil {
 		return err
 	}

@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import { parseQuotaFromDollars, quotaUnitsToEditableAmount } from '@/lib/format'
+
 import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
@@ -46,6 +48,38 @@ import { supportsResponsesWebSocket } from './responses-websocket'
 // ============================================================================
 // Form Validation Schema
 // ============================================================================
+
+type QuotaAlertPeriodSetting = { enabled?: boolean; limit?: number }
+
+/** 把 setting.quota_alert 的一个周期读成表单的开关和展示金额。 */
+function readQuotaAlertPeriod(value: unknown): {
+  enabled: boolean
+  limit: number | undefined
+} {
+  if (!value || typeof value !== 'object') {
+    return { enabled: false, limit: undefined }
+  }
+  const period = value as QuotaAlertPeriodSetting
+  const limit =
+    typeof period.limit === 'number' && period.limit > 0
+      ? quotaUnitsToEditableAmount(period.limit)
+      : undefined
+  return { enabled: period.enabled === true && limit !== undefined, limit }
+}
+
+/** 表单的开关和展示金额写回 setting.quota_alert 的一个周期；关闭时保留填过的上限。 */
+function buildQuotaAlertPeriod(
+  enabled: boolean | undefined,
+  limit: number | undefined
+): QuotaAlertPeriodSetting | undefined {
+  const quota =
+    typeof limit === 'number' && limit > 0
+      ? parseQuotaFromDollars(limit)
+      : undefined
+  if (enabled && quota) return { enabled: true, limit: quota }
+  if (quota) return { limit: quota }
+  return undefined
+}
 
 const SUPPORTED_PROXY_PROTOCOLS = new Set([
   'http:',
@@ -283,6 +317,11 @@ export const channelFormSchema = z
     // 只把 setting 里的原文带回，免得保存渠道时把它们冲掉。
     model_limits: z.string().optional(),
     capacity_pools: z.string().optional(),
+    // 渠道用量超额告警：每小时 / 每日各自开关，上限按当前额度展示方式填写。
+    quota_alert_hourly_enabled: z.boolean().optional(),
+    quota_alert_hourly_limit: z.number().optional(),
+    quota_alert_daily_enabled: z.boolean().optional(),
+    quota_alert_daily_limit: z.number().optional(),
     // Type-specific settings (stored in settings JSON)
     is_enterprise_account: z.boolean().optional(), // OpenRouter specific
     vertex_key_type: z.enum(['json', 'api_key']).optional(), // Vertex AI specific
@@ -431,6 +470,19 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
       )
     }
+    for (const period of ['hourly', 'daily'] as const) {
+      const limit = data[`quota_alert_${period}_limit`]
+      if (
+        data[`quota_alert_${period}_enabled`] &&
+        !(typeof limit === 'number' && limit > 0)
+      ) {
+        addRequiredIssue(
+          ctx,
+          `quota_alert_${period}_limit`,
+          'Enter a quota limit greater than 0'
+        )
+      }
+    }
   })
 
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
@@ -482,6 +534,10 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   cost_multiplier: '',
   model_limits: '',
   capacity_pools: '',
+  quota_alert_hourly_enabled: false,
+  quota_alert_hourly_limit: undefined,
+  quota_alert_daily_enabled: false,
+  quota_alert_daily_limit: undefined,
   // Type-specific settings
   is_enterprise_account: false,
   vertex_key_type: 'json',
@@ -534,6 +590,10 @@ export function transformChannelToFormDefaults(
     cost_multiplier: '',
     model_limits: '',
     capacity_pools: '',
+    quota_alert_hourly_enabled: false,
+    quota_alert_hourly_limit: undefined as number | undefined,
+    quota_alert_daily_enabled: false,
+    quota_alert_daily_limit: undefined as number | undefined,
   }
 
   if (channel.setting) {
@@ -543,6 +603,8 @@ export function transformChannelToFormDefaults(
       const shards = normalizeHttp2ConnectionShards(
         parsed.http2_connection_shards
       )
+      const hourlyQuotaAlert = readQuotaAlertPeriod(parsed.quota_alert?.hourly)
+      const dailyQuotaAlert = readQuotaAlertPeriod(parsed.quota_alert?.daily)
       extraSettings = {
         task_plugin_key: parsed.task_plugin_key || '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
@@ -567,6 +629,10 @@ export function transformChannelToFormDefaults(
           parsed.capacity_pools && typeof parsed.capacity_pools === 'object'
             ? JSON.stringify(parsed.capacity_pools)
             : '',
+        quota_alert_hourly_enabled: hourlyQuotaAlert.enabled,
+        quota_alert_hourly_limit: hourlyQuotaAlert.limit,
+        quota_alert_daily_enabled: dailyQuotaAlert.enabled,
+        quota_alert_daily_limit: dailyQuotaAlert.limit,
       }
     } catch (error) {
       // eslint-disable-next-line no-console
@@ -741,6 +807,19 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   const capacityPools = parseSettingObjectJSON(formData.capacity_pools)
   if (capacityPools) {
     settingObj.capacity_pools = capacityPools
+  }
+  const quotaAlert = {
+    hourly: buildQuotaAlertPeriod(
+      formData.quota_alert_hourly_enabled,
+      formData.quota_alert_hourly_limit
+    ),
+    daily: buildQuotaAlertPeriod(
+      formData.quota_alert_daily_enabled,
+      formData.quota_alert_daily_limit
+    ),
+  }
+  if (quotaAlert.hourly || quotaAlert.daily) {
+    settingObj.quota_alert = quotaAlert
   }
 
   return JSON.stringify(settingObj)

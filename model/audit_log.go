@@ -139,7 +139,7 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 }
 
 func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*AuditLog, int64, error) {
-	query := LOG_DB.Model(&AuditLog{})
+	query := auditLogReadDB().Model(&AuditLog{})
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		// Read both String columns and existing native JSON as text for Scan.
 		query = query.Select("* EXCEPT(other), CAST(other AS String) AS other").WithContext(clickhouse.Context(query.Statement.Context, clickhouse.WithSettings(clickhouse.Settings{
@@ -230,7 +230,7 @@ func GetUserAccessTokenStatus(userId int) (*UserAccessTokenStatus, error) {
 	status.TokenHint = AccessTokenHint(user.GetAccessToken())
 	status.CreatedAt = user.AccessTokenCreatedAt
 	var latest AuditLog
-	query := LOG_DB.Select("created_at", "ip").Where("user_id = ? AND token_ref = ? AND category = ?", userId, status.TokenRef, AuditCategoryAccessToken)
+	query := auditLogReadDB().Select("created_at", "ip").Where("user_id = ? AND token_ref = ? AND category = ?", userId, status.TokenRef, AuditCategoryAccessToken)
 	if user.Role < common.RoleRootUser {
 		query = query.Where("actor_role IN ?", []int{common.RoleCommonUser, common.RoleAdminUser})
 	}
@@ -251,6 +251,9 @@ func GetUserAccessTokenStatus(userId int) (*UserAccessTokenStatus, error) {
 func MigrateAuditLogs() error {
 	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return LOG_DB.AutoMigrate(&AuditLog{})
+	}
+	if clickHouseRWSplitEnabled() {
+		return nil
 	}
 	return LOG_DB.Exec(`CREATE TABLE IF NOT EXISTS audit_logs (
 		id Int64 DEFAULT 0, event_id String, user_id Int64, username String, actor_role Int32,

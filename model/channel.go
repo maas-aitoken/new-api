@@ -1099,6 +1099,9 @@ func (channel *Channel) ValidateSettings() error {
 	if err := channelParams.ValidateCapacityPools(); err != nil {
 		return err
 	}
+	if err := channelParams.ValidateQuotaAlert(); err != nil {
+		return err
+	}
 	channelOtherSettings := &dto.ChannelOtherSettings{}
 	if channel.OtherSettings != "" {
 		err := common.UnmarshalJsonStr(channel.OtherSettings, channelOtherSettings)

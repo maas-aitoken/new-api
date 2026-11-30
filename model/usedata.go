@@ -403,6 +403,31 @@ type TokenPeriodUsage struct {
 	Quota   int64 `gorm:"column:quota"`
 }
 
+// GetChannelsQuotaSince 从小时汇总表 quota_data 汇总每个渠道从 since 起消耗的额度，
+// 键是渠道 ID，只含有用量的渠道。since 应对齐到整点（汇总表按整点小时记录）。
+// 与 GetTokensUsageSince 一样，最近一个 DataExportInterval 内的调用可能还没落库。
+func GetChannelsQuotaSince(since int64) (map[int]int64, error) {
+	var rows []struct {
+		ChannelID int   `gorm:"column:channel_id"`
+		Quota     int64 `gorm:"column:quota"`
+	}
+	err := DB.Table("quota_data").
+		Select("channel_id, sum(quota) as quota").
+		Where("created_at >= ? AND channel_id > 0", since).
+		Group("channel_id").
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	usage := make(map[int]int64, len(rows))
+	for _, row := range rows {
+		if row.Quota > 0 {
+			usage[row.ChannelID] = row.Quota
+		}
+	}
+	return usage, nil
+}
+
 // GetTokensUsageSince 从看板的小时汇总表 quota_data 汇总这些令牌从 since 起的调用次数和额度，
 // 键是令牌 ID。count 只记成功的调用（最终失败的那行 count 为 0），所以次数不含失败。
 // 汇总表按 DataExportInterval 落库、只在 DataExportEnabled 开着时写，最近几分钟的调用可能还没进来。

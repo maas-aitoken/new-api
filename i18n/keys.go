@@ -129,6 +129,15 @@ const (
 	MsgResourcePoolAlertTest         = "resource_pool.alert_test"
 )
 
+// Channel quota usage notices sent to the WeCom group bot, in
+// DEFAULT_LANGUAGE
+const (
+	MsgChannelQuotaAlertHeader = "channel_quota.alert_header"
+	MsgChannelQuotaAlertHourly = "channel_quota.alert_hourly"
+	MsgChannelQuotaAlertDaily  = "channel_quota.alert_daily"
+	MsgChannelQuotaAlertTest   = "channel_quota.alert_test"
+)
+
 // Channel notices sent to administrators who receive them and to model update
 // watchers
 const (

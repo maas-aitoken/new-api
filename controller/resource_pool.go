@@ -208,3 +208,52 @@ func TestResourcePoolAlert(c *gin.Context) {
 	}
 	common.ApiSuccess(c, nil)
 }
+
+// GetChannelQuotaAlert returns the channel quota alert configuration. The
+// webhook URL is masked.
+func GetChannelQuotaAlert(c *gin.Context) {
+	config, err := service.GetChannelQuotaAlertConfig()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, config)
+}
+
+// SaveChannelQuotaAlert stores the WeCom group bot the channel quota alerts
+// go to. An empty webhook URL keeps the stored one.
+func SaveChannelQuotaAlert(c *gin.Context) {
+	var config service.ChannelQuotaAlertConfig
+	if err := common.DecodeJson(c.Request.Body, &config); err != nil {
+		common.ApiErrorMsg(c, "invalid request body")
+		return
+	}
+	if err := service.SaveChannelQuotaAlertConfig(config); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	saved, err := service.GetChannelQuotaAlertConfig()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, saved)
+}
+
+// TestChannelQuotaAlert sends a test message to the submitted webhook URL, or
+// to the stored one when the URL is empty.
+func TestChannelQuotaAlert(c *gin.Context) {
+	var request struct {
+		WebhookURL string `json:"webhook_url"`
+		Mentions   string `json:"mentions"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		common.ApiErrorMsg(c, "invalid request body")
+		return
+	}
+	if err := service.SendChannelQuotaAlertTest(c.Request.Context(), request.WebhookURL, request.Mentions); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, nil)
+}

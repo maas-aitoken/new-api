@@ -29,6 +29,7 @@ const (
 	SystemTaskTypeExternalUsageSync    = "external_usage_sync"
 	SystemTaskTypeSubscriptionUsage    = "subscription_usage_alert"
 	SystemTaskTypeResourcePoolAlert    = "resource_pool_alert"
+	SystemTaskTypeChannelQuotaAlert    = "channel_quota_alert"
 )
 
 var ErrSystemTaskLockLost = errors.New("system task lock lost")
