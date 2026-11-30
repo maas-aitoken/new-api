@@ -18,6 +18,7 @@ rate_limit.token_rpm_reached: "This API key has reached its rate limit: maximum 
 distributor.invalid_request: "Invalid request: {{.Error}}"
 distributor.invalid_channel_id: "Invalid channel ID"
 distributor.channel_disabled: "This channel has been disabled"
+distributor.locked_channel_unavailable: "The channel locked for this model is currently unavailable (disabled or removed). Switch this model back to automatic channel selection in the API key settings, or contact the administrator."
 distributor.token_no_model_access: "This token has no access to any models"
 distributor.token_model_forbidden: "This token has no access to model {{.Model}}"
 distributor.token_auto_forbidden: "This token is locked to specific models and cannot use smart routing (model: auto). Specify a model name, or switch the key to smart routing"

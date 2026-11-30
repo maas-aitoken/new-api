@@ -89,6 +89,20 @@ func Distribute() func(c *gin.Context) {
 		if workload := strings.TrimSpace(modelRequest.Workload); workload != "" {
 			common.SetContextKey(c, constant.ContextKeySchedulerWorkload, workload)
 		}
+		if shouldSelectChannel {
+			if raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels)); ok {
+				if channelMap, ok := raw.(map[string]int); ok {
+					if chID, bound := channelMap[modelRequest.Model]; bound && chID > 0 {
+						constraints.AddPin(taskdto.ChannelPin{
+							ChannelId: chID,
+							Source:    taskdto.PinSourceTokenConfig,
+							Rank:      taskdto.PinRankTokenConfig,
+							RetryMode: taskdto.PinRetrySingleAttempt,
+						})
+					}
+				}
+			}
+		}
 		// 能力门控在模型确定前构建：auto 用它筛候选模型，选定模型后再做渠道级收窄。
 		// 未配置、请求体不可用或没有任何模型级声明时返回 nil，行为与改动前一致。
 		_, pinned, _ := constraints.ResolvedPin()

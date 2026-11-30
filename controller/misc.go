@@ -94,6 +94,7 @@ func GetStatus(c *gin.Context) {
 		"hoidc_enforce_sso":             common.HoidcEnforceSso,
 		"hoidc_redirect_origin":         common.HoidcRedirectOrigin,
 		"default_use_auto_group":        setting.DefaultUseAutoGroup,
+		"channel_lock_enabled_groups":   operation_setting.ChannelLockEnabledGroups,
 
 		"password_login_encryption_enabled": common.PasswordLoginEncryptionEnabled,
 
