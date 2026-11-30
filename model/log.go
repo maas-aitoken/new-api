@@ -938,8 +938,8 @@ type Stat struct {
 	ListQuota int64   `json:"list_quota"`
 	Rpm       int     `json:"rpm"`
 	Tpm       int     `json:"tpm"`
-	Total     int64   `json:"total_count"`
-	Fast      int64   `json:"fast_count"`
+	Total     int64   `json:"total_count" gorm:"column:total_count"`
+	Fast      int64   `json:"fast_count" gorm:"column:fast_count"`
 	FastRatio float64 `json:"fast_ratio"`
 }
 
@@ -1005,7 +1005,9 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	if _, _, _, listQuotaDelta, ok := logOtherUsageExprs("logs.other"); ok {
 		listQuota = "logs.quota + " + listQuotaDelta
 	}
-	tx = tx.Select("COALESCE(sum(logs.quota), 0) quota, COALESCE(sum(" + listQuota + "), 0) list_quota")
+	// The totals in one scan.
+	tx = tx.Select("COALESCE(sum(logs.quota), 0) quota, COALESCE(sum("+listQuota+"), 0) list_quota, "+
+		"count(*) total_count, COALESCE(sum(CASE WHEN logs.fast_mode = ? THEN 1 ELSE 0 END), 0) fast_count", true)
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery, err := newStatQuery()
@@ -1013,15 +1015,6 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		return stat, err
 	}
 	rpmTpmQuery = rpmTpmQuery.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
-	countQuery, err := newStatQuery()
-	if err != nil {
-		return stat, err
-	}
-	fastQuery, err := newStatQuery()
-	if err != nil {
-		return stat, err
-	}
-	fastQuery = fastQuery.Where("fast_mode = ?", true)
 
 	// 只统计最近60秒的rpm和tpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
@@ -1041,14 +1034,6 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	}
 	stat.Rpm = rpmTpmStat.Rpm
 	stat.Tpm = rpmTpmStat.Tpm
-	if err := countQuery.Count(&stat.Total).Error; err != nil {
-		common.SysError("failed to query consume log count: " + err.Error())
-		return stat, common.NewMessage("Failed to query statistics")
-	}
-	if err := fastQuery.Count(&stat.Fast).Error; err != nil {
-		common.SysError("failed to query fast consume log count: " + err.Error())
-		return stat, common.NewMessage("Failed to query statistics")
-	}
 	if stat.Total > 0 {
 		stat.FastRatio = float64(stat.Fast) / float64(stat.Total)
 	}
