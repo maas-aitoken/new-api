@@ -109,5 +109,5 @@ func BatchInsertRelayAttempts(attempts []*RelayAttempt) error {
 	if len(attempts) == 0 {
 		return nil
 	}
-	return LOG_DB.CreateInBatches(attempts, len(attempts)).Error
+	return relayAttemptWriteDB().CreateInBatches(attempts, len(attempts)).Error
 }

@@ -111,7 +111,7 @@ func ensureLogRequestId(log *Log) {
 
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
-	return LOG_DB.Create(log).Error
+	return logWriteDB().Create(log).Error
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -218,7 +218,7 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	err = logReadQueryDB(LOG_DB).Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -701,7 +701,7 @@ func applyAutoRoutedFilter(tx *gorm.DB, column string, autoRouted *bool) *gorm.D
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
+	tx, err := filter.apply(logReadQueryDB(LOG_DB))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -829,7 +829,7 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	if err != nil {
 		return nil, 0, err
 	}
-	tx, err := filter.apply(LOG_DB.Where(scope, args...))
+	tx, err := filter.apply(logReadQueryDB(LOG_DB).Where(scope, args...))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -862,7 +862,7 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 // administrator with role sees it. Rows are read one at a time, so an export
 // never holds the whole result in memory.
 func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx))
+	tx, err := filter.apply(logReadQueryDB(LOG_DB.WithContext(ctx)))
 	if err != nil {
 		return err
 	}
@@ -894,7 +894,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 	if err != nil {
 		return err
 	}
-	tx, err := filter.apply(LOG_DB.WithContext(ctx).Where(scope, args...))
+	tx, err := filter.apply(logReadQueryDB(LOG_DB.WithContext(ctx)).Where(scope, args...))
 	if err != nil {
 		return err
 	}
@@ -944,7 +944,7 @@ type Stat struct {
 }
 
 func buildConsumeLogStatQuery(startTimestamp int64, endTimestamp int64, modelName string, scope string, scopeArgs []any, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool, requestId string) (*gorm.DB, error) {
-	tx := LOG_DB.Table("logs").Where("type = ?", LogTypeConsume)
+	tx := logReadTableDB().Where("type = ?", LogTypeConsume)
 	if scope != "" {
 		tx = tx.Where(scope, scopeArgs...)
 	}
@@ -1057,7 +1057,7 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 }
 
 func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0)")
+	tx := logReadTableDB().Select("COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0)")
 	if username != "" {
 		tx = tx.Where("username = ?", username)
 	}
@@ -1078,6 +1078,9 @@ func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelNa
 }
 
 func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
+	if clickHouseRWSplitEnabled() {
+		return 0, nil
+	}
 	var total int64
 	if err := LOG_DB.WithContext(ctx).Model(&Log{}).Where("created_at < ?", targetTimestamp).Count(&total).Error; err != nil {
 		return 0, err
@@ -1091,6 +1094,9 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 	}
 	if nil != ctx.Err() {
 		return 0, ctx.Err()
+	}
+	if clickHouseRWSplitEnabled() {
+		return 0, nil
 	}
 
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {

@@ -95,7 +95,7 @@ func queryModelAvailability(startTimestamp, endTimestamp int64) ([]ModelAvailabi
 		TotalTokens      int64
 		LastCalledAt     int64
 	}
-	err := LOG_DB.Table("logs").
+	err := logReadTableDB().
 		Select("model_name, COUNT(*) AS consume_count, "+
 			"COALESCE(SUM("+streamErrorExpr+"), 0) AS stream_error_count, "+
 			"COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens, "+
@@ -110,7 +110,7 @@ func queryModelAvailability(startTimestamp, endTimestamp int64) ([]ModelAvailabi
 	}
 
 	// A later consume log also excludes an earlier error from failures.
-	succeededRequests := LOG_DB.Table("logs").
+	succeededRequests := logReadTableDB().
 		Select("request_id").
 		Where("type = ?", LogTypeConsume).
 		Where("created_at >= ?", startTimestamp)
@@ -119,7 +119,7 @@ func queryModelAvailability(startTimestamp, endTimestamp int64) ([]ModelAvailabi
 		FailedCount  int64
 		LastCalledAt int64
 	}
-	err = LOG_DB.Table("logs").
+	err = logReadTableDB().
 		Select("model_name, COUNT(DISTINCT request_id) AS failed_count, MAX(created_at) AS last_called_at").
 		Where("type = ?", LogTypeError).
 		Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
