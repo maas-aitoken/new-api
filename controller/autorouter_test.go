@@ -409,7 +409,7 @@ func TestSelfLogEndpointsOnlyReturnTheUsersOwnRows(t *testing.T) {
 	require.True(t, own.Success, own.Message)
 	assert.Contains(t, string(own.Data), `"request_id":"req-mine"`, "自己的留痕可以看到过程")
 	assert.Contains(t, string(own.Data), `"resolved_model":"coder"`)
-	assert.NotContains(t, string(own.Data), "langfuse_trace_url")
+	assert.Contains(t, string(own.Data), `"langfuse_trace_url":"https://langfuse.example/project/p/traces/t?observation=o"`)
 
 	others := callSelfLogEngine(t, router, "/api/auto-route-logs/self/req-others")
 	require.True(t, others.Success, others.Message)

@@ -73,8 +73,5 @@ func GetAutoRouteLog(c *gin.Context) {
 	if err := common.UnmarshalJsonStr(log.Detail, &view.Detail); err != nil {
 		view.Detail = nil
 	}
-	if self {
-		delete(view.Detail, "langfuse_trace_url")
-	}
 	common.ApiSuccess(c, view)
 }
