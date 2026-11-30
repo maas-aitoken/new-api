@@ -19,6 +19,7 @@ rate_limit.token_rpm_reached: "此 API Key 已達到速率限制：每分鐘最�
 distributor.invalid_request: "無效的請求，{{.Error}}"
 distributor.invalid_channel_id: "無效的管道 Id"
 distributor.channel_disabled: "該管道已被禁用"
+distributor.locked_channel_unavailable: "你為該模型鎖定的通道目前不可用（已被停用或下線）。請在 API Key 設定中把該模型改回「所有通道（自動調度）」，或聯絡管理員。"
 distributor.token_no_model_access: "該令牌無權存取任何模型"
 distributor.token_model_forbidden: "該令牌無權存取模型 {{.Model}}"
 distributor.token_auto_forbidden: "該令牌為鎖定模型，不能使用智慧路由（model: auto），請指定具體模型名稱，或把金鑰改成智慧路由"

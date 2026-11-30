@@ -5,6 +5,27 @@ import "strings"
 var DemoSiteEnabled = false
 var SelfUseModeEnabled = false
 
+// ChannelLockEnabledGroups 允许按模型锁定渠道的分组白名单
+// 逗号分隔的分组名，"*" 全放开，空串=关闭
+var ChannelLockEnabledGroups = ""
+
+// ChannelLockAllowedForGroup 判断某分组是否允许锁定渠道
+func ChannelLockAllowedForGroup(group string) bool {
+	s := strings.TrimSpace(ChannelLockEnabledGroups)
+	if s == "" {
+		return false
+	}
+	if s == "*" {
+		return true
+	}
+	for g := range strings.SplitSeq(s, ",") {
+		if strings.TrimSpace(g) == group {
+			return true
+		}
+	}
+	return false
+}
+
 var AutomaticDisableKeywords = []string{
 	"Your credit balance is too low",
 	"This organization has been disabled.",
