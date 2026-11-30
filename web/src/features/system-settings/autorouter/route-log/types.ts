@@ -95,8 +95,11 @@ export type RoutePickCandidate = {
   requests?: number
   /** Five-minute successful/failed outcome samples. */
   samples?: number
-  /** The four normalized routing dimensions. */
   cost_score?: number
+  /** Amounts subtracted from this candidate's utility. */
+  cost_penalty?: number
+  capacity_penalty?: number
+  success_penalty?: number
   capacity?: number
   success?: number
   utility: number
@@ -128,9 +131,17 @@ export type PickDimensions = {
 export type RoutePick = {
   chosen: string
   band: RoutePickCandidate[]
+  quality_scale?: number
+  cost_scale?: number
+  capacity_penalty?: number
+  success_penalty?: number
   /** Current four-dimensional policy; legacy quality/price logs have weight instead. */
   dimensions?: PickDimensions | null
   weight?: number
+  /** Balanced only: the capability need from task difficulty that set the quality and cost weights. */
+  need?: number
+  /** False when no difficulty was available and the neutral need applied. */
+  need_from_difficulty?: boolean
   /** 没配调度器、或这次没估算比较成本时没有。 */
   preview?: RoutePreviewOutcome
 }
@@ -184,6 +195,8 @@ export type RouteTraceContinuation = {
   task_change: number
   threshold: number
   continued: boolean
+  /** The previous route was a fallback, so a classified request ranked again. */
+  previous_fallback?: boolean
 }
 
 /** Legacy pool pressure that forced a previous route to be compared again. */
@@ -203,6 +216,7 @@ export type RouteTraceMode = {
   /** Expected position on the capability (0), balanced (1), cost (2) scale. */
   position?: number
   weight?: number
+  cost_scale?: number
   weights?: PickDimensions | null
   /** Current object policies or legacy numeric cost weights. */
   tiers?: Record<string, PickDimensions | number | null | undefined>
@@ -257,6 +271,7 @@ export type RouteLogTruncation = {
 export type RouteLogDetail = {
   result?: RouteResult
   trace?: RouteTrace
+  langfuse_trace_url?: string
   error?: string
   truncated?: RouteLogTruncation
 }

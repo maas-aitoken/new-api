@@ -138,6 +138,7 @@ func main() {
 
 	// 数据看板
 	go model.UpdateQuotaData()
+	go model.WarmIselfMoveCache()
 
 	if os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
 		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_UPDATE_FREQUENCY"))
@@ -164,6 +165,8 @@ func main() {
 	service.StartAutoRouteLogWriter()
 	// 资源池页的容量池：主节点每分钟按账号数与余量重算动态额度。
 	service.StartCapacityPoolPoller()
+	// TV-Watch 纯度检测自动送检协调器（默认关闭，开启后仅主节点扫描差集并发起提测）。
+	service.StartTvWatchReconciler()
 
 	// Wire task polling adaptor factory (breaks service -> relay import cycle).
 	// Must run before the system task runner starts: the async_task_poll handler
@@ -346,6 +349,12 @@ func InitResources() error {
 	if err = authz.Init(model.DB); err != nil {
 		common.FatalLog(common.LogText("failed to initialize authorization: %s", err.Error()))
 		return err
+	}
+	if common.IsMasterNode {
+		// 在加载能力缓存之前完成非精确模型规则的一次性展开，使缓存从启动起即只读取完全匹配条目。
+		if err := model.MigrateModelNameRulesToExact(); err != nil {
+			common.SysError(common.LogText("failed to migrate model name rules: %s", err.Error()))
+		}
 	}
 	// 能力门控依赖模型级声明缓存；不开启内存渠道缓存时 InitChannelCache 不会被调用，
 	// 因此在启动时无条件加载一次。非主节点可能还没建表，失败只记录不阻断启动。

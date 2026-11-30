@@ -68,6 +68,7 @@ import {
 import type { ChannelSortBy } from '../types'
 import { ChannelSortControl } from './channel-priority-controls'
 import { useChannels } from './channels-provider'
+import { ChannelQuotaAlertButton } from './dialogs/channel-quota-alert-dialog'
 
 const route = getRouteApi('/_authenticated/channels/')
 
@@ -156,6 +157,8 @@ export function ChannelsPrimaryButtons() {
             })
           }}
         />
+
+        <ChannelQuotaAlertButton />
 
         {/* Create Channel */}
         <Tooltip>

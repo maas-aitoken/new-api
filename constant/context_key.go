@@ -23,8 +23,10 @@ const (
 	ContextKeyChannelConstraints     ContextKey = "channel_constraints"
 	ContextKeyTokenModelLimitEnabled ContextKey = "token_model_limit_enabled"
 	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
-	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
-	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
+	// ContextKeyTokenModelChannels 模型渠道的映射
+	ContextKeyTokenModelChannels   ContextKey = "token_model_channels"
+	ContextKeyTokenCrossGroupRetry ContextKey = "token_cross_group_retry"
+	ContextKeyTokenAutoGroups      ContextKey = "token_auto_groups"
 	// ContextKeyTokenRoutingPreference holds the token's parsed *dto.RoutingPreference for Scheduler.
 	ContextKeyTokenRoutingPreference ContextKey = "token_routing_preference"
 	// ContextKeyTokenAutoPreference holds the token's capability/price preference for the "auto" model.
@@ -62,7 +64,7 @@ const (
 	ContextKeyChannelMultiKeyIndex     ContextKey = "channel_multi_key_index"
 	ContextKeyChannelKey               ContextKey = "channel_key"
 	// ContextKeyChannelCostMultiplier 是本次尝试的 <渠道, 模型> 费用倍率（float64，未配置为 1），
-	// 选定渠道时按用户请求一侧的模型名算好，预扣、结算和 relay_attempts.cost_actual 都乘它。
+	// 选定渠道时按用户请求一侧的模型名算好，预扣与结算扣费都乘它（relay_attempts.cost_actual 直接记录乘完倍率的结算扣款）。
 	ContextKeyChannelCostMultiplier ContextKey = "channel_cost_multiplier"
 
 	// ContextKeyChannelCapacityModel 是请求在所选渠道上算额度和计数用的公开名
@@ -138,9 +140,10 @@ const (
 	ContextKeyAdminRejectReason ContextKey = "admin_reject_reason"
 
 	// ContextKeyLanguage stores the user's language preference for i18n
-	ContextKeyLanguage             ContextKey = "language"
-	ContextKeyIsStream             ContextKey = "is_stream"
-	ContextKeyResponseStreamStatus ContextKey = "response_stream_status"
+	ContextKeyLanguage                     ContextKey = "language"
+	ContextKeyIsStream                     ContextKey = "is_stream"
+	ContextKeyResponseStreamStatus         ContextKey = "response_stream_status"
+	ContextKeyResponseStreamFailureWritten ContextKey = "response_stream_failure_written"
 	// 已发给客户端的心跳（": PING"）字节数，值是 *atomic.Int64。重试判断用写出的总字节数减去它，
 	// 判断客户端是否已经收到响应正文：只发过心跳还能重试，收到过正文就不能再重试。
 	ContextKeyStreamHeartbeatBytes ContextKey = "stream_heartbeat_bytes"

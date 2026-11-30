@@ -74,7 +74,7 @@ type CapabilityGateEventQuery struct {
 }
 
 func GetCapabilityGateEvents(query CapabilityGateEventQuery) ([]CapabilityGateEvent, int64, error) {
-	db := LOG_DB.Model(&CapabilityGateEvent{})
+	db := capabilityGateEventReadDB().Model(&CapabilityGateEvent{})
 	// struct 条件只带非零字段，空的筛选项不会参与查询；列名也由 GORM 按方言加引号。
 	db = db.Where(&CapabilityGateEvent{
 		Model:     strings.TrimSpace(query.Model),

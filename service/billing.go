@@ -96,6 +96,8 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			switch relayInfo.BillingSource {
 			case BillingSourceSubscription:
 				checkAndSendSubscriptionQuotaNotify(relayInfo)
+				// 结算后额度档位用完就立即提额
+				RaiseQuotaTierAfterCharge(relayInfo.UserId)
 			case BillingSourceBusiness:
 			default:
 				checkAndSendQuotaNotify(relayInfo, actualQuota-preConsumed, preConsumed)

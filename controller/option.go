@@ -95,6 +95,11 @@ func GetOptions(c *gin.Context) {
 			channelModelWeComBotWebhookKeyConfigured = strings.TrimSpace(value) != ""
 			continue
 		}
+		// The WeCom group bot URLs carry the bot key; the resource pool and
+		// channel pages read them masked through their own endpoints.
+		if k == "resource_pool_alert.webhook_url" || k == "channel_quota_alert.webhook_url" {
+			continue
+		}
 		isSensitiveKey := strings.HasSuffix(k, "Token") ||
 			strings.HasSuffix(k, "Secret") ||
 			strings.HasSuffix(k, "Key") ||
@@ -562,6 +567,9 @@ func UpdateOption(c *gin.Context) {
 	recordManageAudit(c, "option.update", map[string]any{
 		"key": option.Key,
 	})
+	if model.IsModelPricingOption(option.Key) {
+		service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
+	}
 	response := gin.H{
 		"success": true,
 		"message": "",

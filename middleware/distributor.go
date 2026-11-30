@@ -89,33 +89,29 @@ func Distribute() func(c *gin.Context) {
 		if workload := strings.TrimSpace(modelRequest.Workload); workload != "" {
 			common.SetContextKey(c, constant.ContextKeySchedulerWorkload, workload)
 		}
-		// 能力门控在模型确定前构建：auto 用它筛候选模型，选定模型后再做渠道级收窄。
-		// 未配置、请求体不可用或没有任何模型级声明时返回 nil，行为与改动前一致。
-		capabilityGate := service.BuildCapabilityGate(c)
-		_, pinned, _ := constraints.ResolvedPin()
-		// 额度档位用完后，支持 auto 的请求改走 auto，忽略令牌模型池和路由偏好；
-		// 其他接口由计费拦截。业务场景的 key 不受限。
-		scene, _ := common.GetContextKeyType[common.TokenScene](c, constant.ContextKeyTokenScene)
-		businessKey := scene == common.TokenSceneBusiness
-		tierForcedAuto := false
-		if shouldSelectChannel && !pinned && !businessKey && service.IsAutoRouterRequest(c, autorouter.AutoModel) {
-			exhausted, err := model.UserQuotaTierExhausted(c.GetInt("id"))
-			if err != nil {
-				logger.LogError(c, common.LogText("failed to check the quota tier of user %d: %s", c.GetInt("id"), err.Error()))
-			} else if exhausted {
-				modelRequest.Model = autorouter.AutoModel
-				common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, false)
-				common.SetContextKey(c, constant.ContextKeyTokenAutoPreference, "")
-				common.SetContextKey(c, constant.ContextKeyTokenRoutingPreference, nil)
-				tierForcedAuto = true
+		if shouldSelectChannel {
+			if raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels)); ok {
+				if channelMap, ok := raw.(map[string]int); ok {
+					if chID, bound := channelMap[modelRequest.Model]; bound && chID > 0 {
+						constraints.AddPin(taskdto.ChannelPin{
+							ChannelId: chID,
+							Source:    taskdto.PinSourceTokenConfig,
+							Rank:      taskdto.PinRankTokenConfig,
+							RetryMode: taskdto.PinRetrySingleAttempt,
+						})
+					}
+				}
 			}
 		}
+		// 能力门控在模型确定前构建：auto 用它筛候选模型，选定模型后再做渠道级收窄。
+		// 未配置、请求体不可用或没有任何模型级声明时返回 nil，行为与改动前一致。
+		_, pinned, _ := constraints.ResolvedPin()
 		// 令牌的模型配置方式（只在令牌鉴权的请求上有）。智能路由 key 在 chat / responses / messages 上
-		// 不管客户端传什么模型都改走 auto，模型池仍是 auto 的候选范围；embedding、图片等 auto 不支持的
-		// 接口按模型池直接调。smartKeyBlockedFormats 里的格式也是对话，但 auto 改写不了，平台开着 auto 时
-		// 整种格式都拒绝，不然写个具体模型就绕开了 auto。锁定模型 key（含旧令牌的空值）拒绝客户端传的 auto，
-		// 但平台关了 auto 时 "auto" 只是普通模型名，照常按白名单判断；额度档位用完时服务端强制的 auto 不拦。
-		if routingMode, ok := common.GetContextKeyType[common.TokenRoutingMode](c, constant.ContextKeyTokenRoutingMode); ok && shouldSelectChannel && !pinned && !tierForcedAuto {
+		// 不管客户端传什么模型都改走 auto，模型池仍是 auto 的候选范围；hybrid key 允许 auto 或模型池内的
+		// 具体模型；embedding、图片等 auto 不支持的接口按模型池直接调。smartKeyBlockedFormats 里的格式也是
+		// 对话，但 auto 改写不了，平台开着 auto 时智能路由整种格式都拒绝，hybrid 只拒绝 auto。锁定模型 key
+		// （含旧令牌的空值）拒绝客户端传的 auto，但平台关了 auto 时 "auto" 只是普通模型名，照常按白名单判断。
+		if routingMode, ok := common.GetContextKeyType[common.TokenRoutingMode](c, constant.ContextKeyTokenRoutingMode); ok && shouldSelectChannel && !pinned {
 			blockedMessage, blockedFormat := smartKeyBlockedFormats[relayconstant.Path2RelayMode(c.Request.URL.Path)]
 			switch {
 			case routingMode == common.TokenRoutingModeSmart && service.IsAutoRouterRequest(c, autorouter.AutoModel):
@@ -123,7 +119,11 @@ func Distribute() func(c *gin.Context) {
 			case routingMode == common.TokenRoutingModeSmart && blockedFormat && autorouter_setting.GetAutoRouterSetting().Enabled:
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, blockedMessage))
 				return
-			case routingMode != common.TokenRoutingModeSmart && service.IsAutoRouterRequest(c, modelRequest.Model):
+			case routingMode == common.TokenRoutingModeHybrid && service.IsAutoRouterRequest(c, modelRequest.Model):
+			case routingMode == common.TokenRoutingModeHybrid && blockedFormat && modelRequest.Model == autorouter.AutoModel && autorouter_setting.GetAutoRouterSetting().Enabled:
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorHybridAutoUnsupportedFormat))
+				return
+			case routingMode != common.TokenRoutingModeSmart && routingMode != common.TokenRoutingModeHybrid && service.IsAutoRouterRequest(c, modelRequest.Model):
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenAutoForbidden))
 				return
 			}
@@ -133,6 +133,9 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, http.StatusBadRequest, "model auto is not supported for a token pinned to a channel")
 			return
 		}
+		// auto_enforce 打开时 auto 路由请求在全局 shadow 下也按 enforce 处置；
+		// 此刻 autoRouting 已含智能路由 key 改写的 auto。
+		capabilityGate := service.BuildCapabilityGate(c, autoRouting)
 		if !pinned {
 			// Select a channel for the user
 			// check token model mapping
@@ -349,6 +352,10 @@ func Distribute() func(c *gin.Context) {
 					allowedChannels = narrowed
 				}
 				capabilityGate.LogSummary(c)
+			}
+			if len(allowedChannels) == 0 && service.SchedulerEnforcedForRequest(c) {
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "no candidate endpoint", types.ErrorCodeModelNotFound)
+				return
 			}
 			if service.SchedulerClient().Enabled {
 				common.SetContextKey(c, constant.ContextKeySchedulerAllowedChannelIDs, allowedChannels)

@@ -17,6 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
+import { ArrowDown, ArrowUp, ArrowUpDown } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -24,6 +26,7 @@ import {
   staticDataTableClassNames as tableStyles,
   type StaticDataTableColumn,
 } from '@/components/data-table'
+import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
@@ -39,6 +42,7 @@ const priceFormat = { digitsLarge: 4, digitsSmall: 6, abbreviate: false }
 type NumericCandidateKey =
   | 'score'
   | 'cost_score'
+  | 'cost_penalty'
   | 'capacity'
   | 'success'
   | 'utility'
@@ -56,6 +60,89 @@ function scoreColumn(
     cellClassName: tableStyles.topNumericCell,
     cell: (row) => formatScore(row[id]),
   }
+}
+
+/** 可点击排序的数值指标：质量、价格、比较成本、容量、成功；效用分是默认排序。 */
+type SortableMetric = 'score' | 'price' | 'cost' | 'capacity' | 'success'
+
+/** 降序 → 升序 → 默认（效用分降序）三态循环。 */
+type SortState = { metric: SortableMetric; direction: 'desc' | 'asc' } | null
+
+function candidateMetric(
+  row: RoutePickCandidate,
+  metric: SortableMetric
+): number | undefined {
+  let value: number | null | undefined
+  if (metric === 'price') value = row.price
+  else if (metric === 'cost') {
+    value = row.cost_multiplier && row.cost != null ? row.cost : row.price
+  } else value = row[metric]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function sortCandidates(
+  band: RoutePickCandidate[],
+  sort: SortState
+): RoutePickCandidate[] {
+  if (!sort) return band
+  const { metric, direction } = sort
+  const factor = direction === 'desc' ? -1 : 1
+  return [...band].sort((a, b) => {
+    const av = candidateMetric(a, metric)
+    const bv = candidateMetric(b, metric)
+    // 缺失值的行排末尾；其余按指标排，指标相同时保持效用分次序。
+    if (av === undefined) return bv === undefined ? 0 : 1
+    if (bv === undefined) return -1
+    const diff = (av - bv) * factor
+    if (diff !== 0) return diff
+    const au =
+      typeof a.utility === 'number' && Number.isFinite(a.utility)
+        ? a.utility
+        : undefined
+    const bu =
+      typeof b.utility === 'number' && Number.isFinite(b.utility)
+        ? b.utility
+        : undefined
+    if (au === undefined) return bu === undefined ? 0 : 1
+    if (bu === undefined) return -1
+    return bu - au
+  })
+}
+
+function sortableHeader(
+  t: TFunction,
+  title: string,
+  metric: SortableMetric,
+  sort: SortState,
+  onToggle: (metric: SortableMetric) => void
+): StaticDataTableColumn<RoutePickCandidate>['header'] {
+  const active = sort?.metric === metric
+  const direction = active && sort ? sort.direction : undefined
+  let Icon = ArrowUpDown
+  let directionLabel = ''
+  if (direction === 'desc') {
+    Icon = ArrowDown
+    directionLabel = t('Descending')
+  } else if (direction === 'asc') {
+    Icon = ArrowUp
+    directionLabel = t('Ascending')
+  }
+  return (
+    <Button
+      type='button'
+      variant='ghost'
+      size='sm'
+      className='-ms-2 h-7 px-2 font-medium'
+      aria-label={directionLabel ? `${title}: ${directionLabel}` : title}
+      onClick={() => onToggle(metric)}
+    >
+      {title}
+      <Icon
+        className='text-muted-foreground ms-1 size-3.5'
+        aria-hidden='true'
+      />
+    </Button>
+  )
 }
 
 function countColumn(
@@ -110,8 +197,13 @@ export function PickTable(props: {
   truncated?: RouteLogTruncation
 }) {
   const { t, i18n } = useTranslation()
+  const [sortState, setSortState] = useState<{
+    pick: RoutePick
+    sort: SortState
+  } | null>(null)
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const pick = props.pick
+  const sort = sortState?.pick === pick ? sortState.sort : null
   const band = Array.isArray(pick.band) ? pick.band : []
   const schema = routePickSchema(pick)
   const comparesCost = band.some((row) => (row.cost_multiplier ?? 0) > 0)
@@ -121,7 +213,21 @@ export function PickTable(props: {
   const hasCapacityPremium = band.some((row) => (row.capacity_premium ?? 0) > 0)
   const previewOutcome = previewOutcomeLabel(t, pick.preview)
   const bandTruncation = props.truncated?.collections?.['result.pick.band']
+  const deterministic = typeof pick.cost_scale === 'number'
   const omittedProbability = bandTruncation?.omitted_probability
+  const rows = sortCandidates(band, sort)
+  const toggleSort = (metric: SortableMetric) => {
+    setSortState((current) => {
+      const currentSort = current?.pick === pick ? current.sort : null
+      if (currentSort?.metric !== metric) {
+        return { pick, sort: { metric, direction: 'desc' } }
+      }
+      if (currentSort.direction === 'desc') {
+        return { pick, sort: { metric, direction: 'asc' } }
+      }
+      return null
+    })
+  }
 
   const columns: StaticDataTableColumn<RoutePickCandidate>[] = [
     {
@@ -138,13 +244,28 @@ export function PickTable(props: {
         </div>
       ),
     },
-    scoreColumn(
-      'score',
-      schema === 'legacy' ? t('Leaderboard score') : t('Quality')
-    ),
+    {
+      ...scoreColumn(
+        'score',
+        schema === 'legacy' ? t('Leaderboard score') : t('Quality')
+      ),
+      header: sortableHeader(
+        t,
+        schema === 'legacy' ? t('Leaderboard score') : t('Quality'),
+        'score',
+        sort,
+        toggleSort
+      ),
+    },
     {
       id: 'price',
-      header: t('Price per million tokens'),
+      header: sortableHeader(
+        t,
+        t('Price per million tokens'),
+        'price',
+        sort,
+        toggleSort
+      ),
       className: 'h-9 text-right',
       cellClassName: tableStyles.topNumericCell,
       cell: (row) => formatPrice(row.price),
@@ -177,7 +298,7 @@ export function PickTable(props: {
       },
       {
         id: 'cost',
-        header: t('Compared cost'),
+        header: sortableHeader(t, t('Compared cost'), 'cost', sort, toggleSort),
         className: 'h-9 text-right',
         cellClassName: tableStyles.topNumericCell,
         cell: comparedPrice,
@@ -209,10 +330,20 @@ export function PickTable(props: {
   }
 
   if (schema === 'current') {
+    if (deterministic) {
+      columns.push(scoreColumn('cost_penalty', t('Cost penalty')))
+    } else {
+      columns.push(scoreColumn('cost_score', t('Cost score')))
+    }
     columns.push(
-      scoreColumn('cost_score', t('Cost score')),
-      scoreColumn('capacity', t('Capacity')),
-      scoreColumn('success', t('Success'))
+      {
+        ...scoreColumn('capacity', t('Capacity')),
+        header: sortableHeader(t, t('Capacity'), 'capacity', sort, toggleSort),
+      },
+      {
+        ...scoreColumn('success', t('Success')),
+        header: sortableHeader(t, t('Success'), 'success', sort, toggleSort),
+      }
     )
     if (hasRequestShareCapacity) {
       columns.push(countColumn('requests', t('Requests'), locale))
@@ -228,27 +359,64 @@ export function PickTable(props: {
     ),
     cellClassName: cn(tableStyles.topNumericCell, 'font-semibold'),
   })
-  if (schema === 'current') {
+  if (schema === 'current' && !deterministic) {
     columns.push(scoreColumn('probability', t('Probability')))
   }
-
   return (
     <div className='space-y-1'>
       {schema === 'current' && pick.dimensions && (
         <p className='text-muted-foreground text-xs'>
-          {t(
-            'Quality {{quality}}, cost {{cost}}, capacity {{capacity}} and success {{success}}; sampling temperature {{temperature}}.',
-            {
-              quality: formatScore(pick.dimensions.quality),
-              cost: formatScore(pick.dimensions.cost),
-              capacity: formatScore(pick.dimensions.capacity),
-              success: formatScore(pick.dimensions.success),
-              temperature: formatScore(pick.dimensions.temperature),
-            }
-          )}
+          {deterministic
+            ? t(
+                'Quality {{quality}}, cost {{cost}}, capacity {{capacity}} and success {{success}}.',
+                {
+                  quality: formatScore(pick.dimensions.quality),
+                  cost: formatScore(pick.dimensions.cost),
+                  capacity: formatScore(pick.dimensions.capacity),
+                  success: formatScore(pick.dimensions.success),
+                }
+              )
+            : t(
+                'Quality {{quality}}, cost {{cost}}, capacity {{capacity}} and success {{success}}; sampling temperature {{temperature}}.',
+                {
+                  quality: formatScore(pick.dimensions.quality),
+                  cost: formatScore(pick.dimensions.cost),
+                  capacity: formatScore(pick.dimensions.capacity),
+                  success: formatScore(pick.dimensions.success),
+                  temperature: formatScore(pick.dimensions.temperature),
+                }
+              )}
           {comparesCost
             ? ` ${t('The cost multiplier never changes what the user is billed.')}`
             : null}
+        </p>
+      )}
+      {schema === 'current' &&
+        typeof pick.need === 'number' &&
+        Number.isFinite(pick.need) && (
+          <p className='text-muted-foreground text-xs'>
+            {pick.need_from_difficulty
+              ? t(
+                  'Capability need {{need}} from task difficulty sets the capability and cost weights.',
+                  { need: formatScore(pick.need) }
+                )
+              : t(
+                  'No task difficulty was available, so the neutral capability need {{need}} applies.',
+                  { need: formatScore(pick.need) }
+                )}
+          </p>
+        )}
+      {schema === 'current' && deterministic && (
+        <p className='text-muted-foreground text-xs'>
+          {t(
+            'Quality scale {{qualityScale}}. Cost tolerance {{costScale}} per million tokens. Capacity penalty coefficient {{capacityPenalty}}, success penalty coefficient {{successPenalty}}.',
+            {
+              qualityScale: formatScore(pick.quality_scale),
+              costScale: formatPrice(pick.cost_scale),
+              capacityPenalty: formatScore(pick.capacity_penalty),
+              successPenalty: formatScore(pick.success_penalty),
+            }
+          )}
         </p>
       )}
       {schema === 'current' && (
@@ -286,25 +454,30 @@ export function PickTable(props: {
       {bandTruncation && (
         <>
           <p className='text-muted-foreground text-xs'>
-            {typeof omittedProbability === 'number' &&
-            Number.isFinite(omittedProbability)
-              ? t(
+            {deterministic ||
+            typeof omittedProbability !== 'number' ||
+            !Number.isFinite(omittedProbability)
+              ? t('Showing {{kept}} of {{total}} compared models.', {
+                  kept: bandTruncation.kept,
+                  total: bandTruncation.total,
+                })
+              : t(
                   'Showing {{kept}} of {{total}} compared models; omitted sampling probability {{probability}}.',
                   {
                     kept: bandTruncation.kept,
                     total: bandTruncation.total,
                     probability: formatScore(omittedProbability),
                   }
-                )
-              : t('Showing {{kept}} of {{total}} compared models.', {
-                  kept: bandTruncation.kept,
-                  total: bandTruncation.total,
-                })}
+                )}
           </p>
           <p className='text-muted-foreground text-xs'>
-            {t(
-              'Retained candidates keep their scores and probabilities from the full comparison.'
-            )}
+            {deterministic
+              ? t(
+                  'Retained candidates keep their scores from the full comparison.'
+                )
+              : t(
+                  'Retained candidates keep their scores and probabilities from the full comparison.'
+                )}
           </p>
         </>
       )}
@@ -312,7 +485,7 @@ export function PickTable(props: {
         className={tableStyles.sectionContainer}
         headerRowClassName={tableStyles.mutedHeaderRow}
         columns={columns}
-        data={band}
+        data={rows}
         getRowKey={(row) => row.model}
         getRowClassName={(row) =>
           cn(row.model === pick.chosen && 'bg-success/10')

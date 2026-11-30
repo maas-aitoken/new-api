@@ -47,6 +47,18 @@ func TestDefaultsFromTaskModelsJSON(t *testing.T) {
 		assert.Equal(t, 0.2, weights.Capacity, preference)
 		assert.Equal(t, 0.2, weights.Success, preference)
 	}
+	// 均衡按难度在三档之间滑动：最简单等于成本优先，中等等于原均衡，最难等于能力优先。
+	for need, preference := range map[float64]string{0: autorouter.PreferenceCost, 0.5: autorouter.PreferenceBalanced, 1: autorouter.PreferenceCapability} {
+		want := DefaultPreferenceWeights[preference]
+		got := autorouter.AdaptiveWeights(need, DefaultPreferenceWeights[autorouter.PreferenceBalanced])
+		assert.InDelta(t, want.Quality, got.Quality, 1e-9, preference)
+		assert.InDelta(t, want.Cost, got.Cost, 1e-9, preference)
+		assert.Equal(t, want.Capacity, got.Capacity, preference)
+		assert.Equal(t, want.Success, got.Success, preference)
+	}
+	for _, preference := range autorouter.Preferences {
+		assert.Equal(t, preference == autorouter.PreferenceBalanced, s.Policy(preference).Adaptive, preference)
+	}
 }
 
 // 质量/成本选择需要每个画像下各模型的榜单分，首次启动用内嵌文件里的 evidence 播种。
@@ -110,9 +122,8 @@ func TestPolicyResolvesPreferenceAndWeight(t *testing.T) {
 		{"a weight above one is capped", "cost", "", autorouter.PreferenceWeights{"cost": {Quality: 1, Cost: 7}}, "cost", 1},
 		{"NaN becomes zero", "cost", "", autorouter.PreferenceWeights{"cost": {Quality: 1, Cost: math.NaN()}}, "cost", 0},
 		{"infinity is capped", "cost", "", autorouter.PreferenceWeights{"cost": {Quality: 1, Cost: math.Inf(1)}}, "cost", 1},
-		{"an adaptive key starts from the balanced weight", "adaptive", "cost", nil, "adaptive", 0.2},
-		{"a key without one follows an adaptive platform default", "", "adaptive", nil, "adaptive", 0.2},
-		{"the balanced weight the admin set is where an adaptive request starts", "adaptive", "", autorouter.PreferenceWeights{"balanced": {Quality: 0.88, Cost: 0.12}}, "adaptive", 0.12},
+		{"a key still stored as the retired adaptive preference uses the platform default", "adaptive", "cost", nil, "cost", 0.4},
+		{"a platform default still stored as adaptive falls to balanced", "", "adaptive", nil, "balanced", 0.2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -122,29 +133,6 @@ func TestPolicyResolvesPreferenceAndWeight(t *testing.T) {
 			assert.Equal(t, tt.wantWeight, policy.DimensionWeights.Cost)
 		})
 	}
-}
-
-// 自适应请求从三档权重里读本次的权重，三档都要按同样的规则限幅，
-// 选项里写了 adaptive 这个键也不能当成一档。
-func TestPolicyCarriesTheTierWeightsAnAdaptiveRequestReads(t *testing.T) {
-	setting := GetAutoRouterSetting()
-	saved := *setting
-	t.Cleanup(func() { *setting = saved })
-
-	setting.PreferenceWeights = autorouter.PreferenceWeights{
-		"capability": {Quality: -1, Cost: -1, Capacity: 2, Success: math.NaN(), Temperature: 0.2},
-		"cost":       {Quality: 1, Cost: 7, Capacity: 0.4, Success: 0.5, Temperature: 0.6},
-		"adaptive":   {Cost: 0.5},
-	}
-	policy := setting.Policy("adaptive")
-	assert.Equal(t, autorouter.DimensionWeights{Quality: 0, Capacity: 1, Temperature: 0.2}, policy.Tiers["capability"])
-	assert.Equal(t, autorouter.DimensionWeights{Quality: 1, Cost: 1, Capacity: 0.4, Success: 0.5, Temperature: 0.6}, policy.Tiers["cost"])
-	assert.InDelta(t, 0.4, policy.Tiers["balanced"].Quality, 1e-9)
-	assert.Equal(t, 0.2, policy.Tiers["balanced"].Cost)
-	assert.Equal(t, 0.2, policy.Tiers["balanced"].Capacity)
-	assert.Equal(t, 0.2, policy.Tiers["balanced"].Success)
-	assert.Equal(t, 0.12, policy.Tiers["balanced"].Temperature)
-	assert.Equal(t, DefaultPreferenceWeights[autorouter.PreferenceBalanced], policy.DimensionWeights)
 }
 
 func TestPolicyAllZeroDimensionsFallBackToTheBuiltInTier(t *testing.T) {
@@ -420,6 +408,12 @@ func TestValidateOption(t *testing.T) {
 		{"autorouter_setting.max_runes", "-1", false},
 		{"autorouter_setting.cache_ttl_seconds", "0", false},
 		{"autorouter_setting.cache_ttl_seconds", "7200", true},
+		{"autorouter_setting.max_retries", "0", true},
+		{"autorouter_setting.max_retries", "10", true},
+		{"autorouter_setting.max_retries", "100", true},
+		{"autorouter_setting.max_retries", "-1", false},
+		{"autorouter_setting.max_retries", "101", false},
+		{"autorouter_setting.max_retries", "2.5", false},
 		{"autorouter_setting.rank_refresh_interval_hours", "0", false},
 		{"autorouter_setting.rank_refresh_interval_hours", "24", true},
 		{"autorouter_setting.upgrade_benefit", "0.5", true},
@@ -432,7 +426,7 @@ func TestValidateOption(t *testing.T) {
 		{"autorouter_setting.difficulty_efforts", `["low","extreme"]`, false},
 		{"autorouter_setting.difficulty_efforts", `low`, false},
 		{"autorouter_setting.default_preference", "cost", true},
-		{"autorouter_setting.default_preference", "adaptive", true},
+		{"autorouter_setting.default_preference", "adaptive", false},
 		{"autorouter_setting.default_preference", "cheap", false},
 		{"autorouter_setting.preference_weights", `{"balanced":{"quality":0.8,"cost":0.1,"capacity":0.2,"success":0.3,"temperature":0}}`, true},
 		{"autorouter_setting.preference_weights", `{"balanced":{"quality":2}}`, false},

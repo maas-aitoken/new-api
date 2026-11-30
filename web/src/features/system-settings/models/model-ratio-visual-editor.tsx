@@ -47,16 +47,21 @@ import {
   useDataTable,
 } from '@/components/data-table'
 import { Button } from '@/components/ui/button'
-import { useModelPricing } from '@/features/model-pricing/api'
+import {
+  useModelPricing,
+  type ModelPricingEntry,
+} from '@/features/model-pricing/api'
+import { ChannelMultipliersSection } from '@/features/model-pricing/channel-multipliers-section'
 import {
   applyPricingDraft,
   PRICING_KEYS,
+  pricingFromDraft,
   pricingOptions,
   pricingRows,
+  type PricingValues,
 } from '@/features/model-pricing/pricing'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { splitPluginBillingExprKey } from '@/features/pricing/lib/plugin-pricing'
-import { useMediaQuery } from '@/hooks'
 
 import { safeJsonParse } from '../utils/json-parser'
 import type { PricingMode } from './model-pricing-core'
@@ -65,7 +70,6 @@ import {
   ModelPricingIssueSummary,
 } from './model-pricing-issue-alerts'
 import {
-  ModelPricingEditorPanel,
   type ModelPricingEditorPanelHandle,
   ModelPricingSheet,
   type ModelRatioData,
@@ -162,9 +166,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
 ) {
   const { t } = useTranslation()
   const { models: pricingModels } = usePricingData()
-  const isMobile = useMediaQuery('(max-width: 767px)')
   const [sheetOpen, setSheetOpen] = useState(false)
-  const [editorOpen, setEditorOpen] = useState(false)
   const [editData, setEditData] = useState<ModelRatioData | null>(null)
   const [panelDirty, setPanelDirty] = useState(false)
   const pricingConfig = useModelPricing(
@@ -432,29 +434,25 @@ const ModelRatioVisualEditorComponent = forwardRef<
         pluginBillingExpr: editableModel.pluginBillingExpr,
         requestRuleExpr: editableModel.requestRuleExpr,
       })
-      setEditorOpen(true)
-      if (isMobile) setSheetOpen(true)
+      setSheetOpen(true)
     },
-    [isMobile]
+    []
   )
 
   const closeEditor = useCallback(() => {
     setEditData(null)
-    setEditorOpen(false)
     setSheetOpen(false)
   }, [])
 
-  // The panel does not report when it closes, so only an open one counts.
-  const editorShown = isMobile ? sheetOpen : editorOpen
+  // The panel does not report when it closes, so only an open sheet counts.
   useEffect(() => {
-    onEditorDirtyChange?.(editorShown && panelDirty)
-  }, [editorShown, panelDirty, onEditorDirtyChange])
+    onEditorDirtyChange?.(sheetOpen && panelDirty)
+  }, [sheetOpen, panelDirty, onEditorDirtyChange])
 
   const handleAdd = useCallback(() => {
     setEditData(null)
-    setEditorOpen(true)
-    if (isMobile) setSheetOpen(true)
-  }, [isMobile])
+    setSheetOpen(true)
+  }, [])
 
   const handleGlobalFilterChange = useCallback<OnChangeFn<string>>(
     (updater) => {
@@ -462,7 +460,6 @@ const ModelRatioVisualEditorComponent = forwardRef<
         const next = typeof updater === 'function' ? updater(previous) : updater
         if (next !== previous) {
           setEditData(null)
-          setEditorOpen(false)
           setSheetOpen(false)
         }
         return next
@@ -682,7 +679,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     }
 
     let sourceData = editData
-    if (editorOpen && editorPanelRef.current) {
+    if (sheetOpen && editorPanelRef.current) {
       const committed = await editorPanelRef.current.commitDraft()
       if (!committed) return
       sourceData = committed
@@ -704,19 +701,19 @@ const ModelRatioVisualEditorComponent = forwardRef<
       ...new Set([sourceData.name, ...targetNames]),
     ])
     table.resetRowSelection()
-    toast.success(
+      toast.success(
       t('Applied {{name}} pricing to {{count}} models', {
         name: sourceData.name,
         count: targetNames.length,
       })
     )
-  }, [editData, editorOpen, persistPricingData, t, table])
+  }, [editData, sheetOpen, persistPricingData, t, table])
 
   useImperativeHandle(
     ref,
     () => ({
       commitOpenEditor: async () => {
-        if (!editorOpen || !editorPanelRef.current) return true
+        if (!sheetOpen || !editorPanelRef.current) return true
         const data = await editorPanelRef.current.commitDraft()
         if (!data) return false
         persistPricingData(data)
@@ -725,7 +722,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       },
       closeEditor,
     }),
-    [editorOpen, persistPricingData, closeEditor]
+    [sheetOpen, persistPricingData, closeEditor]
   )
 
   const hasRows = table.getRowModel().rows.length > 0
@@ -746,8 +743,36 @@ const ModelRatioVisualEditorComponent = forwardRef<
     ? models.find((model) => model.name === editData.name)
     : undefined
   const changedEditRow = editRow?.isDraftChanged ? editRow : undefined
+  const loadedPricingEntry = pricingConfig.data?.entries.find(
+    (entry) => entry.model_name === editData?.name
+  )
+  const channelMultiplierEntry = useMemo<ModelPricingEntry | null>(() => {
+    if (!editData?.name) return null
+    let draftEffective: PricingValues = {}
+    try {
+      draftEffective = pricingFromDraft(editData)
+    } catch {
+      draftEffective = loadedPricingEntry?.effective ?? {}
+    }
+    const hasDraftPrice =
+      draftEffective.ModelPrice !== undefined ||
+      draftEffective.ModelRatio !== undefined ||
+      Boolean(editData.billingExpr?.trim())
+    return {
+      model_name: editData.name,
+      version: loadedPricingEntry?.version ?? '',
+      configured: loadedPricingEntry?.configured ?? {},
+      effective: hasDraftPrice
+        ? { ...loadedPricingEntry?.effective, ...draftEffective }
+        : (loadedPricingEntry?.effective ?? {}),
+      cache_write_mode: loadedPricingEntry?.cache_write_mode,
+      billing_details: loadedPricingEntry?.billing_details,
+      usage_schema: loadedPricingEntry?.usage_schema,
+      plugin_variants: loadedPricingEntry?.plugin_variants,
+    }
+  }, [editData, loadedPricingEntry])
   const scrollHeader =
-    changedEditRow || editIssues ? (
+    changedEditRow || editIssues || channelMultiplierEntry ? (
       <>
         {changedEditRow && (
           <PriceChangeCard
@@ -756,6 +781,13 @@ const ModelRatioVisualEditorComponent = forwardRef<
           />
         )}
         {editIssues && <ModelPricingIssueDetails issues={editIssues} />}
+        {editData?.name && channelMultiplierEntry && (
+          <ChannelMultipliersSection
+            modelName={editData.name}
+            entry={channelMultiplierEntry}
+            className='rounded-lg border p-3'
+          />
+        )}
       </>
     ) : undefined
 
@@ -787,7 +819,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       <div
         role='region'
         aria-label={t('Model prices')}
-        className='grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4 md:grid-cols-[minmax(300px,0.72fr)_minmax(520px,1.28fr)] xl:grid-cols-[minmax(320px,0.68fr)_minmax(640px,1.32fr)]'
+        className='grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4'
       >
         <div className='flex min-h-0 min-w-0 flex-col gap-3'>
           <DataTableToolbar
@@ -903,47 +935,6 @@ const ModelRatioVisualEditorComponent = forwardRef<
 
           {hasRows && <DataTablePagination table={table} />}
         </div>
-
-        <div className='hidden min-h-0 min-w-0 md:block'>
-          {editorOpen ? (
-            <ModelPricingEditorPanel
-              ref={editorPanelRef}
-              editData={editData}
-              scrollHeader={scrollHeader}
-              onDirtyChange={setPanelDirty}
-              pluginVariants={
-                pricingConfig.data?.entries.find(
-                  (entry) => entry.model_name === editData?.name
-                )?.plugin_variants
-              }
-              usageSchema={
-                pricingConfig.data?.entries.find(
-                  (entry) => entry.model_name === editData?.name
-                )?.usage_schema
-              }
-              onSave={onSave}
-              isSaving={isSaving}
-              className='h-full min-h-0'
-            />
-          ) : (
-            <div className='bg-card text-muted-foreground flex h-full min-h-0 flex-col items-center justify-center gap-3 rounded-xl border border-dashed p-6 text-center'>
-              <div className='text-foreground text-base font-medium'>
-                {t('Select a model to edit pricing')}
-              </div>
-              <p className='max-w-sm text-sm'>
-                {t(
-                  'Use the full-width table to scan prices, then select a row to edit it here.'
-                )}
-              </p>
-              {filterMode !== 'unset' && (
-                <Button variant='outline' onClick={handleAdd}>
-                  <Plus data-icon='inline-start' />
-                  {t('Add model')}
-                </Button>
-              )}
-            </div>
-          )}
-        </div>
       </div>
 
       <DataTableBulkActions table={table} entityName={t('model')}>
@@ -955,28 +946,18 @@ const ModelRatioVisualEditorComponent = forwardRef<
         </Button>
       </DataTableBulkActions>
 
-      {isMobile && (
-        <ModelPricingSheet
-          ref={editorPanelRef}
-          open={sheetOpen}
-          onOpenChange={setSheetOpen}
-          editData={editData}
-          scrollHeader={scrollHeader}
-          onDirtyChange={setPanelDirty}
-          pluginVariants={
-            pricingConfig.data?.entries.find(
-              (entry) => entry.model_name === editData?.name
-            )?.plugin_variants
-          }
-          usageSchema={
-            pricingConfig.data?.entries.find(
-              (entry) => entry.model_name === editData?.name
-            )?.usage_schema
-          }
-          onSave={onSave}
-          isSaving={isSaving}
-        />
-      )}
+      <ModelPricingSheet
+        ref={editorPanelRef}
+        open={sheetOpen}
+        onOpenChange={setSheetOpen}
+        editData={editData}
+        scrollHeader={scrollHeader}
+        onDirtyChange={setPanelDirty}
+        pluginVariants={loadedPricingEntry?.plugin_variants}
+        usageSchema={loadedPricingEntry?.usage_schema}
+        onSave={onSave}
+        isSaving={isSaving}
+      />
     </div>
   )
 })

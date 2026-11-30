@@ -32,11 +32,13 @@ const (
 	defaultConsulTimeoutSeconds       = 10
 	// The only CONSUL_* setting the config key may set; it selects a ClickHouse
 	// entry and is not needed to reach Consul.
-	consulClickHouseConfigNameEnv = "CONSUL_CLICKHOUSE_CONFIG_KEY"
-	clickHouseConsulAddressEnv    = "CK_CONSUL_HTTP_ADDR"
-	clickHouseConsulTokenEnv      = "CK_CONSUL_HTTP_TOKEN"
-	clickHouseConsulPathEnv       = "CK_CONSUL_KV_PATH"
-	clickHouseConsulConfigKeyEnv  = "CK_CONSUL_CONFIG_KEY"
+	consulClickHouseConfigNameEnv      = "CONSUL_CLICKHOUSE_CONFIG_KEY"
+	clickHouseConsulAddressEnv         = "CK_CONSUL_HTTP_ADDR"
+	clickHouseConsulTokenEnv           = "CK_CONSUL_HTTP_TOKEN"
+	clickHouseConsulPathEnv            = "CK_CONSUL_KV_PATH"
+	clickHouseConsulLegacyPathEnv      = "CK_CONSUL_KV_DB_PATH"
+	clickHouseConsulConfigKeyEnv       = "CK_CONSUL_CONFIG_KEY"
+	clickHouseConsulLegacyConfigKeyEnv = "CK_CONSUL_CLICKHOUSE_CONFIG_KEY"
 )
 
 type clickHouseConfig struct {
@@ -58,7 +60,7 @@ type clickHouseConfig struct {
 // startup fails only if CONSUL_KV_DB_PATH is set and LOG_SQL_DSN is empty.
 func LoadConsulConfig() (string, error) {
 	configPath := strings.Trim(strings.TrimSpace(os.Getenv("CONSUL_KV_CONFIG_PATH")), "/")
-	dbPath := strings.Trim(strings.TrimSpace(os.Getenv("CONSUL_KV_DB_PATH")), "/")
+	dbPath := configuredClickHouseConsulPath(strings.Trim(strings.TrimSpace(os.Getenv("CONSUL_KV_DB_PATH")), "/"))
 	if configPath == "" && dbPath == "" {
 		return os.Getenv("LOG_SQL_DSN"), nil
 	}
@@ -68,10 +70,20 @@ func LoadConsulConfig() (string, error) {
 		return logDSN, nil
 	}
 	SysError(LogText("failed to load Consul config, using environment variables: %s", err.Error()))
-	if logDSN = os.Getenv("LOG_SQL_DSN"); logDSN != "" || dbPath == "" {
+	if logDSN = os.Getenv("LOG_SQL_DSN"); logDSN != "" || configuredClickHouseConsulPath(dbPath) == "" {
 		return logDSN, nil
 	}
 	return "", fmt.Errorf("log database unavailable from Consul and LOG_SQL_DSN is empty: %w", err)
+}
+
+func configuredClickHouseConsulPath(fallback string) string {
+	if path := strings.Trim(strings.TrimSpace(os.Getenv(clickHouseConsulPathEnv)), "/"); path != "" {
+		return path
+	}
+	if path := strings.Trim(strings.TrimSpace(os.Getenv(clickHouseConsulLegacyPathEnv)), "/"); path != "" {
+		return path
+	}
+	return fallback
 }
 
 // loadConsulStartupConfig reads the config key first so it can set
@@ -110,10 +122,7 @@ func loadConsulStartupConfig(ctx context.Context, configPath, dbPath string, pro
 	if clickHouseToken == "" {
 		clickHouseToken = token
 	}
-	clickHousePath := strings.Trim(strings.TrimSpace(os.Getenv(clickHouseConsulPathEnv)), "/")
-	if clickHousePath == "" {
-		clickHousePath = dbPath
-	}
+	clickHousePath := configuredClickHouseConsulPath(dbPath)
 	if clickHousePath == "" {
 		return os.Getenv("LOG_SQL_DSN"), nil
 	}
@@ -303,6 +312,9 @@ func selectClickHouseConfig(configs map[string]clickHouseConfig) (string, clickH
 		return "", clickHouseConfig{}, fmt.Errorf("Consul KV value contains no clickhouse configuration")
 	}
 	name := strings.TrimSpace(os.Getenv(clickHouseConsulConfigKeyEnv))
+	if name == "" {
+		name = strings.TrimSpace(os.Getenv(clickHouseConsulLegacyConfigKeyEnv))
+	}
 	if name == "" {
 		name = strings.TrimSpace(os.Getenv(consulClickHouseConfigNameEnv))
 	}

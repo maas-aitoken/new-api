@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -530,8 +531,8 @@ func TestDistributeAutoRewritesStoredBodyModel(t *testing.T) {
 		"透传渠道原样转发存储的请求体，里面的 model 必须是解析后的模型而不是 auto")
 }
 
-// 额度档位用完后，指定模型的对话请求改走 auto，令牌的模型池也不再限制候选。
-func TestDistributeRoutesUsedUpQuotaTierThroughAuto(t *testing.T) {
+// 额度档位用完不影响选路：指定模型的请求照常用这个模型，锁定模型 key 照常拒绝 auto。
+func TestDistributeKeepsModelPastQuotaTier(t *testing.T) {
 	db := setupAutoRoutingDistribute(t, []string{"general"}, map[int][]string{1: {"general", "fixed"}})
 	useModelPrices(t, map[string]float64{"general": 1, "fixed": 1})
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.QuotaData{}))
@@ -541,7 +542,7 @@ func TestDistributeRoutesUsedUpQuotaTierThroughAuto(t *testing.T) {
 	require.NoError(t, db.Create(&user).Error)
 	plan := model.SubscriptionPlan{Title: "v1", TotalAmount: 100, DurationUnit: model.SubscriptionDurationYear, DurationValue: 1, Enabled: true}
 	require.NoError(t, db.Create(&plan).Error)
-	sub := model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 100, AmountUsed: 40, StartTime: 1, EndTime: 1 << 40, Status: "active", Source: model.SubscriptionSourceQuotaTier}
+	sub := model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 100, AmountUsed: 130, StartTime: 1, EndTime: 1 << 40, Status: "active", Source: model.SubscriptionSourceQuotaTier}
 	require.NoError(t, db.Create(&sub).Error)
 	asTierUser := func(c *gin.Context) {
 		c.Set("id", user.Id)
@@ -556,25 +557,9 @@ func TestDistributeRoutesUsedUpQuotaTierThroughAuto(t *testing.T) {
 	assert.Equal(t, "fixed", originalModel)
 	assert.Equal(t, body, stored)
 
-	require.NoError(t, db.Model(&sub).Update("amount_used", 130).Error)
-	stored, originalModel, recorder = serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9611, body, asTierUser)
-	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-	assert.Equal(t, "general", originalModel)
-	assert.JSONEq(t, `{"model":"general","messages":[{"role":"user","content":"hello"}]}`, stored)
-
-	// 锁定模型 key 本来拒绝客户端传的 auto；档位用完时服务端已经强制走 auto，这时不拦。
-	_, originalModel, recorder = serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9611,
+	_, _, recorder = serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9611,
 		`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`, asTierUser)
-	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-	assert.Equal(t, "general", originalModel)
-
-	// A business-scene key does not use the quota, so it keeps its model.
-	stored, originalModel, recorder = serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9612, body, asTierUser, func(c *gin.Context) {
-		common.SetContextKey(c, constant.ContextKeyTokenScene, common.TokenSceneBusiness)
-	})
-	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-	assert.Equal(t, "fixed", originalModel)
-	assert.Equal(t, body, stored)
+	assert.Equal(t, http.StatusForbidden, recorder.Code)
 }
 
 // 智能路由 key 的对话请求不管传什么模型都改走 auto，模型池是 auto 的候选范围；
@@ -646,6 +631,48 @@ func TestDistributeLockedKeyRejectsAuto(t *testing.T) {
 		assert.Equal(t, "auto", originalModel)
 		assert.Equal(t, body, stored)
 	})
+}
+
+func TestDistributeHybridKeyAllowsAutoAndNamedModels(t *testing.T) {
+	setupAutoRoutingDistribute(t, []string{"general"}, map[int][]string{1: {"general", "private-model"}})
+	useModelPrices(t, map[string]float64{"general": 1, "private-model": 1})
+	hybridKey := func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyTokenRoutingMode, common.TokenRoutingModeHybrid)
+	}
+
+	autoBody := `{"model":"auto","messages":[{"role":"user","content":"hello"}]}`
+	stored, originalModel, recorder := serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9641, autoBody, hybridKey)
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "general", originalModel)
+	assert.JSONEq(t, `{"model":"general","messages":[{"role":"user","content":"hello"}]}`, stored)
+
+	namedBody := `{"model":"private-model","messages":[{"role":"user","content":"hello"}]}`
+	stored, originalModel, recorder = serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9642, namedBody, hybridKey)
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "private-model", originalModel)
+	assert.Equal(t, namedBody, stored)
+
+	poolKey := func(c *gin.Context) {
+		hybridKey(c)
+		common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+		common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{"private-model": true})
+	}
+	_, _, recorder = serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9643,
+		`{"model":"general","messages":[{"role":"user","content":"hello"}]}`, poolKey)
+	assert.Equal(t, http.StatusForbidden, recorder.Code, "a hybrid key still enforcing its model pool on named models")
+
+	_, _, recorder = serveAutoRoutingRequestIn(t, "/v1/completions", "default", 9644,
+		`{"model":"auto","prompt":"hello"}`, hybridKey)
+	assert.Equal(t, http.StatusForbidden, recorder.Code, "auto is not available on formats the auto router cannot serve")
+
+	geminiBody := `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`
+	_, _, recorder = serveAutoRoutingRequestIn(t, "/v1beta/models/auto:generateContent", "default", 9645, geminiBody, hybridKey)
+	assert.Equal(t, http.StatusForbidden, recorder.Code)
+
+	stored, originalModel, recorder = serveAutoRoutingRequestIn(t, "/v1beta/models/private-model:generateContent", "default", 9646, geminiBody, hybridKey)
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "private-model", originalModel)
+	assert.Equal(t, geminiBody, stored)
 }
 
 // Gemini 原生格式（模型名在 URL 里）和 /v1/completions 都是对话，但 auto 改写不了：智能路由 key 在里面
@@ -1031,7 +1058,7 @@ func TestDistributeAutoPicksByQualityAndUserPrice(t *testing.T) {
 				common.SetContextKey(c, constant.ContextKeyTokenAutoPreference, autorouter.PreferenceCapability)
 			})
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		assert.Equal(t, "opus-x", originalModel, "同样的候选和价格，能力优先的 key 不拿便宜的 sonnet-x 换分数")
+		assert.Equal(t, "sonnet-x", originalModel, "质量差距不足以覆盖成本差异时，能力优先也选成本更低的模型")
 	})
 
 	t.Run("the fallback never picks an unpriced model either", func(t *testing.T) {
@@ -1134,7 +1161,7 @@ func TestDistributeAutoComparesThePlatformCost(t *testing.T) {
 		assert.Equal(t, "pick-x", band["pick-x"].Model)
 		assert.Equal(t, 8.0, band["pick-x"].Price)
 		assert.Equal(t, 2.0, band["pick-x"].Cost)
-		assert.Equal(t, 1.0, band["pick-x"].CostScore)
+		assert.Less(t, band["pick-x"].CostPenalty, band["alt-y"].CostPenalty)
 		assert.Equal(t, autorouter.CostSourceExpected, band["pick-x"].CostSource)
 		assert.Equal(t, 1.0, band["alt-y"].CostMultiplier, "an unconfigured channel counts as 1")
 	})
@@ -1279,7 +1306,7 @@ func TestDistributeAutoAsksTheSchedulerPreviewWhenItDecides(t *testing.T) {
 		assert.Equal(t, "pick-x", pick.Model)
 		assert.Equal(t, 8.0, pick.Price)
 		assert.Equal(t, 2.0, pick.Cost)
-		assert.Equal(t, 1.0, pick.CostScore)
+		assert.Positive(t, pick.CostPenalty)
 		assert.Equal(t, autorouter.CostSourceScheduler, pick.CostSource)
 		assert.Equal(t, "pick-x", originalModel)
 		assert.Equal(t, []int{1, 2}, allowed["pick-x"], "the preview gets the same channel scope as the real schedule")
@@ -1404,4 +1431,80 @@ func TestDistributeAutoPricesTieredModelsAtTheirOwnEstimatedLength(t *testing.T)
 	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 	assert.Equal(t, "claude-sonnet-4-5-tier", originalModel,
 		"opus 的 tokenizer 把同一段文本切得更长，落进 10 倍价格的长档；两者分数只差 0.01，所以选便宜的 sonnet")
+}
+
+func TestDistributeRejectsEmptyChannelsBeforeScheduler(t *testing.T) {
+	setupAutoRoutingDistribute(t, []string{"gpt-5"}, map[int][]string{1: {"other"}})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("empty channel scope must not reach Scheduler")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{Enabled: true, Mode: "enforced", BaseURL: server.URL, Token: "test", Timeout: time.Second})
+	t.Cleanup(func() { service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{}) })
+	_, _, recorder := serveAutoRoutingRequest(t, "/v1/chat/completions", 9670,
+		`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "no candidate endpoint")
+}
+
+// 渠道模型费用倍率在选定渠道时按请求侧模型名写入上下文供计费结算读取，不随模型映射或上游流式回报快照名变化。
+func TestSetupContextCostMultiplierKeysByRequestModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name           string
+		channelModels  string
+		costMultiplier map[string]float64
+		requestModel   string
+		upstreamModel  string
+		want           float64
+	}{
+		{
+			name:           "aliases mapped to one upstream keep their own multiplier",
+			channelModels:  "gpt-4o,gpt-4o-latest",
+			costMultiplier: map[string]float64{"gpt-4o": 0.8, "gpt-4o-latest": 0.5, "gpt-4o-2024-08-06": 9},
+			requestModel:   "gpt-4o-latest",
+			upstreamModel:  "gpt-4o-2024-08-06",
+			want:           0.5,
+		},
+		{
+			name:           "upstream name reported by a streaming response does not matter",
+			channelModels:  "claude-sonnet-4-5",
+			costMultiplier: map[string]float64{"claude-sonnet-4-5": 0.6},
+			requestModel:   "claude-sonnet-4-5",
+			upstreamModel:  "claude-sonnet-4-5-20250929",
+			want:           0.6,
+		},
+		{
+			name:           "effort variant falls back to the channel model it matched",
+			channelModels:  "gpt-5",
+			costMultiplier: map[string]float64{"gpt-5": 0.7},
+			requestModel:   "gpt-5-high",
+			upstreamModel:  "gpt-5",
+			want:           0.7,
+		},
+		{
+			name:          "unconfigured multiplier defaults to 1",
+			channelModels: "gpt-4o",
+			requestModel:  "gpt-4o",
+			upstreamModel: "gpt-4o",
+			want:          1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			channel := &model.Channel{Id: 7, Models: tt.channelModels}
+			channel.SetSetting(dto.ChannelSettings{CostMultiplierMap: tt.costMultiplier})
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			require.Nil(t, SetupContextForSelectedChannel(c, channel, tt.requestModel))
+			info := &relaycommon.RelayInfo{
+				OriginModelName: tt.requestModel,
+				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: tt.upstreamModel},
+			}
+
+			assert.InDelta(t, tt.want, service.ChannelBillingMultiplier(c, info), 0.000001)
+		})
+	}
 }

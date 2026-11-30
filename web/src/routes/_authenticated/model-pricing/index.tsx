@@ -16,27 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-export function normalizeDeploymentStatus(status: unknown) {
-  return typeof status === 'string' ? status.trim().toLowerCase() : ''
-}
+import { createFileRoute, redirect } from '@tanstack/react-router'
 
-export function formatRemainingMinutes(mins: unknown) {
-  const n =
-    typeof mins === 'string'
-      ? Number(mins)
-      : typeof mins === 'number'
-        ? mins
-        : NaN
-  if (!Number.isFinite(n)) return null
+import { ModelPricingPage } from '@/features/model-pricing'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
-  const total = Math.max(0, Math.round(n))
-  const days = Math.floor(total / 1440)
-  const hours = Math.floor((total % 1440) / 60)
-  const minutes = total % 60
-
-  const parts: string[] = []
-  if (days > 0) parts.push(`${days}d`)
-  if (hours > 0) parts.push(`${hours}h`)
-  if (parts.length === 0 || minutes > 0) parts.push(`${minutes}m`)
-  return parts.join(' ')
-}
+export const Route = createFileRoute('/_authenticated/model-pricing/')({
+  beforeLoad: () => {
+    const { auth } = useAuthStore.getState()
+    if (auth.user?.role !== ROLE.SUPER_ADMIN) throw redirect({ to: '/403' })
+  },
+  component: ModelPricingPage,
+})

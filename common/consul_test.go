@@ -638,29 +638,76 @@ func TestLoadConsulConfigWithoutPaths(t *testing.T) {
 }
 
 func TestLoadConsulConfigUsesClickHouseNamespaceFromConfig(t *testing.T) {
-	ckPayload := `{"clickhouse":{"logs":{"database":"logs","host":"127.0.0.1","password":"secret","port":9000,"user":"logger"}}}`
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		configPayload := fmt.Sprintf(`{"CK_CONSUL_HTTP_ADDR":%q,"CK_CONSUL_HTTP_TOKEN":"ck-token","CK_CONSUL_KV_PATH":"database/example/clickhouse/maas_logs","CK_CONSUL_CONFIG_KEY":"logs"}`, server.URL)
-		if r.URL.Path == "/v1/kv/app/example/config" {
-			fmt.Fprint(w, consulKeyResponse(configPayload))
-			return
-		}
-		if r.URL.Path == "/v1/kv/database/example/clickhouse/maas_logs" {
-			assert.Equal(t, "ck-token", r.Header.Get("X-Consul-Token"))
-			fmt.Fprint(w, consulKeyResponse(ckPayload))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer server.Close()
-	t.Setenv("CONSUL_HTTP_ADDR", server.URL)
-	t.Setenv("CONSUL_HTTP_TOKEN", "base-token")
-	t.Setenv("CONSUL_KV_CONFIG_PATH", "app/example/config")
-	t.Setenv("CONSUL_KV_CONFIG_TOKEN", "config-token")
-	t.Setenv("CONSUL_KV_DB_PATH", "")
-	t.Setenv("LOG_SQL_DSN", "")
-	dsn, err := LoadConsulConfig()
-	require.NoError(t, err)
-	assert.Contains(t, dsn, "/logs")
+	ckPayload := `{"clickhouse":{"logs":{"database":"logs","host":"127.0.0.1","password":"secret","port":9000,"user":"logger"},"other":{"database":"other","host":"127.0.0.1","password":"secret","port":9000,"user":"logger"}}}`
+	for _, tt := range []struct {
+		name      string
+		pathKey   string
+		configKey string
+		ckStatus  int
+		wantPath  string
+		wantErr   string
+	}{
+		{
+			name:      "canonical CK_CONSUL keys",
+			pathKey:   "CK_CONSUL_KV_PATH",
+			configKey: "CK_CONSUL_CONFIG_KEY",
+			wantPath:  "/logs",
+		},
+		{
+			name:      "legacy CK_CONSUL_KV_DB_PATH and CK_CONSUL_CLICKHOUSE_CONFIG_KEY aliases",
+			pathKey:   "CK_CONSUL_KV_DB_PATH",
+			configKey: "CK_CONSUL_CLICKHOUSE_CONFIG_KEY",
+			wantPath:  "/logs",
+		},
+		{
+			name:      "ClickHouse KV failure with path from config JSON fails startup instead of falling back to main DB",
+			pathKey:   "CK_CONSUL_KV_DB_PATH",
+			configKey: "CK_CONSUL_CLICKHOUSE_CONFIG_KEY",
+			ckStatus:  http.StatusInternalServerError,
+			wantErr:   "LOG_SQL_DSN is empty",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				configPayload := fmt.Sprintf(`{"CK_CONSUL_HTTP_ADDR":%q,"CK_CONSUL_HTTP_TOKEN":"ck-token",%q:"database/example/clickhouse/maas_logs",%q:"logs"}`, server.URL, tt.pathKey, tt.configKey)
+				if r.URL.Path == "/v1/kv/app/example/config" {
+					fmt.Fprint(w, consulKeyResponse(configPayload))
+					return
+				}
+				if r.URL.Path == "/v1/kv/database/example/clickhouse/maas_logs" {
+					assert.Equal(t, "ck-token", r.Header.Get("X-Consul-Token"))
+					if tt.ckStatus != 0 {
+						w.WriteHeader(tt.ckStatus)
+						return
+					}
+					fmt.Fprint(w, consulKeyResponse(ckPayload))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer server.Close()
+			t.Setenv("CONSUL_HTTP_ADDR", server.URL)
+			t.Setenv("CONSUL_HTTP_TOKEN", "base-token")
+			t.Setenv("CONSUL_KV_CONFIG_PATH", "app/example/config")
+			t.Setenv("CONSUL_KV_CONFIG_TOKEN", "config-token")
+			t.Setenv("CONSUL_KV_DB_PATH", "")
+			t.Setenv("CONSUL_CLICKHOUSE_CONFIG_KEY", "")
+			t.Setenv("CK_CONSUL_HTTP_ADDR", "")
+			t.Setenv("CK_CONSUL_HTTP_TOKEN", "")
+			t.Setenv("CK_CONSUL_KV_PATH", "")
+			t.Setenv("CK_CONSUL_KV_DB_PATH", "")
+			t.Setenv("CK_CONSUL_CONFIG_KEY", "")
+			t.Setenv("CK_CONSUL_CLICKHOUSE_CONFIG_KEY", "")
+			t.Setenv("LOG_SQL_DSN", "")
+
+			dsn, err := LoadConsulConfig()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, dsn, tt.wantPath)
+		})
+	}
 }

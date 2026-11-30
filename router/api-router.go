@@ -117,6 +117,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/models", controller.GetUserModels)
 				selfRoute.GET("/models/meta", controller.GetUserModelsMeta)
+				selfRoute.GET("/self/model-channels", controller.GetSelfModelChannels)
 				selfRoute.PUT("/self", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateSelf)
 				selfRoute.DELETE("/self", middleware.DisableCache(), controller.DeleteSelf)
 				accessTokenRoute := selfRoute.Group("/access_tokens")
@@ -478,6 +479,34 @@ func SetApiRouter(router *gin.Engine) {
 			vendorRoute.DELETE("/:id", controller.DeleteVendorMeta)
 		}
 
+		// Supplier management is an admin-only console feature, gated purely by the
+		// admin role like System settings; it is not a per-user configurable Casbin
+		// resource. Access tokens cannot call these routes (see access_token_routes).
+		supplierRoute := apiRouter.Group("/suppliers")
+		supplierRoute.Use(middleware.AdminAuth())
+		{
+			supplierRoute.GET("/", controller.GetSuppliers)
+			supplierRoute.GET("/search", controller.GetSuppliers)
+			supplierRoute.GET("/settlements", controller.GetSupplierSettlements)
+			supplierRoute.GET("/:id", controller.GetSupplier)
+			supplierRoute.POST("/", controller.CreateSupplier)
+			supplierRoute.PUT("/", controller.UpdateSupplier)
+			supplierRoute.DELETE("/:id", controller.DeleteSupplier)
+			supplierRoute.PATCH("/:id/status", controller.UpdateSupplierStatus)
+			supplierRoute.GET("/:id/channels", controller.GetSupplierChannels)
+			supplierRoute.POST("/:id/channels", controller.AddSupplierChannels)
+			supplierRoute.DELETE("/:id/channels/:channel_id", controller.RemoveSupplierChannel)
+			supplierRoute.GET("/:id/monitoring", controller.GetSupplierMonitoring)
+			supplierRoute.GET("/:id/operations", controller.GetSupplierOperations)
+			supplierRoute.GET("/:id/bills", controller.GetSupplierBill)
+			supplierRoute.GET("/:id/bills/detail", controller.GetSupplierBillDetail)
+			supplierRoute.GET("/:id/bills/:bill_id/allocations", controller.GetSupplierAllocations)
+			supplierRoute.POST("/:id/bills", controller.SaveSupplierBill)
+			supplierRoute.POST("/:id/bills/adjustments", controller.AddSupplierAdjustment)
+			supplierRoute.DELETE("/:id/bills/adjustments/:adjustment_id", controller.DeleteSupplierAdjustment)
+			supplierRoute.POST("/:id/bills/:bill_id/confirm", controller.ConfirmSupplierBill)
+		}
+
 		modelsRoute := apiRouter.Group("/models")
 		modelsRoute.Use(middleware.AdminAuth())
 		{
@@ -499,7 +528,7 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			channelModelCapabilityRoute.GET("/", controller.GetChannelModelCapability)
 			channelModelCapabilityRoute.PUT("/", controller.SaveChannelModelCapability)
-			channelModelCapabilityRoute.PUT("/cost-multiplier", controller.SaveChannelModelCostMultiplier)
+			channelModelCapabilityRoute.PUT("/cost-multiplier", middleware.RootAuth(), controller.SaveChannelModelCostMultiplier)
 			channelModelCapabilityRoute.PUT("/limit", controller.SaveChannelModelLimit)
 			channelModelCapabilityRoute.GET("/capacity", controller.GetChannelModelCapacity)
 			channelModelCapabilityRoute.DELETE("/", controller.DeleteChannelModelCapability)
@@ -520,6 +549,17 @@ func SetApiRouter(router *gin.Engine) {
 			autoRouterRoute.PUT("/ranking", controller.UpdateAutoRouterRanking)
 			autoRouterRoute.POST("/ranking/refresh", controller.RefreshAutoRouterRanking)
 			autoRouterRoute.POST("/ranking/restore", controller.RestoreAutoRouterRanking)
+		}
+
+		tvWatchRoute := apiRouter.Group("/tvwatch")
+		tvWatchRoute.Use(middleware.RootAuth())
+		{
+			tvWatchRoute.GET("/config", controller.GetTvWatchConfig)
+			tvWatchRoute.PUT("/config", controller.UpdateTvWatchConfig)
+			tvWatchRoute.GET("/candidate-tokens", controller.GetTvWatchCandidateTokens)
+			tvWatchRoute.POST("/skip-existing", controller.SkipExistingTvWatchPairs)
+			tvWatchRoute.GET("/submissions", controller.GetTvWatchSubmissions)
+			tvWatchRoute.POST("/submissions/:id/retry", controller.RetryTvWatchSubmission)
 		}
 
 		// 选路日志只读，和使用日志一样管理员可看；用户经 /self 只能看自己的。

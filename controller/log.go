@@ -91,6 +91,8 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 		filter.Username = c.Query("username")
 		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
 		filter.ISelfEmail = c.Query("iself_email")
+	} else {
+		filter.Iself, _ = strconv.ParseBool(c.Query("iself"))
 	}
 	filter.StreamError, _ = strconv.ParseBool(c.Query("stream_error"))
 	if admin {
@@ -288,7 +290,7 @@ func GetLogsStat(c *gin.Context) {
 	if !ok || !validateLogSpecialFilterTimeRange(c, streamError, retry, startTimestamp, endTimestamp) {
 		return
 	}
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c))
+	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, 0, false, tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c), c.Query("request_id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -299,6 +301,7 @@ func GetLogsStat(c *gin.Context) {
 		"message": "",
 		"data": gin.H{
 			"quota":       stat.Quota,
+			"list_quota":  stat.ListQuota,
 			"rpm":         stat.Rpm,
 			"tpm":         stat.Tpm,
 			"total_count": stat.Total,
@@ -310,7 +313,6 @@ func GetLogsStat(c *gin.Context) {
 }
 
 func GetLogsSelfStat(c *gin.Context) {
-	username := c.GetString("username")
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -329,7 +331,8 @@ func GetLogsSelfStat(c *gin.Context) {
 	if !ok || !validateLogSpecialFilterTimeRange(c, streamError, retry, startTimestamp, endTimestamp) {
 		return
 	}
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c))
+	iselfOnly, _ := strconv.ParseBool(c.Query("iself"))
+	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, "", c.GetInt("id"), iselfOnly, tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c), c.Query("request_id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -340,6 +343,7 @@ func GetLogsSelfStat(c *gin.Context) {
 		"message": "",
 		"data": gin.H{
 			"quota":       quotaNum.Quota,
+			"list_quota":  quotaNum.ListQuota,
 			"rpm":         quotaNum.Rpm,
 			"tpm":         quotaNum.Tpm,
 			"total_count": quotaNum.Total,

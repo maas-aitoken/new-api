@@ -32,8 +32,8 @@ type Policy struct {
 	// counts as the raise. It applies even when the task type is unknown.
 	UpgradeBenefit float64
 	// ContinuationTaskChange is the task_change below which the request
-	// continues the previous task: the model stays, so the prompt cache
-	// survives, and the effort may go up but never down.
+	// continues the previous task: the model stays, and the effort follows
+	// the current difficulty when larger-model benefit is explicitly low.
 	ContinuationTaskChange float64
 	// TaskScores maps a task type to the quality score of its models. A decision
 	// that routes by a ranking scores every scored, servable model by quality, cost,
@@ -41,12 +41,15 @@ type Policy struct {
 	TaskScores map[string]map[string]float64
 	// Preference names the capability/cost balance chosen by this request's key.
 	Preference string
-	// Tiers are the platform's configured strengths of the three fixed preferences.
-	// An adaptive request replaces DimensionWeights with strengths interpolated from them.
-	Tiers PreferenceWeights
-	// DimensionWeights holds the configured strengths; pickModels normalizes the four
-	// dimensions and leaves Temperature independent.
+	// DimensionWeights holds the preference's configured strengths; pickModels
+	// normalizes the four dimensions and leaves Temperature independent.
 	DimensionWeights DimensionWeights
+	// Adaptive 表示质量和成本权重由任务难度决定（均衡偏好），DimensionWeights 只提供容量和成功率。
+	Adaptive bool
+
+	// need 和 needFromDifficulty 是 SelectRoute 为这次请求算出的能力需求，只在 Adaptive 时有意义。
+	need               float64
+	needFromDifficulty bool
 }
 
 // DefaultProfile is the ranking DefaultModels follow when no task-specific
@@ -100,6 +103,14 @@ func validateDecision(decision *Decision) (profiles []string, validity Validity)
 	return validity.Profiles, validity
 }
 
+// Classified reports whether the decision is valid and names a task type, so the
+// route it leads to comes from a ranking instead of a fallback. Only the route of a
+// classified instruction can be continued by the next one.
+func (d *Decision) Classified() bool {
+	profiles, _ := validateDecision(d)
+	return profiles != nil
+}
+
 // SelectRoute maps a jev decision to a route. decision is nil when jev failed;
 // previous is the route of the previous instruction, nil when unknown.
 // inherited reports that the decision was not used and the route came from
@@ -126,21 +137,18 @@ func SelectRoute(decision *Decision, previous *Route, policy Policy, candidates 
 	if trace == nil {
 		trace = &Trace{}
 	}
-	if policy.Preference == PreferenceAdaptive {
-		// mode 问题与任务类型无关：任务类型只决定走哪个榜单，unknown 或没有合法判断时成本倾向照样可用。
-		var probabilities map[string]float64
-		if decision != nil {
-			probabilities = decision.ModeProbabilities
-		}
-		mode := policy.Tiers.Blend(probabilities)
-		policy.DimensionWeights = mode.Weights
-		mode.Weights = mode.Weights.Normalized()
-		mode.Weight = mode.Weights.Cost
-		trace.Mode = &mode
-	}
 	available, overridable := candidates.Available, candidates.Overridable
 	profiles, validity := validateDecision(decision)
 	trace.Validity = &validity
+	if policy.Adaptive {
+		policy.need, policy.needFromDifficulty = NeutralNeed, false
+		if validity.Error == "" {
+			if need, ok := DifficultyNeed(decision); ok {
+				policy.need, policy.needFromDifficulty = need, true
+			}
+		}
+		policy.DimensionWeights = AdaptiveWeights(policy.need, policy.DimensionWeights)
+	}
 	upgrade := decision != nil && decision.LargerModelBenefit != nil && *decision.LargerModelBenefit >= policy.UpgradeBenefit
 	// 任务类型是 unknown 时没有榜单可选，但大模型收益够高说明这条消息本身需要更强的推理
 	// （多是对上一轮结果不满、要求重做），档位仍由这次判断来定。
@@ -175,8 +183,13 @@ func SelectRoute(decision *Decision, previous *Route, policy Policy, candidates 
 		}
 	}
 	if keep && slices.Index(effortLadder, previous.Effort) > slices.Index(effortLadder, effort) {
-		effort = previous.Effort
-		trace.Effort.Floored = true
+		// 同一任务变简单且 JEV 明确判断更强模型收益不高时，允许采用本轮难度给出的较低档位。
+		// 没有收益判断时继续保守地沿用上一轮档位。
+		canLower := decision.LargerModelBenefit != nil && *decision.LargerModelBenefit < policy.UpgradeBenefit
+		if !canLower {
+			effort = previous.Effort
+			trace.Effort.Floored = true
+		}
 	}
 	// 提升按上一轮算：沿用上一轮的模型时要比上一轮的档位高一档，难度给的档位已经到了就不再加；
 	// 没有沿用时比难度给的档位高一档。
@@ -204,8 +217,9 @@ func SelectRoute(decision *Decision, previous *Route, policy Policy, candidates 
 }
 
 // choose picks a model from one ranking's list. With scores and prices it
-// compares the four dimensions under the policy's weights; otherwise, or when no
-// scored model is servable, it takes the first available model in list order.
+// compares every servable candidate with the deterministic utility formula;
+// otherwise, or when no scored model is servable, it takes the first available
+// model in list order.
 // picked is set only for the comparison. Every call adds a step to trace.
 // ignoreClientReasoning 表示 available 撇开了客户端的推理字段（档位由判断定下时走 overridable），
 // effort 是这一步的期望档位，两者一起交给 Candidates.Costs，让主机按同一口径找出服务请求的模型名和渠道。
@@ -221,9 +235,13 @@ func (p Policy) choose(profile string, models []string, available func(string) b
 				return candidates.Costs(names, effort, ignoreClientReasoning)
 			}
 		}
-		pick, ok := pickModels(models, scores, p.DimensionWeights, servable, candidates.Price, costs, candidates.Metrics, candidates.Random, candidates.Why)
+		pick, ok := pickModels(models, scores, p.DimensionWeights, servable, candidates.Price, costs, candidates.Metrics, candidates.Why)
 		step.Skipped, step.SkippedMore = pick.skipped, pick.skippedMore
 		if ok {
+			if p.Adaptive {
+				need := p.need
+				pick.Need, pick.NeedFromDifficulty = &need, p.needFromDifficulty
+			}
 			picked, model, found = &pick, pick.Chosen, true
 			step.Outcome = OutcomeCompared
 		}

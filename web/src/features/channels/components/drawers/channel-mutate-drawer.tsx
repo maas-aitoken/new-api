@@ -117,6 +117,8 @@ import {
   parseChannelConnectionInfo,
   type ChannelConnectionInfo,
 } from '@/lib/channel-connection-info'
+import { getCurrencyLabel } from '@/lib/currency'
+import { getEditableQuotaStep } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { ROLE } from '@/lib/roles'
 import {
@@ -311,6 +313,10 @@ const SENSITIVE_FORM_FIELDS = [
   'cost_multiplier',
   'model_limits',
   'capacity_pools',
+  'quota_alert_hourly_enabled',
+  'quota_alert_hourly_limit',
+  'quota_alert_daily_enabled',
+  'quota_alert_daily_limit',
   'allow_service_tier',
   'disable_store',
   'allow_safety_identifier',
@@ -612,6 +618,10 @@ export function ChannelMutateDrawer({
   const currentHeaderOverride = formValues.header_override
   const currentProxy = formValues.proxy
   const currentHttpProtocol = formValues.http_protocol
+  const quotaAlertEnabled = {
+    hourly: formValues.quota_alert_hourly_enabled === true,
+    daily: formValues.quota_alert_daily_enabled === true,
+  }
   const {
     unlocked: doubaoApiEditUnlocked,
     handleClick: handleApiConfigSecretClick,
@@ -2191,6 +2201,92 @@ export function ChannelMutateDrawer({
         </FormItem>
       )}
     />
+  )
+
+  const quotaAlertLimitLabel = t('Limit ({{currency}})', {
+    currency: getCurrencyLabel(),
+  })
+  const quotaAlertFields = (
+    <div className='space-y-3 px-4 py-3'>
+      <div className='space-y-0.5'>
+        <div className='text-sm font-medium'>{t('Quota alerts')}</div>
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'Notifies the WeCom group bot set in Quota alerts on the channels page when this channel uses more quota in an hour or a day than the limit. Alerts only notify and never block requests.'
+          )}
+        </p>
+      </div>
+      {(['hourly', 'daily'] as const).map((period) => (
+        <div
+          key={period}
+          className='grid gap-3 sm:grid-cols-[1fr_12rem] sm:items-start'
+        >
+          <FormField
+            control={form.control}
+            name={`quota_alert_${period}_enabled`}
+            render={({ field }) => (
+              <FormItem className='flex items-start gap-3'>
+                <FormControl>
+                  <Switch
+                    disabled={sensitiveLocked}
+                    checked={field.value === true}
+                    onCheckedChange={field.onChange}
+                  />
+                </FormControl>
+                <div className='space-y-1'>
+                  <FormLabel>
+                    {period === 'hourly'
+                      ? t('Hourly quota alert')
+                      : t('Daily quota alert')}
+                  </FormLabel>
+                  <FormDescription>
+                    {period === 'hourly'
+                      ? t(
+                          'Notifies once per clock hour when usage in that hour exceeds the limit.'
+                        )
+                      : t(
+                          'Notifies once per day when usage since midnight (server time) exceeds the limit.'
+                        )}
+                  </FormDescription>
+                </div>
+              </FormItem>
+            )}
+          />
+          {quotaAlertEnabled[period] && (
+            <FormField
+              control={form.control}
+              name={`quota_alert_${period}_limit`}
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel required className='text-xs'>
+                    {quotaAlertLimitLabel}
+                  </FormLabel>
+                  <FormControl>
+                    <Input
+                      type='number'
+                      inputMode='decimal'
+                      min={0}
+                      step={getEditableQuotaStep()}
+                      disabled={sensitiveLocked}
+                      value={field.value ?? ''}
+                      onChange={(event) =>
+                        field.onChange(
+                          event.target.value === ''
+                            ? undefined
+                            : Number(event.target.value)
+                        )
+                      }
+                      onBlur={field.onBlur}
+                    />
+                  </FormControl>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          )}
+        </div>
+      ))}
+    </div>
   )
 
   const routingFields = (
@@ -4845,6 +4941,7 @@ export function ChannelMutateDrawer({
                 {httpProtocolFields}
                 {httpShardsFields}
                 {tlsInsecureSkipVerifyFields}
+                {quotaAlertFields}
               </fieldset>
             </div>
             {upstreamModelDetectionFields}

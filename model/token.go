@@ -54,6 +54,8 @@ type Token struct {
 	// -1 表示该令牌不限流，正数为该令牌自己的上限
 	RPM            int    `json:"rpm" gorm:"default:0"`
 	ProjectMembers string `json:"-" gorm:"type:text"`
+	// 配置的模型渠道
+	ModelChannels string `json:"-" gorm:"type:text"`
 }
 
 func (token *Token) GetAutoGroups() ([]string, error) {
@@ -309,14 +311,17 @@ func (f TokenFilter) apply(query *gorm.DB) *gorm.DB {
 	case common.TokenSceneOffice:
 		query = query.Where("(scene IS NULL OR scene <> ?)", string(common.TokenSceneBusiness))
 	}
-	// 两个分支互为补集，口径与 UsesSmartRouting 一致：空值和业务 key 都归到锁定模型。
+	// 三个分支覆盖全部有效模式，口径与 SetupContextForToken 一致：空值和业务 key 都归到锁定模型。
 	switch f.RoutingMode {
 	case common.TokenRoutingModeFixed:
-		query = query.Where("(routing_mode IS NULL OR routing_mode <> ? OR scene = ?)",
-			string(common.TokenRoutingModeSmart), string(common.TokenSceneBusiness))
+		query = query.Where("(routing_mode IS NULL OR routing_mode NOT IN ? OR scene = ?)",
+			[]string{string(common.TokenRoutingModeSmart), string(common.TokenRoutingModeHybrid)}, string(common.TokenSceneBusiness))
 	case common.TokenRoutingModeSmart:
 		query = query.Where("routing_mode = ? AND (scene IS NULL OR scene <> ?)",
 			string(common.TokenRoutingModeSmart), string(common.TokenSceneBusiness))
+	case common.TokenRoutingModeHybrid:
+		query = query.Where("routing_mode = ? AND (scene IS NULL OR scene <> ?)",
+			string(common.TokenRoutingModeHybrid), string(common.TokenSceneBusiness))
 	}
 	if f.Status != 0 {
 		query = query.Where("status = ?", f.Status)
@@ -756,4 +761,28 @@ func TokenRoleFor(token *Token, userId int) string {
 	default:
 		return common.TokenRoleLeader
 	}
+}
+
+func (token *Token) GetModelChannelMap() map[string]int {
+	if token.ModelChannels == "" {
+		return nil
+	}
+	m := make(map[string]int)
+	if err := common.UnmarshalJsonStr(token.ModelChannels, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+func (token *Token) SetModelChannelMap(m map[string]int) error {
+	if len(m) == 0 {
+		token.ModelChannels = ""
+		return nil
+	}
+	b, err := common.Marshal(m)
+	if err != nil {
+		return err
+	}
+	token.ModelChannels = string(b)
+	return nil
 }
