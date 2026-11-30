@@ -39,6 +39,8 @@ func TestGetFlowQuotaDataUsesQuotaDataRoleSpecificDimensions(t *testing.T) {
 		Count:     2,
 		Quota:     100,
 		TokenUsed: 40,
+		// A MaaS syncing this platform reads the list price from it.
+		ListQuotaDelta: 25,
 	})
 	seedFlowQuotaData(t, QuotaData{
 		UserID:    1,
@@ -95,18 +97,19 @@ func TestGetFlowQuotaDataUsesQuotaDataRoleSpecificDimensions(t *testing.T) {
 	// Token 11 was soft-deleted, so its name is intentionally left empty for the
 	// frontend to render a localized "deleted (id)" label instead.
 	require.Equal(t, FlowQuotaData{
-		UserID:      1,
-		Username:    "alice",
-		NodeName:    "node-a",
-		TokenID:     11,
-		TokenName:   "",
-		UseGroup:    "vip",
-		ChannelID:   1,
-		ChannelName: "east",
-		ModelName:   "gpt-a",
-		TokenUsed:   60,
-		Count:       3,
-		Quota:       150,
+		UserID:         1,
+		Username:       "alice",
+		NodeName:       "node-a",
+		TokenID:        11,
+		TokenName:      "",
+		UseGroup:       "vip",
+		ChannelID:      1,
+		ChannelName:    "east",
+		ModelName:      "gpt-a",
+		TokenUsed:      60,
+		Count:          3,
+		Quota:          150,
+		ListQuotaDelta: 25,
 	}, *rootRows[0])
 	// A token that still exists resolves to its current name.
 	require.Equal(t, 22, rootRows[1].TokenID)

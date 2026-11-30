@@ -389,6 +389,17 @@ func testIselfUsageAttribution(t *testing.T, swap func(i int) bool) {
 		require.Len(t, bobRows, 1)
 		assert.Equal(t, 12, bobRows[0].UserID)
 		assert.Equal(t, 200, bobRows[0].Quota)
+		// A MaaS syncing this platform reads the list price from it.
+		assert.Equal(t, 150, bobRows[0].ListQuotaDelta)
+
+		// As recorded, the forwarding account keeps every iSelf request and bob has none.
+		recorded, err := GetRecordedQuotaDates(start, end, "gateway")
+		require.NoError(t, err)
+		require.Len(t, recorded, 1)
+		assert.Equal(t, [3]int{5, 600, 150}, [3]int{recorded[0].Count, recorded[0].Quota, recorded[0].ListQuotaDelta})
+		recorded, err = GetRecordedQuotaDates(start, end, "bob")
+		require.NoError(t, err)
+		assert.Empty(t, recorded)
 
 		trend, err := GetUserQuotaTrend(start, end, UsageAnalyticsGroupUser, UsageOrgFilter{})
 		require.NoError(t, err)

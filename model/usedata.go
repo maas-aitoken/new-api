@@ -219,7 +219,7 @@ func increaseQuotaData(quotaData *QuotaData) {
 func (row attributedUsageRow) chartQuotaData() *QuotaData {
 	return &QuotaData{
 		UserID: row.UserID, Username: row.Username, ModelName: row.ModelName, CreatedAt: row.Hour,
-		Count: int(row.RequestCount), Quota: int(row.Quota), TokenUsed: int(row.TokenUsed),
+		Count: int(row.RequestCount), Quota: int(row.Quota), ListQuotaDelta: int(row.ListQuota - row.Quota), TokenUsed: int(row.TokenUsed),
 		InputTokens: int(row.InputTokens), CompletionTokens: int(row.CompletionTokens),
 		CacheReadTokens: row.CacheReadTokens, CacheWriteTokens: int(row.CacheWriteTokens),
 		CacheCreationTokens: row.CacheCreationTokens,
@@ -372,6 +372,26 @@ func GetAllQuotaDates(startTime int64, endTime int64, username string, org Usage
 		point.UserID, point.Username = 0, ""
 		index[key] = point
 		quotaDatas = append(quotaDatas, point)
+	}
+	return quotaDatas, nil
+}
+
+// GetRecordedQuotaDates lists hourly usage per account as recorded, before iSelf usage is
+// moved to the person it was made for, so that a MaaS syncing this platform can move it by
+// its own accounts.
+func GetRecordedQuotaDates(startTime int64, endTime int64, username string) ([]*QuotaData, error) {
+	rows, err := loadAttributedUsage(attributedUsageQuery{
+		Start: startTime, End: endTime, Scope: usageScope{Username: strings.TrimSpace(username)},
+		ByModel: true, ByHour: true, Recorded: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	quotaDatas := make([]*QuotaData, 0, len(rows))
+	for _, row := range rows {
+		if row.RequestCount > 0 {
+			quotaDatas = append(quotaDatas, row.chartQuotaData())
+		}
 	}
 	return quotaDatas, nil
 }

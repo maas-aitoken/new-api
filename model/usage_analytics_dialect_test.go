@@ -87,6 +87,7 @@ func runUsageAnalyticsDialectSuite(t *testing.T, dbType common.DatabaseType, mai
 		"iself cache tokens":         TestGetIselfUsageAnalyticsCacheTokens,
 		"iself attribution":          TestIselfUsageIsAttributedToTheEmailAccount,
 		"external platform":          TestGetUsageAnalyticsForExternalPlatform,
+		"external pricing":           TestPriceExternalUsageChargesListPriceOnce,
 	} {
 		t.Run(name, run)
 	}
