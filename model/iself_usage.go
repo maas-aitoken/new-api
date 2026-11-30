@@ -108,7 +108,7 @@ func GetIselfUsageAnalytics(params IselfUsageParams) ([]IselfUsageRow, error) {
 	if !logsHaveIselfEmail() {
 		return rows, nil
 	}
-	query := LOG_DB.Table("logs").
+	query := logReadTableDB().
 		Where("logs.type = ?", LogTypeConsume).
 		Where("logs.created_at >= ? AND logs.created_at <= ?", params.Start, params.End).
 		Where(iselfLogCond)
@@ -195,16 +195,23 @@ func GetIselfUsageAnalytics(params IselfUsageParams) ([]IselfUsageRow, error) {
 var iselfColumnCache struct {
 	sync.Mutex
 	db        *gorm.DB
+	rwSplit   bool
 	present   bool
 	checkedAt time.Time
 }
 
 func logsHaveIselfEmail() bool {
+	rwSplit := clickHouseRWSplitEnabled()
 	iselfColumnCache.Lock()
 	defer iselfColumnCache.Unlock()
-	if iselfColumnCache.db != LOG_DB || time.Since(iselfColumnCache.checkedAt) > time.Minute {
+	if iselfColumnCache.db != LOG_DB || iselfColumnCache.rwSplit != rwSplit || time.Since(iselfColumnCache.checkedAt) > time.Minute {
 		iselfColumnCache.db = LOG_DB
-		iselfColumnCache.present = LOG_DB.Migrator().HasColumn(&Log{}, "iself_email")
+		iselfColumnCache.rwSplit = rwSplit
+		db := LOG_DB
+		if rwSplit {
+			db = LOG_DB.Table(clickHouseLogsReadTable)
+		}
+		iselfColumnCache.present = db.Migrator().HasColumn(&Log{}, "iself_email")
 		iselfColumnCache.checkedAt = time.Now()
 	}
 	return iselfColumnCache.present
@@ -432,7 +439,7 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 		keys = append(keys, hourExpr)
 		selects = append(selects, hourExpr+" AS hour_bucket")
 	}
-	query := LOG_DB.Table("logs").
+	query := logReadTableDB().
 		Where("logs.type = ?", LogTypeConsume).
 		Where("logs.created_at >= ? AND logs.created_at <= ?", start, end).
 		Where(iselfLogCond)

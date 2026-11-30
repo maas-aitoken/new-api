@@ -638,7 +638,7 @@ func iselfAttributedLogFilter(scope usageScope, start, end int64, modelName stri
 	}
 
 	var recorded []string
-	query := LOG_DB.Table("logs").
+	query := logReadTableDB().
 		Where("logs.type = ?", LogTypeConsume).
 		Where("logs.created_at >= ? AND logs.created_at <= ?", start, end).
 		Where(iselfLogCond).
@@ -690,7 +690,7 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 	}
 
 	points := make([]PeakTPMPoint, 0)
-	perMinute := LOG_DB.Table("logs").
+	perMinute := logReadTableDB().
 		Select(minuteExpr+" AS minute_bucket, SUM(prompt_tokens + completion_tokens) AS tokens").
 		Where("type = ?", LogTypeConsume).
 		Where("created_at >= ? AND created_at <= ?", params.Start, params.End)
