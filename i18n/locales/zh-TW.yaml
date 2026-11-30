@@ -103,6 +103,10 @@ resource_pool.alert_target_group: "{{.Provider}} 分組 {{.Name}}"
 resource_pool.alert_target_pool: "{{.Provider}} 整體"
 resource_pool.alert_target_window: "{{.Provider}} 渠道 {{.Name}}（7 天視窗平均）"
 resource_pool.alert_test: "【資源池水位告警】{{.Site}} 測試訊息：Webhook 設定可用。"
+channel_quota.alert_header: "【渠道用量超額告警】{{.Site}} {{.Time}}"
+channel_quota.alert_hourly: "[每小時] 渠道 {{.Name}}（#{{.Id}}）本小時已用 {{.Used}}，超過上限 {{.Limit}}"
+channel_quota.alert_daily: "[每日] 渠道 {{.Name}}（#{{.Id}}）今日已用 {{.Used}}，超過上限 {{.Limit}}"
+channel_quota.alert_test: "【渠道用量超額告警】{{.Site}} 測試訊息：Webhook 設定可用。"
 
 # Channel notices sent to administrators who receive them and to model update watchers
 channel.notify_disabled_subject: "管道「{{.Name}}」（#{{.Id}}）已被停用"

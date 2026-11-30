@@ -735,3 +735,82 @@ export async function getPrefillGroups(
   const res = await api.get('/api/prefill_group', { params: { type } })
   return res.data
 }
+
+// ============================================================================
+// Channel quota alerts
+// ============================================================================
+
+/** 当前小时或当天已经通知过的超额渠道。额度单位是 quota。 */
+export type ChannelQuotaAlertTarget = {
+  kind: 'hourly' | 'daily'
+  channel_id: number
+  channel_name: string
+  used: number
+  limit: number
+  /** 所在小时或当天的起点，Unix 秒。 */
+  period: number
+  /** 首次通知的时间，Unix 秒。 */
+  since: number
+}
+
+/** 开启了每小时或每日告警的渠道及其当前用量；上限为 0 表示该周期未开启。 */
+export type ChannelQuotaAlertChannel = {
+  id: number
+  name: string
+  hourly_limit: number
+  hourly_used: number
+  daily_limit: number
+  daily_used: number
+}
+
+/** 所有渠道共用的企业微信群机器人；开关和上限在各渠道的编辑页里设置。 */
+export type ChannelQuotaAlertConfig = {
+  /** 读取时是脱敏后的地址；保存时留空表示保留已存的地址。 */
+  webhook_url: string
+  webhook_configured: boolean
+  mentions: string
+  channels: ChannelQuotaAlertChannel[]
+  alerting: ChannelQuotaAlertTarget[]
+  /** 检测读取的 quota_data 是否在写入（数据看板开关）。 */
+  data_export_enabled: boolean
+  /** 服务器时区相对 UTC 的偏移，按这个时区划分「每日」。 */
+  utc_offset: string
+}
+
+export type ChannelQuotaAlertInput = Pick<
+  ChannelQuotaAlertConfig,
+  'webhook_url' | 'mentions'
+>
+
+const CHANNEL_QUOTA_ALERT_URL = '/api/channel/quota_alert'
+
+export async function getChannelQuotaAlert(): Promise<ChannelQuotaAlertConfig> {
+  const response = await api.get<{
+    success: boolean
+    data: ChannelQuotaAlertConfig
+  }>(CHANNEL_QUOTA_ALERT_URL)
+  return requireServerSuccess(response.data).data
+}
+
+/** 返回保存后的配置。 */
+export async function saveChannelQuotaAlert(
+  config: ChannelQuotaAlertInput
+): Promise<ChannelQuotaAlertConfig> {
+  const response = await api.post<{
+    success: boolean
+    data: ChannelQuotaAlertConfig
+  }>(CHANNEL_QUOTA_ALERT_URL, config)
+  return requireServerSuccess(response.data).data
+}
+
+/** 向企业微信群发一条测试消息；webhookUrl 留空时用已保存的地址。 */
+export async function testChannelQuotaAlert(
+  webhookUrl: string,
+  mentions: string
+): Promise<void> {
+  const response = await api.post<{ success: boolean }>(
+    `${CHANNEL_QUOTA_ALERT_URL}/test`,
+    { webhook_url: webhookUrl, mentions }
+  )
+  requireServerSuccess(response.data)
+}

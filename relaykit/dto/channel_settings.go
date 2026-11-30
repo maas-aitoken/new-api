@@ -60,6 +60,9 @@ type ChannelSettings struct {
 	// TLSInsecureSkipVerify accepts upstream certificates that fail
 	// verification, such as self-signed ones, for this channel only.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
+
+	// QuotaAlert 覆盖渠道页「用量超额告警」的全局每小时 / 每日上限。
+	QuotaAlert *ChannelQuotaAlert `json:"quota_alert,omitempty"`
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,
@@ -219,6 +222,39 @@ func (s *ChannelSettings) ValidateCapacityPools() error {
 		}
 		if poolID <= 0 {
 			return fmt.Errorf("capacity_pools for model %s must be a positive pool id, got %d", model, poolID)
+		}
+	}
+	return nil
+}
+
+// ChannelQuotaAlert 是渠道自己的每小时 / 每日用量超额告警。某一项为 nil
+// 或未开启时不检查该周期。通知发到渠道页「用量超额告警」里配置的企业微信
+// 群机器人；告警只发通知、不拦截请求。
+type ChannelQuotaAlert struct {
+	Hourly *ChannelQuotaAlertLimit `json:"hourly,omitempty"`
+	Daily  *ChannelQuotaAlertLimit `json:"daily,omitempty"`
+}
+
+// ChannelQuotaAlertLimit 是一个周期的告警开关和上限，上限单位是额度（quota）。
+type ChannelQuotaAlertLimit struct {
+	Enabled bool  `json:"enabled,omitempty"`
+	Limit   int64 `json:"limit,omitempty"`
+}
+
+// channelQuotaAlertMaxLimit 让上限远离 int64 溢出，也不超过 JS 能精确表示的整数。
+const channelQuotaAlertMaxLimit = int64(1) << 53
+
+// ValidateQuotaAlert 在保存渠道时校验 quota_alert：开启的周期必须有正数上限。
+func (s *ChannelSettings) ValidateQuotaAlert() error {
+	if s == nil || s.QuotaAlert == nil {
+		return nil
+	}
+	for name, limit := range map[string]*ChannelQuotaAlertLimit{"hourly": s.QuotaAlert.Hourly, "daily": s.QuotaAlert.Daily} {
+		if limit == nil {
+			continue
+		}
+		if limit.Limit < 0 || limit.Limit > channelQuotaAlertMaxLimit || (limit.Enabled && limit.Limit == 0) {
+			return fmt.Errorf("quota_alert.%s limit must be positive, got %d", name, limit.Limit)
 		}
 	}
 	return nil
