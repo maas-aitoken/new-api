@@ -476,10 +476,33 @@ func TestIselfAttributionAcrossCachedAndLiveHours(t *testing.T) {
 	}
 	assert.Equal(t, map[int64]int{h0: 2, h1: 12, h2: 16}, quotaByHour)
 
+	// alice's own views read the same cached hours.
+	selfQuota := func(start, end int64) (chart int, iself int64) {
+		rows, err := GetQuotaDataByUserId(11, start, end)
+		require.NoError(t, err)
+		for _, row := range rows {
+			chart += row.Quota
+		}
+		usage, err := GetIselfUsageAnalytics(IselfUsageParams{Start: start, End: end, UserID: 11})
+		require.NoError(t, err)
+		for _, row := range usage {
+			assert.Equal(t, "alice@example.com", row.Email)
+			iself += row.Quota
+		}
+		return chart, iself
+	}
+	chart, iself := selfQuota(start, end)
+	assert.Equal(t, [2]int64{30, 30}, [2]int64{int64(chart), iself})
+	gatewayRows, err := GetQuotaDataByUserId(10, start, end)
+	require.NoError(t, err)
+	assert.Empty(t, gatewayRows, "the forwarding account recorded no usage of its own")
+
 	// The console may ask up to the end of the day; the current hour stays live.
 	later := now/3600*3600 + 2*3600 - 1
 	forAlice(now, 64)
 	assert.Equal(t, int64(127), aliceQuota(h0, later))
 	forAlice(now, 128)
 	assert.Equal(t, int64(255), aliceQuota(h0, later))
+	chart, iself = selfQuota(h0, later)
+	assert.Equal(t, [2]int64{255, 255}, [2]int64{int64(chart), iself})
 }

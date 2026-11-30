@@ -108,80 +108,54 @@ func GetIselfUsageAnalytics(params IselfUsageParams) ([]IselfUsageRow, error) {
 	if !logsHaveIselfEmail() {
 		return rows, nil
 	}
-	query := logReadTableDB().
-		Where("logs.type = ?", LogTypeConsume).
-		Where("logs.created_at >= ? AND logs.created_at <= ?", params.Start, params.End).
-		Where(iselfLogCond)
+	var keep func(iselfMove) bool
 	if params.UserID > 0 {
 		keys, err := iselfKeysOf(params.UserID)
 		if err != nil {
 			return nil, err
 		}
-		// A user without keys must never turn into an unfiltered log query.
-		condition, args := keys.condition()
-		if len(args) == 0 {
+		// A user without keys must never see every applicant.
+		if len(keys) == 0 {
 			return rows, nil
 		}
-		query = query.Where(condition, args...)
+		keep = func(move iselfMove) bool { return slices.Contains(keys, move.Applicant) }
 	} else if username := strings.TrimSpace(params.Username); username != "" {
-		query = query.Where(iselfForwarderExpr+" = ?", username)
+		keep = func(move iselfMove) bool { return move.Username == username }
 	}
-	if modelName := strings.TrimSpace(params.ModelName); modelName != "" {
-		query = query.Where("logs.model_name = ?", modelName)
-	}
-
-	cacheRead, cacheWrite, anthropic, _, ok := logOtherUsageExprs("logs.other")
-	if !ok {
-		return nil, fmt.Errorf("iself usage unsupported on log database type: %s", common.LogDatabaseType())
-	}
-	inputExpr := "logs.prompt_tokens + CASE WHEN " + anthropic + " THEN " + cacheRead + " + " + cacheWrite + " ELSE 0 END"
-	var grouped []struct {
-		Applicant string `gorm:"column:applicant"`
-		IselfUsageRow
-	}
-	// Qualify columns to prevent ClickHouse aggregate-alias substitution.
-	err := query.Select(iselfApplicantExpr + " AS applicant, logs.model_name AS model_name, " +
-		"COUNT(*) AS request_count, COALESCE(SUM(logs.quota), 0) AS quota, " +
-		"COALESCE(SUM(" + inputExpr + "), 0) AS input_tokens, " +
-		"COALESCE(SUM(logs.completion_tokens), 0) AS completion_tokens, " +
-		"COALESCE(SUM(" + cacheRead + "), 0) AS cache_read_tokens, " +
-		"COALESCE(SUM(" + cacheWrite + "), 0) AS cache_write_tokens, " +
-		"MAX(logs.created_at) AS last_called_at").
-		Group(iselfApplicantExpr + ", logs.model_name").
-		Scan(&grouped).Error
+	// From the hourly cache, so a month of iSelf usage does not scan the logs.
+	moves, err := cachedIselfMoves(params.Start, params.End, params.ModelName, true, false, keep)
 	if err != nil {
 		return nil, err
 	}
-	applicants := make([]string, 0, len(grouped))
-	for _, row := range grouped {
-		applicants = append(applicants, row.Applicant)
+	applicants := make([]string, 0, len(moves))
+	for _, move := range moves {
+		applicants = append(applicants, move.Applicant)
 	}
 	owners, err := resolveIselfOwners(applicants)
 	if err != nil {
 		return nil, err
 	}
 	// Legacy and swapped logs of one person merge under the email of the account.
-	index := make(map[[2]string]int, len(grouped))
-	for _, row := range grouped {
-		email := row.Applicant
-		if owner, ok := owners[row.Applicant]; ok && owner.Email != "" {
+	index := make(map[[2]string]int, len(moves))
+	for _, move := range moves {
+		email := move.Applicant
+		if owner, ok := owners[move.Applicant]; ok && owner.Email != "" {
 			email = owner.Email
 		}
-		key := [2]string{email, row.ModelName}
+		key := [2]string{email, move.ModelName}
 		i, ok := index[key]
 		if !ok {
-			row.Email, row.Source = email, "iself"
-			rows = append(rows, row.IselfUsageRow)
-			index[key] = len(rows) - 1
-			continue
+			rows = append(rows, IselfUsageRow{Email: email, Source: "iself", ModelName: move.ModelName})
+			i = len(rows) - 1
+			index[key] = i
 		}
-		rows[i].RequestCount += row.RequestCount
-		rows[i].Quota += row.Quota
-		rows[i].InputTokens += row.InputTokens
-		rows[i].CompletionTokens += row.CompletionTokens
-		rows[i].CacheReadTokens += row.CacheReadTokens
-		rows[i].CacheWriteTokens += row.CacheWriteTokens
-		rows[i].LastCalledAt = max(rows[i].LastCalledAt, row.LastCalledAt)
+		rows[i].RequestCount += move.RequestCount
+		rows[i].Quota += move.Quota
+		rows[i].InputTokens += move.InputTokens
+		rows[i].CompletionTokens += move.CompletionTokens
+		rows[i].CacheReadTokens += move.CacheReadTokens
+		rows[i].CacheWriteTokens += move.CacheWriteTokens
+		rows[i].LastCalledAt = max(rows[i].LastCalledAt, move.LastCalledAt)
 	}
 	for i := range rows {
 		rows[i].TokenUsed = rows[i].InputTokens + rows[i].CompletionTokens
@@ -413,13 +387,12 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 	if !logsHaveIselfEmail() {
 		return nil, nil
 	}
-	var moves []iselfMove
-	var err error
+	var keep func(iselfMove) bool
 	if selfID > 0 {
-		moves, err = queryIselfMoves(start, end, modelName, byModel, byHour, selfID, selfKeys)
-	} else {
-		moves, err = cachedIselfMoves(start, end, modelName, byModel, byHour)
+		// The cached rows of all accounts, narrowed to this one.
+		keep = func(move iselfMove) bool { return move.UserID == selfID || slices.Contains(selfKeys, move.Applicant) }
 	}
+	moves, err := cachedIselfMoves(start, end, modelName, byModel, byHour, keep)
 	if err != nil {
 		return nil, err
 	}
@@ -473,9 +446,9 @@ var iselfMoveCache struct {
 	fill sync.Mutex
 }
 
-// cachedIselfMoves groups unresolved moves of all accounts: finished whole hours
-// come from iselfMoveCache, partial and unfinished hours from the logs.
-func cachedIselfMoves(start, end int64, modelName string, byModel, byHour bool) ([]iselfMove, error) {
+// cachedIselfMoves groups the unresolved moves that keep accepts (nil keeps all): finished
+// whole hours come from iselfMoveCache, partial and unfinished hours from the logs.
+func cachedIselfMoves(start, end int64, modelName string, byModel, byHour bool, keep func(iselfMove) bool) ([]iselfMove, error) {
 	modelName = strings.TrimSpace(modelName)
 	now := common.GetTimestamp()
 	// Hours older than the cache keeps are read live, so eviction never drops a needed hour.
@@ -483,21 +456,25 @@ func cachedIselfMoves(start, end int64, modelName string, byModel, byHour bool) 
 	firstHour -= firstHour % 3600
 	hoursEnd := min((end+1)/3600*3600, (now-iselfMoveSettleSeconds)/3600*3600)
 	if firstHour >= hoursEnd {
-		return queryIselfMoves(start, end, modelName, byModel, byHour, 0, nil)
+		moves, err := queryIselfMoves(start, end, modelName, byModel, byHour)
+		if err != nil || keep == nil {
+			return moves, err
+		}
+		return slices.DeleteFunc(moves, func(move iselfMove) bool { return !keep(move) }), nil
 	}
 	hourly, err := loadIselfMoveHours(firstHour, hoursEnd, modelName)
 	if err != nil {
 		return nil, err
 	}
 	if start < firstHour {
-		head, err := queryIselfMoves(start, firstHour-1, modelName, true, true, 0, nil)
+		head, err := queryIselfMoves(start, firstHour-1, modelName, true, true)
 		if err != nil {
 			return nil, err
 		}
 		hourly = append(hourly, head...)
 	}
 	if hoursEnd <= end {
-		tail, err := queryIselfMoves(hoursEnd, end, modelName, true, true, 0, nil)
+		tail, err := queryIselfMoves(hoursEnd, end, modelName, true, true)
 		if err != nil {
 			return nil, err
 		}
@@ -512,6 +489,9 @@ func cachedIselfMoves(start, end int64, modelName string, byModel, byHour bool) 
 	moves := make([]iselfMove, 0, len(hourly))
 	index := make(map[moveKey]int, len(hourly))
 	for _, row := range hourly {
+		if keep != nil && !keep(row) {
+			continue
+		}
 		if !byModel {
 			row.ModelName = ""
 		}
@@ -575,7 +555,7 @@ func loadIselfMoveHours(from, to int64, modelName string) ([]iselfMove, error) {
 			for j < len(missing) && j-i < iselfMoveFillHours && missing[j] == missing[j-1]+3600 {
 				j++
 			}
-			rows, err := queryIselfMoves(missing[i], missing[j-1]+3599, modelName, true, true, 0, nil)
+			rows, err := queryIselfMoves(missing[i], missing[j-1]+3599, modelName, true, true)
 			if err != nil {
 				return nil, err
 			}
@@ -614,7 +594,7 @@ func WarmIselfMoveCache() {
 		return
 	}
 	now := common.GetTimestamp()
-	if _, err := cachedIselfMoves(now-iselfMoveWarmDays*86400, now, "", true, true); err != nil {
+	if _, err := cachedIselfMoves(now-iselfMoveWarmDays*86400, now, "", true, true, nil); err != nil {
 		common.SysError(common.LogText("failed to warm iSelf usage cache: %s", err.Error()))
 	}
 }
@@ -627,7 +607,7 @@ func resetIselfMoveCache() {
 }
 
 // queryIselfMoves groups the iSelf logs in [start, end] without resolving their owners.
-func queryIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfKeys iselfKeys) ([]iselfMove, error) {
+func queryIselfMoves(start, end int64, modelName string, byModel, byHour bool) ([]iselfMove, error) {
 	cacheRead, cacheWrite, anthropic, listQuotaDelta, ok := logOtherUsageExprs("logs.other")
 	if !ok {
 		return nil, fmt.Errorf("iself usage unsupported on log database type: %s", common.LogDatabaseType())
@@ -660,10 +640,6 @@ func queryIselfMoves(start, end int64, modelName string, byModel, byHour bool, s
 		Where(iselfLogCond)
 	if modelName = strings.TrimSpace(modelName); modelName != "" {
 		query = query.Where("logs.model_name = ?", modelName)
-	}
-	if selfID > 0 {
-		condition, args := selfKeys.condition()
-		query = query.Where("(logs.user_id = ? OR "+condition+")", append([]any{selfID}, args...)...)
 	}
 	moves := make([]iselfMove, 0)
 	err := query.Select(strings.Join(selects, ", ") + ", COUNT(*) AS request_count, " +

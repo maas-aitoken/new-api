@@ -114,6 +114,11 @@ func queryModelAvailability(startTimestamp, endTimestamp int64) ([]ModelAvailabi
 		Select("request_id").
 		Where("type = ?", LogTypeConsume).
 		Where("created_at >= ?", startTimestamp)
+	notSucceeded := "request_id NOT IN (?)"
+	if clickHouseRWSplitEnabled() {
+		// Both sides read the distributed view, which ClickHouse refuses for a plain IN (code 288).
+		notSucceeded = "request_id GLOBAL NOT IN (?)"
+	}
 	var failed []struct {
 		ModelName    string
 		FailedCount  int64
@@ -124,7 +129,7 @@ func queryModelAvailability(startTimestamp, endTimestamp int64) ([]ModelAvailabi
 		Where("type = ?", LogTypeError).
 		Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
 		Where("model_name <> ''").
-		Where("request_id NOT IN (?)", succeededRequests).
+		Where(notSucceeded, succeededRequests).
 		Group("model_name").
 		Scan(&failed).Error
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -558,5 +559,34 @@ func TestClickHouseRWSplitTableRouting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// ClickHouse refuses a plain IN whose outer query and subquery both read the distributed view.
+func TestClickHouseRWSplitAvailabilityUsesGlobalIn(t *testing.T) {
+	previousLogDB, previousLogType := LOG_DB, common.LogDatabaseType()
+	t.Cleanup(func() {
+		LOG_DB = previousLogDB
+		common.SetLogDatabaseType(previousLogType)
+	})
+	db, recorder := newClickHouseRecorderDB(t)
+	LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+
+	for _, tt := range []struct {
+		split, global bool
+	}{{false, false}, {true, true}} {
+		t.Setenv(clickHouseRWSplitEnv, strconv.FormatBool(tt.split))
+		recorder.reset()
+		_, err := queryModelAvailability(1000, 2000)
+		require.NoError(t, err)
+		subqueries := 0
+		for _, stmt := range recorder.snapshot() {
+			if strings.Contains(stmt, "NOT IN (SELECT") {
+				subqueries++
+				assert.Equal(t, tt.global, strings.Contains(stmt, "GLOBAL NOT IN"), "split=%v: %s", tt.split, stmt)
+			}
+		}
+		assert.Equal(t, 1, subqueries, "split=%v", tt.split)
 	}
 }
