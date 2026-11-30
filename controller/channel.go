@@ -878,6 +878,7 @@ func AddChannel(c *gin.Context) {
 		createAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.create", createAudit)
+	service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 	ids := make([]int, len(channels))
 	results := make([]gin.H, 0, len(inputIndices))
 	for i, channel := range channels {
@@ -1020,6 +1021,7 @@ func EnableTagChannels(c *gin.Context) {
 	recordManageAudit(c, "channel.tag_enable", map[string]any{
 		"tag": channelTag.Tag,
 	})
+	service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1068,6 +1070,7 @@ func EditTagChannels(c *gin.Context) {
 	recordManageAudit(c, "channel.tag_edit", map[string]any{
 		"tag": channelTag.Tag,
 	})
+	service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1314,6 +1317,7 @@ func UpdateChannel(c *gin.Context) {
 		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
+	service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 	channel.Key = ""
 	clearChannelInfo(&channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
@@ -1340,6 +1344,8 @@ func UpdateChannelStatus(c *gin.Context) {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
 			closeActiveChannelWebSockets([]int{id})
+		} else {
+			service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 		}
 	}
 	recordManageAudit(c, "channel.status_update", map[string]any{
@@ -1372,6 +1378,9 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	}
 	if changedCount > 0 {
 		model.InitChannelCache()
+		if req.Status == common.ChannelStatusEnabled {
+			service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
+		}
 	}
 	if len(disabledIDs) > 0 {
 		closeActiveChannelWebSockets(disabledIDs)
@@ -1658,6 +1667,7 @@ func CopyChannel(c *gin.Context) {
 		"id":       clone.Id,
 		"name":     clone.Name,
 	})
+	service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 	// success
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id}})
 }
@@ -1912,6 +1922,7 @@ func ManageMultiKeys(c *gin.Context) {
 		}
 
 		model.InitChannelCache()
+		service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 		common.ApiSuccessT(c, "Key enabled", nil)
 		return
 
@@ -1934,6 +1945,7 @@ func ManageMultiKeys(c *gin.Context) {
 		}
 
 		model.InitChannelCache()
+		service.NotifyTvWatchReconcile(c.GetInt("id"), c.GetString("username"))
 		common.ApiSuccessT(c, "Enabled {{count}} keys", nil, map[string]any{"count": enabledCount})
 		return
 

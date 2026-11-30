@@ -380,6 +380,12 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/channel-model-capabilities/":             accessTokenScopeRule("model:write"),
 	"GET /api/capability-gate/events":                     accessTokenScopeRule("model:read"),
 	"GET /api/capability-gate/events/self":                accessTokenScopeRule("usage:read"),
+	"GET /api/tvwatch/config":                             accessTokenScopeRule("option:read"),
+	"PUT /api/tvwatch/config":                             accessTokenScopeRule("option:write"),
+	"GET /api/tvwatch/candidate-tokens":                   accessTokenScopeRule("option:read"),
+	"POST /api/tvwatch/skip-existing":                     accessTokenScopeRule("option:write"),
+	"GET /api/tvwatch/submissions":                        accessTokenScopeRule("option:read"),
+	"POST /api/tvwatch/submissions/:id/retry":             accessTokenScopeRule("option:write"),
 
 	// router/api-router.go: /api/deployments
 	"GET /api/deployments/settings":                     accessTokenScopeRule("deployment:read"),

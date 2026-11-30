@@ -405,6 +405,7 @@ func migrateDB() error {
 		&UserDataScope{},
 		&UserDataScopeOrg{},
 		&UserLeader{},
+		&TvWatchSubmission{},
 	)
 	if err != nil {
 		return err
@@ -498,6 +499,7 @@ func migrateDBFast() error {
 		{&UserDataScope{}, "UserDataScope"},
 		{&UserDataScopeOrg{}, "UserDataScopeOrg"},
 		{&UserLeader{}, "UserLeader"},
+		{&TvWatchSubmission{}, "TvWatchSubmission"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
