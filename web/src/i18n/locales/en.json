@@ -4107,6 +4107,8 @@
     "Manage account bindings for this user": "Manage account bindings for this user",
     "Manage Bindings": "Manage Bindings",
     "Manage catalog visibility and pricing.": "Manage catalog visibility and pricing.",
+    "Configure model prices and channel cost multipliers.": "Configure model prices and channel cost multipliers.",
+    "Manage model metadata and capability declarations.": "Manage model metadata and capability declarations.",
     "Manage custom OAuth providers for user authentication": "Manage custom OAuth providers for user authentication",
     "Manage Keys": "Manage Keys",
     "Manage local models for:": "Manage local models for:",
