@@ -51,6 +51,7 @@ type externalQuotaWire struct {
 	TokenUsed           int64  `json:"token_used"`
 	Count               int64  `json:"count"`
 	Quota               int64  `json:"quota"`
+	ListQuotaDelta      *int64 `json:"list_quota_delta"` // sent only by versions that charge the multipliers themselves
 	InputTokens         int64  `json:"input_tokens"`
 	CompletionTokens    int64  `json:"completion_tokens"`
 	CacheReadTokens     int64  `json:"cache_read_tokens"`
@@ -76,15 +77,16 @@ type externalPeakPoint struct {
 }
 
 type externalFlowWire struct {
-	UserID    int64  `json:"user_id"`
-	Username  string `json:"username"`
-	TokenID   int    `json:"token_id"`
-	ChannelID int    `json:"channel_id"`
-	ModelName string `json:"model_name"`
-	UseGroup  string `json:"use_group"`
-	TokenUsed int64  `json:"token_used"`
-	Count     int64  `json:"count"`
-	Quota     int64  `json:"quota"`
+	UserID         int64  `json:"user_id"`
+	Username       string `json:"username"`
+	TokenID        int    `json:"token_id"`
+	ChannelID      int    `json:"channel_id"`
+	ModelName      string `json:"model_name"`
+	UseGroup       string `json:"use_group"`
+	TokenUsed      int64  `json:"token_used"`
+	Count          int64  `json:"count"`
+	Quota          int64  `json:"quota"`
+	ListQuotaDelta *int64 `json:"list_quota_delta"` // sent only by versions that charge the multipliers themselves
 }
 
 type externalCapabilityWire struct {
@@ -238,9 +240,10 @@ func syncExternalPlatform(ctx context.Context, config ExternalPlatformConfig) (i
 		_ = updateExternalSyncState(state, start, end, "failed", err.Error())
 		return len(rows), start, end, err
 	}
+	remoteCharges := slices.ContainsFunc(rows, func(row model.ExternalQuotaData) bool { return row.CostMultiplierSnapshot > 0 })
 	// Per-hour windows, so an hour fetched again is replaced, not added.
 	for hour := start; hour <= end; hour += 3600 {
-		flow, err := fetchExternalFlow(ctx, config, hour, hour+3599)
+		flow, err := fetchExternalFlow(ctx, config, hour, hour+3599, remoteCharges)
 		if err != nil {
 			_ = updateExternalSyncState(state, start, end, "failed", err.Error())
 			return len(rows), start, end, err
@@ -250,13 +253,20 @@ func syncExternalPlatform(ctx context.Context, config ExternalPlatformConfig) (i
 			return len(rows), start, end, err
 		}
 	}
+	// Rows a platform charged come marked; the rest, including rows stored before pricing
+	// existed (all at list price), are priced here.
+	if err := model.PriceExternalUsage(config.Name); err != nil {
+		_ = updateExternalSyncState(state, start, end, "failed", err.Error())
+		return len(rows), start, end, err
+	}
 	if err := updateExternalSyncState(state, start, end, "succeeded", ""); err != nil {
 		return len(rows), start, end, err
 	}
 	return len(rows), start, end, nil
 }
 
-func fetchExternalFlow(ctx context.Context, config ExternalPlatformConfig, start, end int64) ([]model.ExternalFlowData, error) {
+// remoteCharges marks flow as already charged when the platform's quota rows say so.
+func fetchExternalFlow(ctx context.Context, config ExternalPlatformConfig, start, end int64, remoteCharges bool) ([]model.ExternalFlowData, error) {
 	query := url.Values{"start_timestamp": []string{strconv.FormatInt(start, 10)}, "end_timestamp": []string{strconv.FormatInt(end, 10)}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, config.BaseURL+"/api/data/flow?"+query.Encode(), nil)
 	if err != nil {
@@ -301,7 +311,13 @@ func fetchExternalFlow(ctx context.Context, config ExternalPlatformConfig, start
 				localIDs[remoteUser] = localID
 			}
 		}
-		rows = append(rows, model.ExternalFlowData{Platform: config.Name, RemoteUserID: item.UserID, LocalUserID: localID, RemoteUsername: item.Username, RemoteTokenID: item.TokenID, RemoteChannelID: item.ChannelID, ModelName: item.ModelName, UseGroup: item.UseGroup, WindowStart: start, WindowEnd: end, TokenUsed: item.TokenUsed, Count: item.Count, Quota: item.Quota})
+		row := model.ExternalFlowData{Platform: config.Name, RemoteUserID: item.UserID, LocalUserID: localID, RemoteUsername: item.Username, RemoteTokenID: item.TokenID, RemoteChannelID: item.ChannelID, ModelName: item.ModelName, UseGroup: item.UseGroup, WindowStart: start, WindowEnd: end, TokenUsed: item.TokenUsed, Count: item.Count, Quota: item.Quota}
+		if item.ListQuotaDelta != nil {
+			row.ListQuotaDelta, row.CostMultiplier = *item.ListQuotaDelta, 1
+		} else if remoteCharges {
+			row.CostMultiplier = 1
+		}
+		rows = append(rows, row)
 	}
 	return rows, nil
 }
@@ -470,7 +486,7 @@ func fetchExternalQuotaData(ctx context.Context, config ExternalPlatformConfig, 
 					localUserIDs[remoteUser] = localUserID
 				}
 			}
-			rows = append(rows, model.ExternalQuotaData{
+			row := model.ExternalQuotaData{
 				Platform: config.Name, RemoteUserID: item.UserID, RemoteUsername: item.Username,
 				LocalUserID: localUserID, ModelName: item.ModelName, CreatedAt: item.CreatedAt,
 				RemoteTokenID: item.TokenID, RemoteChannelID: item.ChannelID, NodeName: item.NodeName,
@@ -481,7 +497,11 @@ func fetchExternalQuotaData(ctx context.Context, config ExternalPlatformConfig, 
 				UseTimeTotal: item.UseTimeTotal, UseTimeCount: item.UseTimeCount,
 				StreamErrorCount: item.StreamErrorCount, FailedCount: item.FailedCount,
 				LastCalledAt: item.LastCalledAt,
-			})
+			}
+			if item.ListQuotaDelta != nil {
+				row.ListQuotaDelta, row.CostMultiplierSnapshot = *item.ListQuotaDelta, 1
+			}
+			rows = append(rows, row)
 		}
 	}
 	return rows, nil

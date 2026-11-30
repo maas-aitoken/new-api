@@ -111,6 +111,8 @@ type attributedUsageQuery struct {
 	Scope     usageScope
 	ByModel   bool
 	ByHour    bool
+	// Recorded leaves iSelf usage with the account that recorded it.
+	Recorded bool
 }
 
 type attributedUsageRow struct {
@@ -167,6 +169,9 @@ func loadAttributedUsage(q attributedUsageQuery) ([]attributedUsageRow, error) {
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
+	}
+	if q.Recorded {
+		return rows, nil
 	}
 
 	var selfKeys iselfKeys

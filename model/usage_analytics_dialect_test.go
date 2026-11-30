@@ -86,7 +86,9 @@ func runUsageAnalyticsDialectSuite(t *testing.T, dbType common.DatabaseType, mai
 		"iself usage":                TestGetIselfUsageAnalytics,
 		"iself cache tokens":         TestGetIselfUsageAnalyticsCacheTokens,
 		"iself attribution":          TestIselfUsageIsAttributedToTheEmailAccount,
+		"iself cached hours":         TestIselfAttributionAcrossCachedAndLiveHours,
 		"external platform":          TestGetUsageAnalyticsForExternalPlatform,
+		"external pricing":           TestPriceExternalUsageChargesListPriceOnce,
 	} {
 		t.Run(name, run)
 	}
@@ -129,6 +131,7 @@ func clearDialectTestLogs(t *testing.T) {
 		statement = "TRUNCATE TABLE logs"
 	}
 	require.NoError(t, LOG_DB.Exec(statement).Error)
+	resetIselfMoveCache()
 }
 
 // ClickHouse covers the log database; the main database remains SQLite.
@@ -161,6 +164,7 @@ func TestUsageAnalyticsClickHouseLogDB(t *testing.T) {
 		"iself logs listed":   TestIselfLogsAreListedForTheirApplicant,
 		"iself formats merge": TestIselfUsageMergesBothLogFormatsPerApplicant,
 		"iself attribution":   TestIselfUsageIsAttributedToTheEmailAccount,
+		"iself cached hours":  TestIselfAttributionAcrossCachedAndLiveHours,
 	} {
 		t.Run(name, func(t *testing.T) {
 			clearDialectTestLogs(t)

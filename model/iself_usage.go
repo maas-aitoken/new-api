@@ -413,6 +413,221 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 	if !logsHaveIselfEmail() {
 		return nil, nil
 	}
+	var moves []iselfMove
+	var err error
+	if selfID > 0 {
+		moves, err = queryIselfMoves(start, end, modelName, byModel, byHour, selfID, selfKeys)
+	} else {
+		moves, err = cachedIselfMoves(start, end, modelName, byModel, byHour)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	applicants := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, move := range moves {
+		if !seen[move.Applicant] {
+			seen[move.Applicant] = true
+			applicants = append(applicants, move.Applicant)
+		}
+	}
+	owners, err := resolveIselfOwners(applicants)
+	if err != nil {
+		return nil, err
+	}
+	result := moves[:0]
+	for _, move := range moves {
+		owner, ok := owners[move.Applicant]
+		if !ok || owner.UserID == move.UserID {
+			continue
+		}
+		move.Owner = owner
+		result = append(result, move)
+	}
+	return result, nil
+}
+
+// Finished hours stay cached for 93 days (the console asks for at most 92); start-up warms the last 31.
+const (
+	iselfMoveCacheMaxAge = 93 * 86400
+	iselfMoveWarmDays    = 31
+	// A log is written when its request ends, so an hour is final this long after it.
+	iselfMoveSettleSeconds = 600
+	// Each fill query covers at most a day, so an interrupted fill keeps its progress.
+	iselfMoveFillHours = 24
+)
+
+type iselfMoveHourKey struct {
+	hour      int64
+	modelName string
+}
+
+// iselfMoveCache keeps the grouped iSelf logs of finished hours per model filter, so a read
+// over 30 days does not parse every log. Owners are resolved on each read.
+var iselfMoveCache struct {
+	sync.Mutex
+	db    *gorm.DB
+	hours map[iselfMoveHourKey][]iselfMove
+	// fill serializes the log queries, so concurrent cold reads scan once.
+	fill sync.Mutex
+}
+
+// cachedIselfMoves groups unresolved moves of all accounts: finished whole hours
+// come from iselfMoveCache, partial and unfinished hours from the logs.
+func cachedIselfMoves(start, end int64, modelName string, byModel, byHour bool) ([]iselfMove, error) {
+	modelName = strings.TrimSpace(modelName)
+	now := common.GetTimestamp()
+	// Hours older than the cache keeps are read live, so eviction never drops a needed hour.
+	firstHour := max(start, now-iselfMoveCacheMaxAge+3600) + 3599
+	firstHour -= firstHour % 3600
+	hoursEnd := min((end+1)/3600*3600, (now-iselfMoveSettleSeconds)/3600*3600)
+	if firstHour >= hoursEnd {
+		return queryIselfMoves(start, end, modelName, byModel, byHour, 0, nil)
+	}
+	hourly, err := loadIselfMoveHours(firstHour, hoursEnd, modelName)
+	if err != nil {
+		return nil, err
+	}
+	if start < firstHour {
+		head, err := queryIselfMoves(start, firstHour-1, modelName, true, true, 0, nil)
+		if err != nil {
+			return nil, err
+		}
+		hourly = append(hourly, head...)
+	}
+	if hoursEnd <= end {
+		tail, err := queryIselfMoves(hoursEnd, end, modelName, true, true, 0, nil)
+		if err != nil {
+			return nil, err
+		}
+		hourly = append(hourly, tail...)
+	}
+
+	type moveKey struct {
+		userID                     int
+		username, applicant, model string
+		hour                       int64
+	}
+	moves := make([]iselfMove, 0, len(hourly))
+	index := make(map[moveKey]int, len(hourly))
+	for _, row := range hourly {
+		if !byModel {
+			row.ModelName = ""
+		}
+		if !byHour {
+			row.Hour = 0
+		}
+		key := moveKey{row.UserID, row.Username, row.Applicant, row.ModelName, row.Hour}
+		i, ok := index[key]
+		if !ok {
+			index[key] = len(moves)
+			moves = append(moves, row)
+			continue
+		}
+		moves[i].RequestCount += row.RequestCount
+		moves[i].Quota += row.Quota
+		moves[i].ListQuota += row.ListQuota
+		moves[i].InputTokens += row.InputTokens
+		moves[i].CompletionTokens += row.CompletionTokens
+		moves[i].CacheReadTokens += row.CacheReadTokens
+		moves[i].CacheWriteTokens += row.CacheWriteTokens
+		moves[i].LastCalledAt = max(moves[i].LastCalledAt, row.LastCalledAt)
+	}
+	return moves, nil
+}
+
+// loadIselfMoveHours returns the hourly per-model rows of the whole hours in
+// [from, to), querying the logs only for hours not cached yet.
+func loadIselfMoveHours(from, to int64, modelName string) ([]iselfMove, error) {
+	cache := &iselfMoveCache
+	missingHours := func() []int64 {
+		cache.Lock()
+		defer cache.Unlock()
+		if cache.db != LOG_DB || cache.hours == nil {
+			cache.db, cache.hours = LOG_DB, make(map[iselfMoveHourKey][]iselfMove)
+		}
+		missing := make([]int64, 0)
+		for hour := from; hour < to; hour += 3600 {
+			if _, ok := cache.hours[iselfMoveHourKey{hour, modelName}]; !ok {
+				missing = append(missing, hour)
+			}
+		}
+		return missing
+	}
+	if len(missingHours()) > 0 {
+		cache.fill.Lock()
+		defer cache.fill.Unlock()
+		// Another read may have filled them while this one waited.
+		missing := missingHours()
+		if len(missing) > 0 {
+			oldest := common.GetTimestamp() - iselfMoveCacheMaxAge
+			cache.Lock()
+			for key := range cache.hours {
+				if key.hour < oldest {
+					delete(cache.hours, key)
+				}
+			}
+			cache.Unlock()
+		}
+		for i := 0; i < len(missing); {
+			j := i + 1
+			for j < len(missing) && j-i < iselfMoveFillHours && missing[j] == missing[j-1]+3600 {
+				j++
+			}
+			rows, err := queryIselfMoves(missing[i], missing[j-1]+3599, modelName, true, true, 0, nil)
+			if err != nil {
+				return nil, err
+			}
+			filled := make(map[int64][]iselfMove, j-i)
+			for _, hour := range missing[i:j] {
+				filled[hour] = nil
+			}
+			for _, row := range rows {
+				filled[row.Hour] = append(filled[row.Hour], row)
+			}
+			cache.Lock()
+			if cache.db != LOG_DB || cache.hours == nil {
+				cache.db, cache.hours = LOG_DB, make(map[iselfMoveHourKey][]iselfMove)
+			}
+			for hour, hourRows := range filled {
+				cache.hours[iselfMoveHourKey{hour, modelName}] = hourRows
+			}
+			cache.Unlock()
+			i = j
+		}
+	}
+
+	cache.Lock()
+	defer cache.Unlock()
+	rows := make([]iselfMove, 0)
+	for hour := from; hour < to; hour += 3600 {
+		rows = append(rows, cache.hours[iselfMoveHourKey{hour, modelName}]...)
+	}
+	return rows, nil
+}
+
+// WarmIselfMoveCache loads the finished hours of the last days, so the first
+// dashboard read after a start does not scan them.
+func WarmIselfMoveCache() {
+	if !logsHaveIselfEmail() {
+		return
+	}
+	now := common.GetTimestamp()
+	if _, err := cachedIselfMoves(now-iselfMoveWarmDays*86400, now, "", true, true); err != nil {
+		common.SysError(common.LogText("failed to warm iSelf usage cache: %s", err.Error()))
+	}
+}
+
+// resetIselfMoveCache drops every cached hour; tests call it after rewriting logs.
+func resetIselfMoveCache() {
+	iselfMoveCache.Lock()
+	defer iselfMoveCache.Unlock()
+	iselfMoveCache.db, iselfMoveCache.hours = nil, nil
+}
+
+// queryIselfMoves groups the iSelf logs in [start, end] without resolving their owners.
+func queryIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfKeys iselfKeys) ([]iselfMove, error) {
 	cacheRead, cacheWrite, anthropic, listQuotaDelta, ok := logOtherUsageExprs("logs.other")
 	if !ok {
 		return nil, fmt.Errorf("iself usage unsupported on log database type: %s", common.LogDatabaseType())
@@ -464,29 +679,7 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 	if err != nil {
 		return nil, err
 	}
-
-	applicants := make([]string, 0)
-	seen := make(map[string]bool)
-	for _, move := range moves {
-		if !seen[move.Applicant] {
-			seen[move.Applicant] = true
-			applicants = append(applicants, move.Applicant)
-		}
-	}
-	owners, err := resolveIselfOwners(applicants)
-	if err != nil {
-		return nil, err
-	}
-	result := moves[:0]
-	for _, move := range moves {
-		owner, ok := owners[move.Applicant]
-		if !ok || owner.UserID == move.UserID {
-			continue
-		}
-		move.Owner = owner
-		result = append(result, move)
-	}
-	return result, nil
+	return moves, nil
 }
 
 // emailPrefixExpr is the part of an email expression before '@'.

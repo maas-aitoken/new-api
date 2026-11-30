@@ -389,6 +389,17 @@ func testIselfUsageAttribution(t *testing.T, swap func(i int) bool) {
 		require.Len(t, bobRows, 1)
 		assert.Equal(t, 12, bobRows[0].UserID)
 		assert.Equal(t, 200, bobRows[0].Quota)
+		// A MaaS syncing this platform reads the list price from it.
+		assert.Equal(t, 150, bobRows[0].ListQuotaDelta)
+
+		// As recorded, the forwarding account keeps every iSelf request and bob has none.
+		recorded, err := GetRecordedQuotaDates(start, end, "gateway")
+		require.NoError(t, err)
+		require.Len(t, recorded, 1)
+		assert.Equal(t, [3]int{5, 600, 150}, [3]int{recorded[0].Count, recorded[0].Quota, recorded[0].ListQuotaDelta})
+		recorded, err = GetRecordedQuotaDates(start, end, "bob")
+		require.NoError(t, err)
+		assert.Empty(t, recorded)
 
 		trend, err := GetUserQuotaTrend(start, end, UsageAnalyticsGroupUser, UsageOrgFilter{})
 		require.NoError(t, err)
@@ -421,4 +432,54 @@ func testIselfUsageAttribution(t *testing.T, swap func(i int) bool) {
 			})
 		}
 	})
+}
+
+// Finished whole hours are cached; partial and unfinished hours are read live.
+func TestIselfAttributionAcrossCachedAndLiveHours(t *testing.T) {
+	resetUsageAnalyticsState(t)
+	for _, user := range []User{
+		{Id: 10, Username: "gateway", Password: "password-g", AffCode: "aff-g", Status: common.UserStatusEnabled},
+		{Id: 11, Username: "alice", Password: "password-a", AffCode: "aff-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
+	} {
+		require.NoError(t, DB.Create(&user).Error)
+	}
+	forAlice := func(createdAt int64, quota int) {
+		require.NoError(t, LOG_DB.Create(&Log{UserId: 10, Username: "gateway", IselfEmail: "alice@example.com", ModelName: "gpt-a",
+			Type: LogTypeConsume, CreatedAt: createdAt, Quota: quota, PromptTokens: quota}).Error)
+	}
+	aliceQuota := func(start, end int64) int64 {
+		result, err := GetUsageAnalytics(UsageAnalyticsParams{Start: start, End: end, GroupBy: UsageAnalyticsGroupUser})
+		require.NoError(t, err)
+		require.Len(t, result.Rows, 1)
+		require.Equal(t, "alice", *result.Rows[0].Username)
+		return result.Rows[0].Quota
+	}
+	now := common.GetTimestamp()
+	h0 := now/3600*3600 - 5*3600
+	h1, h2 := h0+3600, h0+7200
+	forAlice(h0+1000, 1)
+	forAlice(h0+2000, 2)
+	forAlice(h1+10, 4)
+	forAlice(h1+20, 8)
+	forAlice(h2+100, 16)
+	forAlice(h2+2000, 32)
+
+	// The second half of h0, all of h1 (cached) and the first half of h2.
+	start, end := h0+1800, h2+1799
+	assert.Equal(t, int64(30), aliceQuota(start, end))
+	assert.Equal(t, int64(30), aliceQuota(start, end))
+	hourly, err := GetAllQuotaDates(start, end, "alice", UsageOrgFilter{})
+	require.NoError(t, err)
+	quotaByHour := make(map[int64]int)
+	for _, row := range hourly {
+		quotaByHour[row.CreatedAt] = row.Quota
+	}
+	assert.Equal(t, map[int64]int{h0: 2, h1: 12, h2: 16}, quotaByHour)
+
+	// The console may ask up to the end of the day; the current hour stays live.
+	later := now/3600*3600 + 2*3600 - 1
+	forAlice(now, 64)
+	assert.Equal(t, int64(127), aliceQuota(h0, later))
+	forAlice(now, 128)
+	assert.Equal(t, int64(255), aliceQuota(h0, later))
 }
