@@ -344,6 +344,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
 		return
 	}
+	if quotaDelta > 0 && taskIsSubscription(task) {
+		RaiseQuotaTierAfterCharge(task.UserId)
+	}
 
 	// 调整令牌额度
 	taskAdjustTokenQuota(ctx, task, quotaDelta)

@@ -169,15 +169,13 @@ func loadAttributedUsage(q attributedUsageQuery) ([]attributedUsageRow, error) {
 		return nil, err
 	}
 
-	selfEmail := ""
-	if q.Scope.UserID > 0 {
-		email, err := GetUserEmail(q.Scope.UserID)
-		if err != nil {
+	var selfKeys iselfKeys
+	if q.Scope.UserID > 0 && logsHaveIselfEmail() {
+		if selfKeys, err = iselfKeysOf(q.Scope.UserID); err != nil {
 			return nil, err
 		}
-		selfEmail = NormalizeEmail(email)
 	}
-	moves, err := loadIselfMoves(q.Start, q.End, q.ModelName, q.ByModel, q.ByHour, q.Scope.UserID, selfEmail)
+	moves, err := loadIselfMoves(q.Start, q.End, q.ModelName, q.ByModel, q.ByHour, q.Scope.UserID, selfKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -568,6 +566,7 @@ type PeakTPMParams struct {
 // iselfAttributedLogFilter selects the logs of scoped accounts, minus iSelf
 // requests for accounts outside the scope, plus iSelf requests for scoped ones.
 func iselfAttributedLogFilter(scope usageScope, start, end int64, modelName string) (condition string, args []any, err error) {
+	hasIself := logsHaveIselfEmail()
 	var scopeUsers []iselfOwner
 	users := DB.Table("users").
 		Select("users.id AS user_id, users.username AS username, LOWER(TRIM(users.email)) AS email, " +
@@ -590,7 +589,11 @@ func iselfAttributedLogFilter(scope usageScope, start, end int64, modelName stri
 		own, args = append(own, "logs.user_id = ?"), append(args, scope.UserID)
 	}
 	if scope.Username != "" {
-		own, args = append(own, "logs.username = ?"), append(args, scope.Username)
+		recorder := "logs.username"
+		if hasIself {
+			recorder = iselfForwarderExpr
+		}
+		own, args = append(own, recorder+" = ?"), append(args, scope.Username)
 	}
 	if scope.UserIDs != nil {
 		if len(scope.UserIDs) == 0 {
@@ -611,58 +614,60 @@ func iselfAttributedLogFilter(scope usageScope, start, end int64, modelName stri
 		}
 	}
 	ownCondition := strings.Join(own, " AND ")
-	if !logsHaveIselfEmail() {
+	if !hasIself {
 		return "(" + ownCondition + ")", args, nil
 	}
 
-	scopeEmails := make([]string, 0, len(scopeUsers))
+	// iSelf logs name an account by its email (legacy) or username or email prefix (swapped).
+	candidates := make([]string, 0, 3*len(scopeUsers))
 	for _, user := range scopeUsers {
-		if user.Email != "" {
-			scopeEmails = append(scopeEmails, user.Email)
+		candidates = append(candidates, strings.ToLower(user.Username))
+		if prefix, _, ok := strings.Cut(user.Email, "@"); ok {
+			candidates = append(candidates, user.Email, prefix)
 		}
 	}
-	owners, err := resolveIselfOwners(scopeEmails)
+	owners, err := resolveIselfOwners(candidates)
 	if err != nil {
 		return "", nil, err
 	}
-	inEmails := make([]string, 0)
-	for email, owner := range owners {
+	inKeys := make([]string, 0)
+	for key, owner := range owners {
 		if scope.covers(owner) {
-			inEmails = append(inEmails, email)
+			inKeys = append(inKeys, key)
 		}
 	}
 
 	var recorded []string
-	query := LOG_DB.Table("logs").
+	query := logReadTableDB().
 		Where("logs.type = ?", LogTypeConsume).
 		Where("logs.created_at >= ? AND logs.created_at <= ?", start, end).
-		Where(iselfEmailExpr+" <> ''").
+		Where(iselfLogCond).
 		Where(ownCondition, args...)
 	if modelName = strings.TrimSpace(modelName); modelName != "" {
 		query = query.Where("logs.model_name = ?", modelName)
 	}
-	if err := query.Distinct(iselfEmailExpr).Pluck(iselfEmailExpr, &recorded).Error; err != nil {
+	if err := query.Distinct(iselfApplicantExpr).Pluck(iselfApplicantExpr, &recorded).Error; err != nil {
 		return "", nil, err
 	}
 	recordedOwners, err := resolveIselfOwners(recorded)
 	if err != nil {
 		return "", nil, err
 	}
-	outEmails := make([]string, 0)
-	for email, owner := range recordedOwners {
+	outKeys := make([]string, 0)
+	for key, owner := range recordedOwners {
 		if !scope.covers(owner) {
-			outEmails = append(outEmails, email)
+			outKeys = append(outKeys, key)
 		}
 	}
 
 	condition = "(" + ownCondition + ")"
-	if len(outEmails) > 0 {
-		condition = "(" + condition + " AND " + iselfEmailExpr + " NOT IN ?)"
-		args = append(args, outEmails)
+	if len(outKeys) > 0 {
+		condition = "(" + condition + " AND " + iselfApplicantExpr + " NOT IN ?)"
+		args = append(args, outKeys)
 	}
-	if len(inEmails) > 0 {
-		condition = "(" + condition + " OR " + iselfEmailExpr + " IN ?)"
-		args = append(args, inEmails)
+	if len(inKeys) > 0 {
+		condition = "(" + condition + " OR " + iselfApplicantExpr + " IN ?)"
+		args = append(args, inKeys)
 	}
 	return condition, args, nil
 }
@@ -685,7 +690,7 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 	}
 
 	points := make([]PeakTPMPoint, 0)
-	perMinute := LOG_DB.Table("logs").
+	perMinute := logReadTableDB().
 		Select(minuteExpr+" AS minute_bucket, SUM(prompt_tokens + completion_tokens) AS tokens").
 		Where("type = ?", LogTypeConsume).
 		Where("created_at >= ? AND created_at <= ?", params.Start, params.End)

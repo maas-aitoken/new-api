@@ -1290,7 +1290,7 @@ func QuerySupplierMonitoring(channelIDs []int, rangeName string, start, end time
 				Code  string
 				Count int64
 			}
-			query := LOG_DB.Table("logs").Where("type = ? AND channel_id IN ? AND created_at >= ? AND created_at < ?", LogTypeError, channelIDs, start.Unix(), end.Unix()).Select(expr + " AS code, COUNT(*) AS count").Group("code").Order("count DESC")
+			query := logReadTableDB().Where("type = ? AND channel_id IN ? AND created_at >= ? AND created_at < ?", LogTypeError, channelIDs, start.Unix(), end.Unix()).Select(expr + " AS code, COUNT(*) AS count").Group("code").Order("count DESC")
 			if err := query.Scan(&errorRows).Error; err != nil {
 				return result, fmt.Errorf("query monitoring error codes: %w", err)
 			}

@@ -35,7 +35,6 @@ distributor.invalid_request_parse_model: "无法解析模型"
 quota.user_insufficient: "用户额度不足, 剩余额度: {{.Remaining}}"
 quota.pre_consume_insufficient: "预扣费额度失败, 用户剩余额度: {{.Remaining}}, 需要预扣费额度: {{.Required}}"
 quota.subscription_insufficient: "订阅额度不足或未配置订阅: {{.Error}}"
-quota.tier_exhausted: "本期账户配额已用完，配额重置前只能使用智能路由模型（model: auto）"
 relay.model_price_not_configured: "模型 {{.Model}} 的价格尚未由管理员配置，暂时无法使用，请联系站点管理员开启该模型；Model {{.Model}} has not been priced by the administrator yet. Please contact the site administrator to enable this model."
 relay.model_price_not_configured_admin: "模型 {{.Model}} 的价格未配置。请前往「系统设置 → 运营设置」开启自用模式，或在「系统设置 → 分组与模型定价设置」中为该模型配置价格；Model {{.Model}} price not configured. Go to System Settings → Operation Settings to enable self-use mode, or configure the model price in System Settings → Group & Model Pricing."
 relay.task_usage_price_unsupported: "模型 {{.Model}} 使用了任务用量表达式；请为普通转发配置常规定价，并为插件单独配置计费表达式"
@@ -90,8 +89,10 @@ notify.quota_low_email: "{{.Prompt}}，当前剩余额度为 {{.Quota}}，为了
 # Quota increase notices sent to the cloud platform
 notify.quota_increased: "【Maas平台用户提额通知】{{.Name}}申请提额，额度已由 {{.From}} 提升至 {{.To}}"
 notify.quota_increased_first: "【Maas平台用户提额通知】{{.Name}}申请提额，额度已提升至 {{.To}}"
+notify.quota_auto_increased: "【Maas平台额度自动提升通知】您已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}，使用不受影响"
+notify.quota_auto_increased_leader: "【Maas平台额度自动提升通知】您的团队成员 {{.Name}}（{{.Email}}）已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}，使用不受影响"
 notify.quota_unlimited: "不限"
-notify.quota_usage_alert: "【Maas平台提额使用提醒】当前使用额度已超过{{.Percent}}%，已使用 {{.Used}}，还剩余 {{.Remaining}}。超额后只能使用智能路由模型（只用智能路由可忽略本提醒；需要继续使用其他模型，请到Maas平台申请提额）"
+notify.quota_usage_alert: "【Maas平台额度使用提醒】您当前额度已使用超过{{.Percent}}%：已使用 {{.Used}}，总额度 {{.Total}}，剩余 {{.Remaining}}。超出额度后仍可正常使用"
 
 # Resource pool water level notices sent to the WeCom group bot
 resource_pool.alert_header: "【资源池水位告警】{{.Site}} {{.Time}}"

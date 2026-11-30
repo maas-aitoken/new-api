@@ -41,7 +41,7 @@ func TestSumUsedQuotaKeepsAggregateQueriesIndependent(t *testing.T) {
 	}
 	require.NoError(t, db.Create(&logs).Error)
 
-	stat, err := SumUsedQuota(0, now-1, now+1, "gpt", "alice", "token", 3, "default", false, false, nil, "")
+	stat, err := SumUsedQuota(0, now-1, now+1, "gpt", "alice", 0, false, "token", 3, "default", false, false, nil, "")
 	require.NoError(t, err)
 	assert.Equal(t, 300, stat.Quota)
 	assert.EqualValues(t, 325, stat.ListQuota)
@@ -51,7 +51,7 @@ func TestSumUsedQuotaKeepsAggregateQueriesIndependent(t *testing.T) {
 	assert.EqualValues(t, 1, stat.Fast)
 	assert.Equal(t, 0.5, stat.FastRatio)
 
-	one, err := SumUsedQuota(0, now-1, now+1, "", "alice", "", 0, "", false, false, nil, "req-discounted")
+	one, err := SumUsedQuota(0, now-1, now+1, "", "alice", 0, false, "", 0, "", false, false, nil, "req-discounted")
 	require.NoError(t, err)
 	assert.Equal(t, 100, one.Quota)
 	assert.EqualValues(t, 125, one.ListQuota)

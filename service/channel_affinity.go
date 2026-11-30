@@ -755,7 +755,7 @@ func MarkChannelAffinityUsed(c *gin.Context, selectedGroup string, channelID int
 	c.Set(ginKeyChannelAffinityLogInfo, info)
 
 	// if request from iself, context add iself user real email
-	if strings.TrimSpace(meta.KeySourceType) == "request_header" {
+	if strings.TrimSpace(meta.KeySourceType) == "request_header" && model.IsIselfEmail(meta.KeyHint) {
 		common.SetContextKey(c, constant.ContextKeyIselfEmail, meta.KeyHint)
 	}
 }

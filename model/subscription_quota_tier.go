@@ -1,7 +1,6 @@
 package model
 
 import (
-	"errors"
 	"slices"
 	"time"
 
@@ -15,9 +14,6 @@ const SubscriptionSourceQuotaTier = "quota_tier"
 
 // quotaTierSources: subscriptions that do not bill while quota tiers are off.
 var quotaTierSources = []string{SubscriptionSourceQuotaTier, SubscriptionSourceQuotaIncrease}
-
-// ErrSubscriptionTierExhausted: the tier is used up and the request is not "auto".
-var ErrSubscriptionTierExhausted = errors.New("subscription quota tier exhausted")
 
 func IsQuotaTierSource(source string) bool {
 	return slices.Contains(quotaTierSources, source)
@@ -73,13 +69,7 @@ func EnsureUserQuotaTier(userId int) (bool, error) {
 		if err := tx.Where("enabled = ?", true).Find(&plans).Error; err != nil {
 			return err
 		}
-		var lowest *SubscriptionPlan
-		for i := range plans {
-			if lowest == nil || quotaTierAbove(lowest.TotalAmount, plans[i].TotalAmount) ||
-				(lowest.TotalAmount == plans[i].TotalAmount && plans[i].Id < lowest.Id) {
-				lowest = &plans[i]
-			}
-		}
+		lowest := nextQuotaTier(plans, -1)
 		if lowest == nil {
 			return nil
 		}
@@ -101,26 +91,21 @@ func EnsureUserQuotaTier(userId int) (bool, error) {
 	return created, nil
 }
 
-// UserQuotaTierExhausted reports whether every active tier is used up. Quota due for a reset
-// counts as available: the reset happens when the request is billed.
-func UserQuotaTierExhausted(userId int) (bool, error) {
-	if !operation_setting.IsQuotaTierEnabled() || userId <= 0 {
-		return false, nil
-	}
-	if _, err := EnsureUserQuotaTier(userId); err != nil {
-		return false, err
+// UsedUpQuotaTierUsers lists users with an active subscription used up in its current period;
+// AutoIncreaseUserSubscriptionQuota decides whether each one moves up.
+func UsedUpQuotaTierUsers() ([]int, error) {
+	if !operation_setting.IsQuotaTierEnabled() {
+		return nil, nil
 	}
 	now := GetDBTimestamp()
-	var subs []UserSubscription
-	if err := activeUserSubscriptions(DB, userId, now).Find(&subs).Error; err != nil {
-		return false, err
-	}
-	for _, sub := range subs {
-		if sub.AmountTotal <= 0 || sub.AmountUsed < sub.AmountTotal || (sub.NextResetTime > 0 && sub.NextResetTime <= now) {
-			return false, nil
-		}
-	}
-	return len(subs) > 0, nil
+	var userIds []int
+	err := billableSubscriptions(DB.Model(&UserSubscription{}), now).
+		Where("amount_total > 0 AND amount_used >= amount_total").
+		Where("next_reset_time = 0 OR next_reset_time > ?", now).
+		Distinct().
+		Order("user_id asc").
+		Pluck("user_id", &userIds).Error
+	return userIds, err
 }
 
 // SubscriptionUsageAlert marks a sent usage notice; its own table so billing saves cannot overwrite it.
