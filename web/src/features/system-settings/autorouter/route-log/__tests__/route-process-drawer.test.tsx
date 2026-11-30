@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
@@ -184,6 +185,26 @@ test('a recorded log shows its steps in order, from the request to the result', 
     ).toBeTruthy()
   })
   expect(api.get).toHaveBeenCalledWith('/api/auto-route-logs/req-1')
+})
+
+test('classification shows the Langfuse observation link from the recorded detail', async () => {
+  mockLog({
+    ...routed,
+    detail: {
+      ...routed.detail,
+      langfuse_trace_url:
+        'https://langfuse.example/project/p/traces/t?observation=o',
+    },
+  })
+  renderDrawer({})
+
+  const link = await screen.findByRole('link', { name: 'Open Langfuse Trace' })
+  expect(link).toHaveAttribute(
+    'href',
+    'https://langfuse.example/project/p/traces/t?observation=o'
+  )
+  expect(link).toHaveAttribute('target', '_blank')
+  expect(link).toHaveAttribute('rel', 'noreferrer')
 })
 
 test('self scope reads the process from the /self endpoint', async () => {
@@ -1206,4 +1227,162 @@ test('with no request selected the drawer stays closed and asks for nothing', ()
 
   expect(screen.queryByText('Routing process')).not.toBeInTheDocument()
   expect(get).not.toHaveBeenCalled()
+})
+
+test('the comparison keeps the utility ranking until a metric header is clicked, and a second click reverses it', async () => {
+  const user = userEvent.setup()
+  const compacted = structuredClone(routed) as RouteLog
+  const band = compacted.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].capacity = 0.2
+  band[1].capacity = 0.9
+  mockLog(compacted)
+  renderDrawer({})
+
+  const models = () =>
+    screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.querySelector('span.font-mono')?.textContent)
+
+  await screen.findByText('Chosen')
+  // 默认按效用分降序：sonnet 0.95 在前。
+  expect(models()).toEqual(['sonnet', 'haiku'])
+
+  await user.click(screen.getByRole('button', { name: 'Capacity' }))
+  expect(models()).toEqual(['haiku', 'sonnet'])
+
+  await user.click(screen.getByRole('button', { name: 'Capacity: Descending' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+
+  // 第三次点击回到默认效用分排序，且被选中的行不随排序变化。
+  await user.click(screen.getByRole('button', { name: 'Capacity: Ascending' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+  expect(screen.getAllByText('Chosen')).toHaveLength(1)
+})
+
+test('clicking a metric with tied values keeps the utility ranking in both directions', async () => {
+  const user = userEvent.setup()
+  const tied = structuredClone(routed) as RouteLog
+  const band = tied.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].success = 0.96
+  band[1].success = 0.96
+  mockLog(tied)
+  renderDrawer({})
+
+  const models = () =>
+    screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.querySelector('span.font-mono')?.textContent)
+
+  await screen.findByText('Chosen')
+  await user.click(screen.getByRole('button', { name: 'Success' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+  await user.click(screen.getByRole('button', { name: 'Success: Descending' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+
+  // 异常 JSON 缺失 utility 时，非有限的效用分排在有效效用分之后。
+  ;(band[0] as { utility?: unknown }).utility = undefined
+  await user.click(screen.getByRole('button', { name: 'Success: Ascending' }))
+  await user.click(screen.getByRole('button', { name: 'Success' }))
+  expect(models()).toEqual(['haiku', 'sonnet'])
+})
+
+test('compared cost sorting follows the values displayed in the compared cost column', async () => {
+  const user = userEvent.setup()
+  const priced = structuredClone(routed) as RouteLog
+  const band = priced.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].cost = 0.1
+  band[0].cost_multiplier = 0
+  band[1].cost = 2
+  band[1].cost_multiplier = 1
+  mockLog(priced)
+  renderDrawer({})
+
+  const models = () =>
+    screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.querySelector('span.font-mono')?.textContent)
+
+  await screen.findByText('Chosen')
+  await user.click(screen.getByRole('button', { name: 'Compared cost' }))
+  // sonnet 显示用户价格 $4；haiku 显示比较成本 $2。
+  expect(models()).toEqual(['sonnet', 'haiku'])
+})
+
+test('non-finite metric values sort last in both directions, and switching requests resets the sort', async () => {
+  const user = userEvent.setup()
+  const broken = structuredClone(routed) as RouteLog
+  const band = broken.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].cost = 0.5
+  band[0].cost_multiplier = 0.125
+  ;(band[0] as { capacity?: unknown }).capacity = null
+  band[1].cost = 2
+  band[1].cost_multiplier = 1
+  band[1].capacity = 0.8
+
+  const next = legacyComparedLog()
+  if (!next.detail?.result?.pick) throw new Error('legacy fixture has no pick')
+  next.detail.result.pick.band = [
+    {
+      model: 'sonnet',
+      score: 0.95,
+      price: 1,
+      discount: 0.05,
+      utility: 0.9,
+    },
+    {
+      model: 'haiku',
+      score: 0.93,
+      price: 4,
+      discount: 0.05,
+      utility: 0.88,
+    },
+  ]
+
+  vi.spyOn(api, 'get').mockImplementation(async (url: string) => ({
+    data: {
+      success: true,
+      data: url.endsWith('/req-2') ? next : broken,
+    },
+  }))
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  client.setQueryData(['auto-route-log', 'all', 'req-2'], next)
+  const { rerender } = render(
+    <QueryClientProvider client={client}>
+      <RouteProcessDrawer requestId='req-1' onClose={() => undefined} />
+    </QueryClientProvider>
+  )
+
+  const models = () =>
+    screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.querySelector('span.font-mono')?.textContent)
+
+  await screen.findByText('Chosen')
+  await user.click(screen.getByRole('button', { name: 'Capacity' }))
+  expect(models()).toEqual(['haiku', 'sonnet'])
+  await user.click(screen.getByRole('button', { name: 'Capacity: Descending' }))
+  expect(models()).toEqual(['haiku', 'sonnet'])
+
+  // 先按比较成本降序排好（haiku $2 在前），切换到无比较成本列的旧版日志后应回到效用分顺序（sonnet 在前）。
+  await user.click(screen.getByRole('button', { name: 'Compared cost' }))
+  expect(models()).toEqual(['haiku', 'sonnet'])
+
+  rerender(
+    <QueryClientProvider client={client}>
+      <RouteProcessDrawer requestId='req-2' onClose={() => undefined} />
+    </QueryClientProvider>
+  )
+  await screen.findByRole('columnheader', { name: 'Price discount' })
+  expect(models()).toEqual(['sonnet', 'haiku'])
 })
