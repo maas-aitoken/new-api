@@ -89,20 +89,6 @@ func Distribute() func(c *gin.Context) {
 		if workload := strings.TrimSpace(modelRequest.Workload); workload != "" {
 			common.SetContextKey(c, constant.ContextKeySchedulerWorkload, workload)
 		}
-		if shouldSelectChannel {
-			if raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels)); ok {
-				if channelMap, ok := raw.(map[string]int); ok {
-					if chID, bound := channelMap[modelRequest.Model]; bound && chID > 0 {
-						constraints.AddPin(taskdto.ChannelPin{
-							ChannelId: chID,
-							Source:    taskdto.PinSourceTokenConfig,
-							Rank:      taskdto.PinRankTokenConfig,
-							RetryMode: taskdto.PinRetrySingleAttempt,
-						})
-					}
-				}
-			}
-		}
 		// 能力门控在模型确定前构建：auto 用它筛候选模型，选定模型后再做渠道级收窄。
 		// 未配置、请求体不可用或没有任何模型级声明时返回 nil，行为与改动前一致。
 		_, pinned, _ := constraints.ResolvedPin()
@@ -337,6 +323,24 @@ func Distribute() func(c *gin.Context) {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectGroup string
 			allowedChannels := usableChannelIDs(c, modelRequest.Model, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
+			if raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels)); ok {
+				if lockMap, ok := raw.(map[string][]int); ok {
+					if locked := lockMap[modelRequest.Model]; len(locked) > 0 {
+						restricted := make([]int, 0, len(allowedChannels))
+						for _, id := range allowedChannels {
+							if slices.Contains(locked, id) {
+								restricted = append(restricted, id)
+							}
+						}
+						if len(restricted) == 0 {
+							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorLockedChannelUnavailable), types.ErrorCodeModelNotFound)
+							return
+						}
+						constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: restricted})
+						allowedChannels = restricted
+					}
+				}
+			}
 			if capabilityGate != nil {
 				narrowed := capabilityGate.FilterChannels(c, modelRequest.Model, allowedChannels)
 				if len(allowedChannels) > 0 && len(narrowed) == 0 {

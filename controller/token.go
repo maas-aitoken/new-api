@@ -54,7 +54,7 @@ type tokenRequest struct {
 	RoutingMode *string `json:"routing_mode"`
 	Description *string `json:"description"`
 	// 模型渠道映射
-	ModelChannels map[string]int `json:"model_channels"`
+	ModelChannels map[string][]int `json:"model_channels"`
 }
 
 // smartRoutingPoolUsable 判断智能路由 key 的模型池里有没有 auto 能选的模型；池子里一个都选不出时，
@@ -75,8 +75,10 @@ func (r tokenRequest) validAutoPreference() bool {
 
 type tokenResponse struct {
 	*model.Token
-	AutoGroups        []string                     `json:"auto_groups"`
-	ModelChannels     map[string]int               `json:"model_channels,omitempty"`
+	AutoGroups []string `json:"auto_groups"`
+	// ModelChannels: 模型公开名 -> 锁定的 channel id 列表
+	ModelChannels map[string][]int `json:"model_channels,omitempty"`
+	// ModelChannelNames: channel id -> 渠道名
 	ModelChannelNames map[string]string            `json:"model_channel_names,omitempty"`
 	PreferenceMode    common.RoutingPreferenceMode `json:"preference_mode"`
 	Owner             *model.UserBrief             `json:"owner,omitempty"`
@@ -130,10 +132,16 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	channelMap := token.GetModelChannelMap()
 	var channelNames map[string]string
 	if len(channelMap) > 0 {
-		channelNames = make(map[string]string, len(channelMap))
-		for modelName, channelID := range channelMap {
-			if ch, err := model.CacheGetChannel(channelID); err == nil && ch != nil {
-				channelNames[modelName] = ch.Name
+		channelNames = make(map[string]string)
+		for _, ids := range channelMap {
+			for _, channelID := range ids {
+				key := strconv.Itoa(channelID)
+				if _, done := channelNames[key]; done {
+					continue
+				}
+				if ch, err := model.CacheGetChannel(channelID); err == nil && ch != nil {
+					channelNames[key] = ch.Name
+				}
 			}
 		}
 	}
@@ -542,19 +550,22 @@ func validateTokenModelChannels(c *gin.Context, token *model.Token) bool {
 		common.ApiErrorT(c, "Channel selection is not enabled for your group")
 		return false
 	}
-	for modelName, channelID := range m {
+	for modelName, channelIDs := range m {
 		if token.ModelLimitsEnabled && !slices.Contains(token.GetModelLimits(), modelName) {
 			common.ApiErrorT(c, "Channel lock references a model not in the key's model list")
 			return false
 		}
-		if !slices.Contains(model.GetRoutableChannelIDsForGroupModel(token.Group, modelName), channelID) {
-			common.ApiErrorT(c, "Selected channel is not available for this group and model")
-			return false
-		}
-		ch, err := model.CacheGetChannel(channelID)
-		if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
-			common.ApiErrorT(c, "Selected channel is unavailable")
-			return false
+		routable := model.GetRoutableChannelIDsForGroupModel(token.Group, modelName)
+		for _, channelID := range channelIDs {
+			if !slices.Contains(routable, channelID) {
+				common.ApiErrorT(c, "Selected channel is not available for this group and model")
+				return false
+			}
+			ch, err := model.CacheGetChannel(channelID)
+			if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+				common.ApiErrorT(c, "Selected channel is unavailable")
+				return false
+			}
 		}
 	}
 	return true
