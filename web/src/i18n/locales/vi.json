@@ -8494,6 +8494,8 @@
   "Notifications turned off for this group": "Đã tắt thông báo cho nhóm này",
   "Notifications turned on for this group": "Đã bật thông báo cho nhóm này",
   "Failed to load Claude groups": "Không tải được các nhóm Claude",
-  "No Claude groups yet": "Chưa có nhóm Claude"
+  "No Claude groups yet": "Chưa có nhóm Claude",
+  "Retry #{{index}}": "Thử lại #{{index}}",
+  "View error in usage logs": "Xem lỗi trong nhật ký sử dụng"
 }
 }

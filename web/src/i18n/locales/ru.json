@@ -8494,6 +8494,8 @@
   "Notifications turned off for this group": "Уведомления для этой группы отключены",
   "Notifications turned on for this group": "Уведомления для этой группы включены",
   "Failed to load Claude groups": "Не удалось загрузить группы Claude",
-  "No Claude groups yet": "Групп Claude пока нет"
+  "No Claude groups yet": "Групп Claude пока нет",
+  "Retry #{{index}}": "Повтор #{{index}}",
+  "View error in usage logs": "Посмотреть ошибку в журналах использования"
 }
 }

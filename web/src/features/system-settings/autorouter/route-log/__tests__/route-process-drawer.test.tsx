@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, test, vi } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
@@ -30,6 +30,16 @@ import type {
   RouteTrace,
   RouteTraceMode,
 } from '../types'
+
+const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useNavigate: () => navigate,
+}))
+
+afterEach(() => {
+  navigate.mockReset()
+})
 
 const logItem = {
   id: 1,
@@ -1386,3 +1396,274 @@ test('non-finite metric values sort last in both directions, and switching reque
   await screen.findByRole('columnheader', { name: 'Price discount' })
   expect(models()).toEqual(['sonnet', 'haiku'])
 })
+
+test('a failed initial attempt shows a red indicator and a clickable error under the model that opens usage logs for the request', async () => {
+  const user = userEvent.setup()
+  const onClose = vi.fn()
+  const retriedLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-retry-1',
+    outcome: 'routed',
+    model: 'glm-5.3-flash',
+    effort: 'high',
+    detail: {
+      result: {
+        resolved_model: 'glm-5.3-flash',
+        model: 'glm-5.3-flash',
+        profile: 'code.build',
+        source: 'jev',
+        preference: 'balanced',
+        effort: 'high',
+        effort_in_body: true,
+        effort_action: 'set',
+        applied_effort: 'high',
+        decision: routed.detail?.result?.decision,
+        pick: {
+          chosen: 'deepseek-v4.1-flash-1017',
+          dimensions,
+          band: [
+            candidate('deepseek-v4.1-flash-1017', 0.95, 2, 0.7),
+            candidate('glm-5.3-flash', 0.92, 1, 0.3),
+          ],
+        },
+      },
+      trace: {
+        ...routedTrace,
+        ladder: [
+          {
+            profile: 'code.build',
+            models: 2,
+            outcome: 'compared',
+            model: 'deepseek-v4.1-flash-1017',
+          },
+        ],
+      },
+      attempts: [
+        {
+          retry_index: 0,
+          route: {
+            profile: 'code.build',
+            model: 'deepseek-v4.1-flash-1017',
+            effort: 'high',
+          },
+          resolved_model: 'deepseek-v4.1-flash-1017',
+          status: 'failed',
+          ladder: [
+            {
+              profile: 'code.build',
+              models: 2,
+              outcome: 'compared',
+              model: 'deepseek-v4.1-flash-1017',
+            },
+          ],
+        },
+        {
+          retry_index: 1,
+          route: {
+            profile: 'code.build',
+            model: 'glm-5.3-flash',
+            effort: 'high',
+          },
+          resolved_model: 'glm-5.3-flash',
+          status: 'succeeded',
+          ladder: [
+            {
+              profile: 'code.build',
+              models: 2,
+              outcome: 'compared',
+              model: 'glm-5.3-flash',
+              skipped: [
+                {
+                  model: 'deepseek-v4.1-flash-1017',
+                  score: 0.95,
+                  reason: 'unavailable',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  }
+  mockLog(retriedLog)
+  renderDrawer({ requestId: 'req-retry-1', onClose })
+
+  const failedStepModel = await screen.findByText('→ deepseek-v4.1-flash-1017')
+  expect(failedStepModel).toHaveClass('text-destructive')
+
+  // 重试 #1 的模型已在基准候选表内，不再单独渲染榜单行，只并入这张表。
+  expect(screen.queryByText('→ glm-5.3-flash')).not.toBeInTheDocument()
+
+  // 重试并入基准候选表：失败模型标红并带 error，成功模型保留 Chosen 徽标。
+  expect(screen.queryByText('Failed')).not.toBeInTheDocument()
+  expect(screen.getByText('Chosen')).toBeVisible()
+  const failedBandRow = screen
+    .getAllByRole('row')
+    .find((row) => row.textContent?.includes('deepseek-v4.1-flash-1017'))
+  expect(failedBandRow).toHaveClass('bg-destructive/10')
+
+  const errorButtons = screen.getAllByRole('button', {
+    name: 'View error in usage logs',
+  })
+  expect(errorButtons.length).toBeGreaterThanOrEqual(1)
+  expect(errorButtons[0]).toHaveTextContent('error')
+
+  await user.click(errorButtons[0])
+  expect(onClose).toHaveBeenCalledTimes(1)
+  expect(navigate).toHaveBeenCalledWith({
+    to: '/usage-logs/$section',
+    params: { section: 'common' },
+    search: { requestId: 'req-retry-1' },
+  })
+})
+
+test('when an inherited route fails and retries by comparing models, both attempts and the final failure state are shown', async () => {
+  const allFailedLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-all-failed',
+    outcome: 'failed',
+    model: '',
+    effort: '',
+    detail: {
+      result: {
+        resolved_model: 'deepseek-v4.1-flash-1017',
+        model: 'deepseek-v4.1-flash-1017',
+        source: 'inherit',
+        preference: 'balanced',
+      },
+      trace: {
+        request: {
+          protocol: 'chat',
+          human_turns: 2,
+          text_runes: 20,
+          session: true,
+        },
+        judgment: 'session',
+      },
+      error: 'upstream timeout',
+      attempts: [
+        {
+          retry_index: 0,
+          route: { model: 'deepseek-v4.1-flash-1017' },
+          resolved_model: 'deepseek-v4.1-flash-1017',
+          status: 'failed',
+        },
+        {
+          retry_index: 1,
+          route: { profile: 'code', model: 'glm-5.3-flash' },
+          resolved_model: 'glm-5.3-flash',
+          status: 'failed',
+          ladder: [
+            {
+              profile: 'code',
+              models: 1,
+              outcome: 'first_available',
+              model: 'glm-5.3-flash',
+            },
+          ],
+        },
+      ],
+    },
+  }
+  mockLog(allFailedLog)
+  renderDrawer({ requestId: 'req-all-failed' })
+
+  expect(await screen.findByText('→ deepseek-v4.1-flash-1017')).toHaveClass(
+    'text-destructive'
+  )
+  expect(screen.getByText('→ glm-5.3-flash')).toHaveClass('text-destructive')
+  // inherit 首轮没有候选表，两个失败尝试各带一个 error 入口。
+  expect(
+    screen.getAllByRole('button', { name: 'View error in usage logs' })
+  ).toHaveLength(2)
+  expect(screen.getByText('upstream timeout')).toBeVisible()
+  expect(screen.queryByText('Routed to')).not.toBeInTheDocument()
+})
+
+test('minimal fallback detail without trace still renders attempts, and compacted ladders keep the candidate table without crashing on malformed entries', async () => {
+  const minimalFallbackLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-minimal-attempts',
+    outcome: 'routed',
+    model: 'glm-5.3-flash',
+    detail: {
+      result: {
+        resolved_model: 'glm-5.3-flash',
+        model: 'glm-5.3-flash',
+        pick: {
+          chosen: 'deepseek-v4.1-flash-1017',
+          dimensions,
+          band: [
+            candidate('deepseek-v4.1-flash-1017', 0.95, 2, 0.7),
+            candidate('glm-5.3-flash', 0.92, 1, 0.3),
+          ],
+        },
+      },
+      attempts: [
+        {
+          retry_index: 0,
+          route: undefined as unknown as { model: string },
+          resolved_model: 'deepseek-v4.1-flash-1017',
+          status: 'failed',
+        },
+        {
+          retry_index: 1,
+          route: { model: 'glm-5.3-flash' },
+          resolved_model: 'glm-5.3-flash',
+          status: 'succeeded',
+        },
+      ],
+      truncated: {
+        fields: ['attempts.ladder', 'trace.ladder'],
+      },
+    },
+  }
+  mockLog(minimalFallbackLog)
+  renderDrawer({ requestId: 'req-minimal-attempts' })
+
+  expect(await screen.findByText('Model selection')).toBeVisible()
+  expect(screen.getByText('→ deepseek-v4.1-flash-1017')).toHaveClass(
+    'text-destructive'
+  )
+  expect(screen.getByText('Retry #1')).toBeVisible()
+  expect(screen.getByText('Chosen')).toBeVisible()
+  const failedRow = screen
+    .getAllByRole('row')
+    .find((row) => row.textContent?.includes('deepseek-v4.1-flash-1017'))
+  expect(failedRow).toHaveClass('bg-destructive/10')
+})
+
+test('non-array pick.band in corrupted detail does not crash selection rendering', async () => {
+  const corruptedBandLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-corrupted-band',
+    outcome: 'routed',
+    model: 'glm-5.3-flash',
+    detail: {
+      result: {
+        resolved_model: 'glm-5.3-flash',
+        model: 'glm-5.3-flash',
+        pick: {
+          chosen: 'sonnet',
+          dimensions,
+          band: { length: 1 } as unknown as ReturnType<typeof candidate>[],
+        },
+      },
+      trace: routedTrace,
+      attempts: [
+        {
+          retry_index: 0,
+          route: { profile: 'code.build', model: 'sonnet' },
+          resolved_model: 'sonnet',
+          status: 'succeeded',
+        },
+      ],
+    },
+  }
+  mockLog(corruptedBandLog)
+  renderDrawer({ requestId: 'req-corrupted-band' })
+
+  expect(await screen.findByText('Model selection')).toBeVisible()
+  expect(screen.getByText('Routed to')).toBeVisible()
+})
+

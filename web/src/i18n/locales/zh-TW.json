@@ -8494,6 +8494,8 @@
   "Notifications turned off for this group": "已關閉該分組的告警通知",
   "Notifications turned on for this group": "已開啟該分組的告警通知",
   "Failed to load Claude groups": "載入 Claude 分組失敗",
-  "No Claude groups yet": "暫無 Claude 分組"
+  "No Claude groups yet": "暫無 Claude 分組",
+  "Retry #{{index}}": "重試 #{{index}}",
+  "View error in usage logs": "前往使用日誌查看錯誤"
 }
 }

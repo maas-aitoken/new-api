@@ -8568,6 +8568,8 @@
   "Notifications turned off for this group": "已关闭该分组的告警通知",
   "Notifications turned on for this group": "已开启该分组的告警通知",
   "Failed to load Claude groups": "加载 Claude 分组失败",
-  "No Claude groups yet": "暂无 Claude 分组"
+  "No Claude groups yet": "暂无 Claude 分组",
+  "Retry #{{index}}": "重试 #{{index}}",
+  "View error in usage logs": "前往使用日志查看错误"
 }
 }

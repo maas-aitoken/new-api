@@ -144,6 +144,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 		}
 	}()
+	defer func() {
+		service.FinishAutoRouteRelay(c, newAPIError)
+	}()
 
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
 	if err != nil {
@@ -444,6 +447,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			service.RecordAutoRouteAttemptOutcome(c, nil)
 			if retryParam.GetRetry() > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
@@ -471,6 +475,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 
 		retryTimes := common.RetryTimes - retryParam.GetRetry()

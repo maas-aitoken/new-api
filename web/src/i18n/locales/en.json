@@ -8568,6 +8568,8 @@
   "Notifications turned off for this group": "Notifications turned off for this group",
   "Notifications turned on for this group": "Notifications turned on for this group",
   "Failed to load Claude groups": "Failed to load Claude groups",
-  "No Claude groups yet": "No Claude groups yet"
+  "No Claude groups yet": "No Claude groups yet",
+  "Retry #{{index}}": "Retry #{{index}}",
+  "View error in usage logs": "View error in usage logs"
 }
 }
