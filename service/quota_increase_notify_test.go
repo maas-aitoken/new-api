@@ -5,15 +5,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func setQuotaIncreaseNotifyEnv(t *testing.T, url string, platId string) {
@@ -75,9 +81,10 @@ func TestNotifyQuotaIncreaseSendsEmailAndChange(t *testing.T) {
 			assert.Equal(t, "https://cloud.example.com/api/v1/quota/notify", sent.URL.String())
 			assert.Equal(t, []string{"plat-&-demo"}, sent.Header["platId"])
 			assert.Equal(t, "application/json", sent.Header.Get("Content-Type"))
-			var notice quotaIncreaseNotice
-			require.NoError(t, common.Unmarshal(body, &notice))
-			assert.Equal(t, quotaIncreaseNotice{Email: tc.user.Email, Message: tc.message}, notice)
+			// A requested increase is told to the TL only: no message for the user.
+			want, err := common.Marshal(map[string]string{"email": tc.user.Email, "leader_message": tc.message})
+			require.NoError(t, err)
+			assert.JSONEq(t, string(want), string(body))
 		})
 	}
 }
@@ -127,8 +134,109 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 		require.NoError(t, err)
 	}
 	want := quotaIncreaseNotice{Email: "usage-user-41@example.com",
-		Message: "【Maas平台提额使用提醒】当前使用额度已超过90%，已使用 ¥2760，还剩余 ¥240。超额后只能使用智能路由模型（只用智能路由可忽略本提醒；需要继续使用其他模型，请到Maas平台申请提额）"}
+		Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2760，总额度 ¥3000，剩余 ¥240。超出额度后仍可正常使用"}
 	assert.Equal(t, []quotaIncreaseNotice{want, want}, notices)
+}
+
+// The raise takes row locks and reads the DB time inside its transaction, so it needs a
+// database with more than one connection.
+func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
+	previousDB := model.DB
+	db, err := gorm.Open(sqlite.Open("file:raise_used_up_quota_tiers?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(4)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionUsageAlert{}))
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB = previousDB
+		_ = sqlDB.Close()
+	})
+	setQuotaIncreaseNotifyEnv(t, "https://cloud.example.com/notify", "")
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeCNY
+	operation_setting.SetQuotaTierEnabled(true)
+	t.Cleanup(func() { operation_setting.SetQuotaTierEnabled(false) })
+
+	quotaTierRaiseGo = func(f func()) { f() }
+	t.Cleanup(func() { quotaTierRaiseGo = gopool.Go })
+
+	// ¥3000 and ¥6000 tiers at 7.3 CNY per USD: zhangsan at ¥2900, lisi at ¥2500, wangwu
+	// already past ¥3000 with no charge.
+	tiers := []int64{205_479_452, 410_958_904}
+	for i, total := range tiers {
+		require.NoError(t, db.Create(&model.SubscriptionPlan{Id: i + 1, Title: fmt.Sprintf("v%d", i+1), Enabled: true, TotalAmount: total,
+			DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1}).Error)
+	}
+	now := time.Now().Unix()
+	subs := map[int]*model.UserSubscription{}
+	for _, seed := range []struct {
+		id          int
+		name, title string
+		used        int64
+	}{{51, "zhangsan", "张三", 198_630_137}, {52, "lisi", "", 171_232_877}, {53, "wangwu", "王五", 212_328_767}} {
+		require.NoError(t, db.Create(&model.User{Id: seed.id, Username: seed.name, DisplayName: seed.title, Email: seed.name + "@example.com",
+			AffCode: seed.name, Status: common.UserStatusEnabled}).Error)
+		sub := &model.UserSubscription{UserId: seed.id, PlanId: 1, AmountTotal: tiers[0], AmountUsed: seed.used,
+			Status: "active", StartTime: now - 3600, EndTime: now + 86400, Source: model.SubscriptionSourceQuotaTier}
+		require.NoError(t, db.Create(sub).Error)
+		subs[seed.id] = sub
+	}
+	var notices []quotaIncreaseNotice
+	quotaIncreaseNotifyHTTPClient = func() *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			var notice quotaIncreaseNotice
+			require.NoError(t, common.Unmarshal(body, &notice))
+			notices = append(notices, notice)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header)}, nil
+		})}
+	}
+
+	// A ¥200 charge takes zhangsan past ¥3000: raised and notified by the charge itself;
+	// a charge that leaves quota changes nothing.
+	settle := func(userId int, quota int) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		info := &relaycommon.RelayInfo{UserId: userId, IsPlayground: true, BillingSource: BillingSourceSubscription,
+			SubscriptionId: subs[userId].Id, SubscriptionAmountTotal: tiers[0]}
+		info.Billing = &BillingSession{relayInfo: info, funding: &SubscriptionFunding{subscriptionId: subs[userId].Id}}
+		require.NoError(t, SettleBilling(ctx, info, quota))
+	}
+	settle(52, 1)
+	settle(51, 13_698_630)
+	raised := map[int]model.UserSubscription{}
+	for _, userId := range []int{51, 52, 53} {
+		var sub model.UserSubscription
+		require.NoError(t, db.Where("user_id = ?", userId).First(&sub).Error)
+		raised[userId] = sub
+	}
+	assert.Equal(t, 2, raised[51].PlanId)
+	assert.Equal(t, tiers[1], raised[51].AmountTotal)
+	assert.EqualValues(t, 212_328_767, raised[51].AmountUsed)
+	assert.Equal(t, 1, raised[52].PlanId)
+	assert.Equal(t, 1, raised[53].PlanId)
+	// An automatic raise is told to the user and to the TL.
+	autoRaised := func(email, name string) quotaIncreaseNotice {
+		return quotaIncreaseNotice{Email: email,
+			Message:       "【Maas平台额度自动提升通知】您已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000，使用不受影响",
+			LeaderMessage: "【Maas平台额度自动提升通知】您的团队成员 " + name + "（" + email + "）已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000，使用不受影响"}
+	}
+	require.Equal(t, []quotaIncreaseNotice{autoRaised("zhangsan@example.com", "张三")}, notices)
+
+	// The sweep raises wangwu, whom no charge raised, then reads raised users at the new
+	// quota, so only lisi at ¥2500 gets a usage notice.
+	for range 2 {
+		_, err = RaiseUsedUpQuotaTiers(context.Background())
+		require.NoError(t, err)
+		_, err = NotifySubscriptionUsage(context.Background())
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []quotaIncreaseNotice{
+		autoRaised("zhangsan@example.com", "张三"),
+		autoRaised("wangwu@example.com", "王五"),
+		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2500，总额度 ¥3000，剩余 ¥500。超出额度后仍可正常使用"},
+	}, notices)
 }
 
 func TestNotifyQuotaIncreaseFailures(t *testing.T) {

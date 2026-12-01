@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,6 +41,29 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(externalUsageSyncHandler{})
 	service.RegisterSystemTaskHandler(subscriptionUsageAlertHandler{})
 	service.RegisterSystemTaskHandler(resourcePoolAlertHandler{})
+	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
+}
+
+// channelQuotaAlertHandler compares each channel's quota usage in the current
+// hour and day with its limit after every quota_data flush and notifies the
+// WeCom group bot about channels that went over it.
+type channelQuotaAlertHandler struct{}
+
+func (channelQuotaAlertHandler) Type() string { return model.SystemTaskTypeChannelQuotaAlert }
+
+func (channelQuotaAlertHandler) Enabled() bool { return service.ChannelQuotaAlertDue() }
+
+func (channelQuotaAlertHandler) Interval() time.Duration { return service.ChannelQuotaAlertInterval() }
+
+func (channelQuotaAlertHandler) NewPayload() any { return nil }
+
+func (channelQuotaAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := service.CheckChannelQuotaUsage(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, result, err)
 }
 
 // resourcePoolAlertHandler checks the resource pool water levels once per
@@ -66,12 +90,15 @@ func (resourcePoolAlertHandler) Run(ctx context.Context, task *model.SystemTask,
 	finishSystemTaskHandler(task, runnerID, status, result, err)
 }
 
+// subscriptionUsageAlertHandler sends the usage notices (those need QUOTA_INCREASE_NOTIFY_URL).
+// Charges raise used-up tiers right away; it first raises any they missed, so a usage notice
+// reads the raised quota.
 type subscriptionUsageAlertHandler struct{}
 
 func (subscriptionUsageAlertHandler) Type() string { return model.SystemTaskTypeSubscriptionUsage }
 
 func (subscriptionUsageAlertHandler) Enabled() bool {
-	return operation_setting.IsQuotaTierEnabled() && common.QuotaIncreaseNotifyUrl != ""
+	return operation_setting.IsQuotaTierEnabled()
 }
 
 func (subscriptionUsageAlertHandler) Interval() time.Duration { return 10 * time.Minute }
@@ -79,7 +106,13 @@ func (subscriptionUsageAlertHandler) Interval() time.Duration { return 10 * time
 func (subscriptionUsageAlertHandler) NewPayload() any { return nil }
 
 func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	result, err := service.NotifySubscriptionUsage(ctx)
+	raised, err := service.RaiseUsedUpQuotaTiers(ctx)
+	result := map[string]any{"increase": raised}
+	if common.QuotaIncreaseNotifyUrl != "" && ctx.Err() == nil {
+		alerts, alertErr := service.NotifySubscriptionUsage(ctx)
+		result["usage_alert"] = alerts
+		err = errors.Join(err, alertErr)
+	}
 	status := model.SystemTaskStatusSucceeded
 	if err != nil {
 		status = model.SystemTaskStatusFailed

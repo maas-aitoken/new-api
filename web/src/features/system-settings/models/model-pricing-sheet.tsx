@@ -164,10 +164,16 @@ export const ModelPricingSheet = forwardRef<
   const description = editData?.name || t('New model')
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet
+      modal={false}
+      disablePointerDismissal
+      open={open}
+      onOpenChange={onOpenChange}
+    >
       <SheetContent
         side='right'
-        className={sideDrawerContentClassName('sm:max-w-2xl')}
+        initialFocus={() => !window.getSelection()?.toString()}
+        className={sideDrawerContentClassName('sm:max-w-[1120px]')}
       >
         <SheetHeader className='sr-only'>
           <SheetTitle>{title}</SheetTitle>

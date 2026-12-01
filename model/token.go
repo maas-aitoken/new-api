@@ -54,6 +54,8 @@ type Token struct {
 	// -1 表示该令牌不限流，正数为该令牌自己的上限
 	RPM            int    `json:"rpm" gorm:"default:0"`
 	ProjectMembers string `json:"-" gorm:"type:text"`
+	// 配置的模型渠道
+	ModelChannels string `json:"-" gorm:"type:text"`
 }
 
 func (token *Token) GetAutoGroups() ([]string, error) {
@@ -759,4 +761,28 @@ func TokenRoleFor(token *Token, userId int) string {
 	default:
 		return common.TokenRoleLeader
 	}
+}
+
+func (token *Token) GetModelChannelMap() map[string]int {
+	if token.ModelChannels == "" {
+		return nil
+	}
+	m := make(map[string]int)
+	if err := common.UnmarshalJsonStr(token.ModelChannels, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+func (token *Token) SetModelChannelMap(m map[string]int) error {
+	if len(m) == 0 {
+		token.ModelChannels = ""
+		return nil
+	}
+	b, err := common.Marshal(m)
+	if err != nil {
+		return err
+	}
+	token.ModelChannels = string(b)
+	return nil
 }

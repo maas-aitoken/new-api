@@ -177,7 +177,9 @@ export function RatioSettingsCard({
   const updateOption = useUpdateOption()
   const [confirmOpen, setConfirmOpen] = useState(false)
 
-  const pricingQuery = useModelPricing()
+  const needsModelPricing =
+    visibleTabs.includes('models') || visibleTabs.includes('unset-models')
+  const pricingQuery = useModelPricing([], needsModelPricing)
   const savePricing = useSaveModelPricing()
   const [pricingBaseline, setPricingBaseline] =
     useState<ModelPricingConfig | null>(null)

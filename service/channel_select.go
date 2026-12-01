@@ -307,6 +307,14 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
+			// 锁定的渠道虽然启用，但不能服务本次请求（能力/路径等过滤未过）：对令牌锁渠道
+			// 同样归到"锁定渠道不可用"，别报成普通的"该模型无可用渠道"让人以为是路由问题。
+			if pin.Source == dto.PinSourceTokenConfig {
+				return nil, "", &ChannelSelectError{
+					StatusCode: http.StatusBadRequest, Code: "locked_channel_unavailable", MessageID: i18n.MsgDistributorLockedChannelUnavailable,
+					FilterKind: kind, Channel: channel,
+				}
+			}
 			return nil, "", &ChannelSelectError{
 				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
@@ -391,6 +399,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 func pinnedChannelUnavailable(pin dto.ChannelPin, statusCode int, messageID string) *ChannelSelectError {
 	if pin.Source == dto.PinSourceOriginTask {
 		return &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: "origin_task_channel_disabled", Message: "origin_task_channel_disabled"}
+	}
+	// 令牌「按模型锁渠道」锁的渠道不可用时，给一条能和普通"无可用渠道"区分开的明确提示。
+	if pin.Source == dto.PinSourceTokenConfig {
+		return &ChannelSelectError{StatusCode: statusCode, Code: "locked_channel_unavailable", MessageID: i18n.MsgDistributorLockedChannelUnavailable}
 	}
 	return &ChannelSelectError{StatusCode: statusCode, MessageID: messageID}
 }

@@ -405,6 +405,7 @@ func migrateDB() error {
 		&UserDataScope{},
 		&UserDataScopeOrg{},
 		&UserLeader{},
+		&TvWatchSubmission{},
 	)
 	if err != nil {
 		return err
@@ -498,6 +499,7 @@ func migrateDBFast() error {
 		{&UserDataScope{}, "UserDataScope"},
 		{&UserDataScopeOrg{}, "UserDataScopeOrg"},
 		{&UserLeader{}, "UserLeader"},
+		{&TvWatchSubmission{}, "TvWatchSubmission"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
@@ -557,6 +559,10 @@ func migrateLOGDB() error {
 }
 
 func migrateClickHouseLogDB() error {
+	if clickHouseRWSplitEnabled() {
+		common.SysLog("ClickHouse read/write split enabled; skipping log table DDL")
+		return nil
+	}
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL()).Error; err != nil {
 		return err
 	}

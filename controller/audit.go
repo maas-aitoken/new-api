@@ -56,6 +56,9 @@ var auditContentTemplates = map[string]string{
 	"autorouter.rank_restore": "Restored the built-in auto router ranking",
 	"autorouter.rank_edit":    "Edited the auto router ranking by hand: ${profiles} (added ${added}, removed ${removed}, rescored ${rescored})",
 
+	"tvwatch.setting.update":            "Updated TV-Watch purity check settings (enabled: ${enabled}, token_id: ${token_id})",
+	"tvwatch.submissions.skip_existing": "Marked ${skipped_count} existing channel-model pairs as skipped for TV-Watch",
+
 	"channel.create":             "Created channel ${name} (type ${type}, count ${count})",
 	"channel.update":             "Updated channel ${name} (ID: ${id})",
 	"channel.delete":             "Deleted channel ${name} (ID: ${id})",

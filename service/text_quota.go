@@ -524,7 +524,6 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			}
 		}
 	}
-	baseQuota := summary.Quota
 	billingMultiplier := ChannelBillingMultiplier(ctx, relayInfo)
 	if billingMultiplier != 1 {
 		factor := decimal.NewFromFloat(billingMultiplier)
@@ -651,7 +650,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		OutputTokens:    summary.CompletionTokens,
 		CachedTokens:    summary.CacheTokens,
 		ReasoningTokens: reasoningTokensOf(billingUsage),
-		CostActual:      baseQuota,
+		CostActual:      summary.Quota,
 	})
 
 	dashboardTokenUsed := summary.NormalizedInputTokens + summary.CompletionTokens

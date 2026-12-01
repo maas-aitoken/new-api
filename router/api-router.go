@@ -117,6 +117,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/models", controller.GetUserModels)
 				selfRoute.GET("/models/meta", controller.GetUserModelsMeta)
+				selfRoute.GET("/self/model-channels", controller.GetSelfModelChannels)
 				selfRoute.PUT("/self", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateSelf)
 				selfRoute.DELETE("/self", middleware.DisableCache(), controller.DeleteSelf)
 				accessTokenRoute := selfRoute.Group("/access_tokens")
@@ -548,6 +549,17 @@ func SetApiRouter(router *gin.Engine) {
 			autoRouterRoute.PUT("/ranking", controller.UpdateAutoRouterRanking)
 			autoRouterRoute.POST("/ranking/refresh", controller.RefreshAutoRouterRanking)
 			autoRouterRoute.POST("/ranking/restore", controller.RestoreAutoRouterRanking)
+		}
+
+		tvWatchRoute := apiRouter.Group("/tvwatch")
+		tvWatchRoute.Use(middleware.RootAuth())
+		{
+			tvWatchRoute.GET("/config", controller.GetTvWatchConfig)
+			tvWatchRoute.PUT("/config", controller.UpdateTvWatchConfig)
+			tvWatchRoute.GET("/candidate-tokens", controller.GetTvWatchCandidateTokens)
+			tvWatchRoute.POST("/skip-existing", controller.SkipExistingTvWatchPairs)
+			tvWatchRoute.GET("/submissions", controller.GetTvWatchSubmissions)
+			tvWatchRoute.POST("/submissions/:id/retry", controller.RetryTvWatchSubmission)
 		}
 
 		// 选路日志只读，和使用日志一样管理员可看；用户经 /self 只能看自己的。

@@ -31,6 +31,7 @@ import { capabilityTargetsQueryKeys } from '@/features/models/lib'
 import type { CapabilityTargetChannel } from '@/features/models/types'
 import { ModelPriceCell } from '@/features/pricing/components/model-price-cell'
 import { getServerErrorMessage } from '@/lib/server-error-message'
+import { cn } from '@/lib/utils'
 
 import type { ModelPricingEntry } from './api'
 import { modelPricingDisplay } from './pricing'
@@ -173,6 +174,7 @@ function ChannelMultiplierRow(props: {
 export function ChannelMultipliersSection(props: {
   modelName: string
   entry: ModelPricingEntry
+  className?: string
 }) {
   const { t } = useTranslation()
   const targetsQuery = useQuery({
@@ -205,7 +207,7 @@ export function ChannelMultipliersSection(props: {
     []
 
   return (
-    <section className='border-t pt-3'>
+    <section className={cn('border-t pt-3', props.className)}>
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <h3 className='text-sm font-semibold'>{t('Channel cost multipliers')}</h3>
         <span className='text-muted-foreground text-xs'>

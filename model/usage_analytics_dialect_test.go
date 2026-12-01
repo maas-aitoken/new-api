@@ -76,7 +76,9 @@ func runUsageAnalyticsDialectSuite(t *testing.T, dbType common.DatabaseType, mai
 		"group by model channel":     TestGetUsageAnalyticsGroupByModelChannelJoinsChannel,
 		"peak tpm":                   TestGetPeakTPMTakesHourlyMaxOfMinuteTotals,
 		"consume log columns":        TestRecordConsumeLogWritesExtendedQuotaDataColumns,
-		"relay log email":            TestRecordRelayLogsPreservesIselfEmail,
+		"relay log email":            TestRecordRelayLogsListIselfRequestsUnderTheEmailPrefix,
+		"iself logs listed":          TestIselfLogsAreListedForTheirApplicant,
+		"iself formats merge":        TestIselfUsageMergesBothLogFormatsPerApplicant,
 		"failure flush increments":   TestLogQuotaDataFinalFailureAccumulatesAcrossFlushes,
 		"legacy readers skip failed": TestLegacyQuotaDataReadersSkipFailureOnlyRows,
 		"availability":               testModelAvailabilityOnLogDB,
@@ -84,7 +86,9 @@ func runUsageAnalyticsDialectSuite(t *testing.T, dbType common.DatabaseType, mai
 		"iself usage":                TestGetIselfUsageAnalytics,
 		"iself cache tokens":         TestGetIselfUsageAnalyticsCacheTokens,
 		"iself attribution":          TestIselfUsageIsAttributedToTheEmailAccount,
+		"iself cached hours":         TestIselfAttributionAcrossCachedAndLiveHours,
 		"external platform":          TestGetUsageAnalyticsForExternalPlatform,
+		"external pricing":           TestPriceExternalUsageChargesListPriceOnce,
 	} {
 		t.Run(name, run)
 	}
@@ -127,6 +131,7 @@ func clearDialectTestLogs(t *testing.T) {
 		statement = "TRUNCATE TABLE logs"
 	}
 	require.NoError(t, LOG_DB.Exec(statement).Error)
+	resetIselfMoveCache()
 }
 
 // ClickHouse covers the log database; the main database remains SQLite.
@@ -150,13 +155,16 @@ func TestUsageAnalyticsClickHouseLogDB(t *testing.T) {
 	})
 
 	for name, run := range map[string]func(*testing.T){
-		"peak tpm":           TestGetPeakTPMTakesHourlyMaxOfMinuteTotals,
-		"availability":       testModelAvailabilityOnLogDB,
-		"model health":       TestQueryModelHealthSumsChannelsPerModel,
-		"iself usage":        TestGetIselfUsageAnalytics,
-		"iself cache tokens": TestGetIselfUsageAnalyticsCacheTokens,
-		"relay log email":    TestRecordRelayLogsPreservesIselfEmail,
-		"iself attribution":  TestIselfUsageIsAttributedToTheEmailAccount,
+		"peak tpm":            TestGetPeakTPMTakesHourlyMaxOfMinuteTotals,
+		"availability":        testModelAvailabilityOnLogDB,
+		"model health":        TestQueryModelHealthSumsChannelsPerModel,
+		"iself usage":         TestGetIselfUsageAnalytics,
+		"iself cache tokens":  TestGetIselfUsageAnalyticsCacheTokens,
+		"relay log email":     TestRecordRelayLogsListIselfRequestsUnderTheEmailPrefix,
+		"iself logs listed":   TestIselfLogsAreListedForTheirApplicant,
+		"iself formats merge": TestIselfUsageMergesBothLogFormatsPerApplicant,
+		"iself attribution":   TestIselfUsageIsAttributedToTheEmailAccount,
+		"iself cached hours":  TestIselfAttributionAcrossCachedAndLiveHours,
 	} {
 		t.Run(name, func(t *testing.T) {
 			clearDialectTestLogs(t)

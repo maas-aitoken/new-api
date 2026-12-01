@@ -23,8 +23,10 @@ const (
 	ContextKeyChannelConstraints     ContextKey = "channel_constraints"
 	ContextKeyTokenModelLimitEnabled ContextKey = "token_model_limit_enabled"
 	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
-	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
-	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
+	// ContextKeyTokenModelChannels 模型渠道的映射
+	ContextKeyTokenModelChannels   ContextKey = "token_model_channels"
+	ContextKeyTokenCrossGroupRetry ContextKey = "token_cross_group_retry"
+	ContextKeyTokenAutoGroups      ContextKey = "token_auto_groups"
 	// ContextKeyTokenRoutingPreference holds the token's parsed *dto.RoutingPreference for Scheduler.
 	ContextKeyTokenRoutingPreference ContextKey = "token_routing_preference"
 	// ContextKeyTokenAutoPreference holds the token's capability/price preference for the "auto" model.
@@ -62,7 +64,7 @@ const (
 	ContextKeyChannelMultiKeyIndex     ContextKey = "channel_multi_key_index"
 	ContextKeyChannelKey               ContextKey = "channel_key"
 	// ContextKeyChannelCostMultiplier 是本次尝试的 <渠道, 模型> 费用倍率（float64，未配置为 1），
-	// 选定渠道时按用户请求一侧的模型名算好，预扣、结算和 relay_attempts.cost_actual 都乘它。
+	// 选定渠道时按用户请求一侧的模型名算好，预扣与结算扣费都乘它（relay_attempts.cost_actual 直接记录乘完倍率的结算扣款）。
 	ContextKeyChannelCostMultiplier ContextKey = "channel_cost_multiplier"
 
 	// ContextKeyChannelCapacityModel 是请求在所选渠道上算额度和计数用的公开名

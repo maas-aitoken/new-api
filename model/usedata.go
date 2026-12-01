@@ -219,7 +219,7 @@ func increaseQuotaData(quotaData *QuotaData) {
 func (row attributedUsageRow) chartQuotaData() *QuotaData {
 	return &QuotaData{
 		UserID: row.UserID, Username: row.Username, ModelName: row.ModelName, CreatedAt: row.Hour,
-		Count: int(row.RequestCount), Quota: int(row.Quota), TokenUsed: int(row.TokenUsed),
+		Count: int(row.RequestCount), Quota: int(row.Quota), ListQuotaDelta: int(row.ListQuota - row.Quota), TokenUsed: int(row.TokenUsed),
 		InputTokens: int(row.InputTokens), CompletionTokens: int(row.CompletionTokens),
 		CacheReadTokens: row.CacheReadTokens, CacheWriteTokens: int(row.CacheWriteTokens),
 		CacheCreationTokens: row.CacheCreationTokens,
@@ -376,11 +376,56 @@ func GetAllQuotaDates(startTime int64, endTime int64, username string, org Usage
 	return quotaDatas, nil
 }
 
+// GetRecordedQuotaDates lists hourly usage per account as recorded, before iSelf usage is
+// moved to the person it was made for, so that a MaaS syncing this platform can move it by
+// its own accounts.
+func GetRecordedQuotaDates(startTime int64, endTime int64, username string) ([]*QuotaData, error) {
+	rows, err := loadAttributedUsage(attributedUsageQuery{
+		Start: startTime, End: endTime, Scope: usageScope{Username: strings.TrimSpace(username)},
+		ByModel: true, ByHour: true, Recorded: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	quotaDatas := make([]*QuotaData, 0, len(rows))
+	for _, row := range rows {
+		if row.RequestCount > 0 {
+			quotaDatas = append(quotaDatas, row.chartQuotaData())
+		}
+	}
+	return quotaDatas, nil
+}
+
 // TokenPeriodUsage 是一个令牌在一段时间里的调用次数和消耗额度。
 type TokenPeriodUsage struct {
 	TokenID int   `gorm:"column:token_id"`
 	Calls   int64 `gorm:"column:calls"`
 	Quota   int64 `gorm:"column:quota"`
+}
+
+// GetChannelsQuotaSince 从小时汇总表 quota_data 汇总每个渠道从 since 起消耗的额度，
+// 键是渠道 ID，只含有用量的渠道。since 应对齐到整点（汇总表按整点小时记录）。
+// 与 GetTokensUsageSince 一样，最近一个 DataExportInterval 内的调用可能还没落库。
+func GetChannelsQuotaSince(since int64) (map[int]int64, error) {
+	var rows []struct {
+		ChannelID int   `gorm:"column:channel_id"`
+		Quota     int64 `gorm:"column:quota"`
+	}
+	err := DB.Table("quota_data").
+		Select("channel_id, sum(quota) as quota").
+		Where("created_at >= ? AND channel_id > 0", since).
+		Group("channel_id").
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	usage := make(map[int]int64, len(rows))
+	for _, row := range rows {
+		if row.Quota > 0 {
+			usage[row.ChannelID] = row.Quota
+		}
+	}
+	return usage, nil
 }
 
 // GetTokensUsageSince 从看板的小时汇总表 quota_data 汇总这些令牌从 since 起的调用次数和额度，

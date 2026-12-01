@@ -18,6 +18,7 @@ rate_limit.token_rpm_reached: "This API key has reached its rate limit: maximum 
 distributor.invalid_request: "Invalid request: {{.Error}}"
 distributor.invalid_channel_id: "Invalid channel ID"
 distributor.channel_disabled: "This channel has been disabled"
+distributor.locked_channel_unavailable: "The channel locked for this model is currently unavailable (disabled or removed). Switch this model back to automatic channel selection in the API key settings, or contact the administrator."
 distributor.token_no_model_access: "This token has no access to any models"
 distributor.token_model_forbidden: "This token has no access to model {{.Model}}"
 distributor.token_auto_forbidden: "This token is locked to specific models and cannot use smart routing (model: auto). Specify a model name, or switch the key to smart routing"
@@ -34,7 +35,6 @@ distributor.invalid_request_parse_model: "unable to parse model"
 quota.user_insufficient: "Insufficient user quota, remaining quota: {{.Remaining}}"
 quota.pre_consume_insufficient: "Not enough quota to pre-consume for this request: {{.Remaining}} remaining, {{.Required}} required"
 quota.subscription_insufficient: "Subscription quota is insufficient or no subscription is configured: {{.Error}}"
-quota.tier_exhausted: "Your account quota for this period is used up. Only smart routing (model: auto) is available until the quota resets."
 relay.model_price_not_configured: "Model {{.Model}} has not been priced by the administrator yet. Please contact the site administrator to enable this model."
 relay.model_price_not_configured_admin: "Model {{.Model}} price not configured. Go to System Settings → Operation Settings to enable self-use mode, or configure the model price in System Settings → Group & Model Pricing."
 relay.task_usage_price_unsupported: "Model {{.Model}} uses a task usage expression; configure ordinary relay pricing and separate plugin billing expressions"
@@ -89,8 +89,10 @@ notify.quota_low_email: "{{.Prompt}}. Your remaining quota is {{.Quota}}. Top up
 # Quota increase notices sent to the cloud platform
 notify.quota_increased: "[Maas quota increase notice] {{.Name}} requested a quota increase. The quota has been raised from {{.From}} to {{.To}}"
 notify.quota_increased_first: "[Maas quota increase notice] {{.Name}} requested a quota increase. The quota has been raised to {{.To}}"
+notify.quota_auto_increased: "[Maas automatic quota increase notice] You have used {{.Used}}, using up your quota of {{.From}}. Your quota has been raised to {{.To}} automatically; usage is not affected"
+notify.quota_auto_increased_leader: "[Maas automatic quota increase notice] Your team member {{.Name}} ({{.Email}}) has used {{.Used}}, using up the quota of {{.From}}. The quota has been raised to {{.To}} automatically; usage is not affected"
 notify.quota_unlimited: "Unlimited"
-notify.quota_usage_alert: "[Maas quota usage reminder] More than {{.Percent}}% of the quota is used: {{.Used}} used, {{.Remaining}} left. Past the quota only smart routing models are available (ignore this if smart routing is enough; to keep using other models, request a quota increase on the Maas platform)"
+notify.quota_usage_alert: "[Maas quota usage reminder] You have used more than {{.Percent}}% of your quota: {{.Used}} of {{.Total}} used, {{.Remaining}} left. Usage past the quota is not affected"
 
 # Resource pool water level notices sent to the WeCom group bot
 resource_pool.alert_header: "[Resource pool water level alert] {{.Site}} {{.Time}}"
@@ -101,6 +103,10 @@ resource_pool.alert_target_group: "{{.Provider}} group {{.Name}}"
 resource_pool.alert_target_pool: "{{.Provider}} overall"
 resource_pool.alert_target_window: "{{.Provider}} channel {{.Name}} (7d window average)"
 resource_pool.alert_test: "[Resource pool water level alert] {{.Site}} test message: the webhook works."
+channel_quota.alert_header: "[Channel quota alert] {{.Site}} {{.Time}}"
+channel_quota.alert_hourly: "[Hourly] Channel {{.Name}} (#{{.Id}}) used {{.Used}} this hour, over the {{.Limit}} limit"
+channel_quota.alert_daily: "[Daily] Channel {{.Name}} (#{{.Id}}) used {{.Used}} today, over the {{.Limit}} limit"
+channel_quota.alert_test: "[Channel quota alert] {{.Site}} test message: the webhook works."
 
 # Channel notices sent to administrators who receive them and to model update watchers
 channel.notify_disabled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) has been disabled"

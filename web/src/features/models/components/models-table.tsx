@@ -28,7 +28,6 @@ import {
 } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { Input } from '@/components/ui/input'
-import { useModelPricing } from '@/features/model-pricing/api'
 import { useDebounce, useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import {
@@ -201,14 +200,7 @@ export function ModelsTable() {
   const vendorCounts = data?.data?.vendor_counts
 
   // Columns configuration
-  const pricingQuery = useModelPricing(
-    models.map((item) => item.model_name),
-    models.length > 0
-  )
-  let pricingState: 'loading' | 'error' | undefined
-  if (pricingQuery.isError) pricingState = 'error'
-  else if (pricingQuery.isLoading) pricingState = 'loading'
-  const columns = useModelsColumns(vendors, pricingQuery.data, pricingState)
+  const columns = useModelsColumns(vendors)
 
   // React Table instance
   const { table } = useDataTable({

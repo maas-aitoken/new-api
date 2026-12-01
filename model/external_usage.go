@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -23,6 +24,7 @@ type ExternalQuotaData struct {
 	TokenUsed              int64   `json:"token_used" gorm:"not null;default:0"`
 	Count                  int64   `json:"count" gorm:"not null;default:0"`
 	Quota                  int64   `json:"quota" gorm:"not null;default:0"`
+	ListQuotaDelta         int64   `json:"list_quota_delta" gorm:"not null;default:0"` // list price minus Quota
 	InputTokens            int64   `json:"input_tokens" gorm:"not null;default:0"`
 	CompletionTokens       int64   `json:"completion_tokens" gorm:"not null;default:0"`
 	CacheReadTokens        int64   `json:"cache_read_tokens" gorm:"not null;default:0"`
@@ -34,7 +36,7 @@ type ExternalQuotaData struct {
 	StreamErrorCount       int64   `json:"stream_error_count" gorm:"not null;default:0"`
 	FailedCount            int64   `json:"failed_count" gorm:"not null;default:0"`
 	LastCalledAt           int64   `json:"last_called_at" gorm:"not null;default:0"`
-	CostMultiplierSnapshot float64 `json:"cost_multiplier_snapshot" gorm:"type:decimal(20,8);not null;default:0"`
+	CostMultiplierSnapshot float64 `json:"cost_multiplier_snapshot" gorm:"type:decimal(20,8);not null;default:0"` // rate applied to the list price: 1 = charged by the remote, 0 = not priced yet
 }
 
 func (ExternalQuotaData) TableName() string { return "external_quota_data" }
@@ -88,6 +90,9 @@ type ExternalFlowData struct {
 	TokenUsed       int64  `json:"token_used" gorm:"not null;default:0"`
 	Count           int64  `json:"count" gorm:"not null;default:0"`
 	Quota           int64  `json:"quota" gorm:"not null;default:0"`
+	ListQuotaDelta  int64  `json:"list_quota_delta" gorm:"not null;default:0"` // list price minus Quota
+	// Multiplier applied to the list price: 1 = charged by the remote, 0 = not priced yet.
+	CostMultiplier float64 `json:"cost_multiplier" gorm:"not null;default:0"`
 }
 
 func (ExternalFlowData) TableName() string { return "external_flow_data" }
@@ -196,7 +201,7 @@ func GetExternalQuotaDates(start, end int64, userID int, platform string) ([]*Qu
 		result = append(result, &QuotaData{
 			UserID: row.LocalUserID, Username: row.RemoteUsername, ModelName: row.ModelName,
 			CreatedAt: row.CreatedAt, TokenID: row.RemoteTokenID, ChannelID: row.RemoteChannelID,
-			NodeName: row.NodeName, TokenUsed: int(row.TokenUsed), Count: int(row.Count), Quota: int(row.Quota),
+			NodeName: row.NodeName, TokenUsed: int(row.TokenUsed), Count: int(row.Count), Quota: int(row.Quota), ListQuotaDelta: int(row.ListQuotaDelta),
 			InputTokens: int(row.InputTokens), CompletionTokens: int(row.CompletionTokens),
 			CacheReadTokens: row.CacheReadTokens, CacheWriteTokens: int(row.CacheWriteTokens),
 			CacheCreationTokens: row.CacheCreationTokens, TrackedCount: int(row.TrackedCount),
@@ -246,10 +251,105 @@ func GetExternalFlowData(start, end int64, userID int, platform string) ([]*Flow
 		item.TokenUsed += int(row.TokenUsed)
 		item.Count += int(row.Count)
 		item.Quota += int(row.Quota)
+		item.ListQuotaDelta += int(row.ListQuotaDelta)
 	}
 	result := make([]*FlowQuotaData, 0, len(grouped))
 	for _, item := range grouped {
 		result = append(result, item)
 	}
 	return result, nil
+}
+
+// PriceExternalUsage applies the platform's channel model multipliers to its rows still at list
+// price. Quota rows have no channel, so they take the rate of the flow of their user, model and
+// hour, else of their model and hour, else stay at list price.
+func PriceExternalUsage(platform string) error {
+	var quotas []ExternalQuotaData
+	if err := DB.Where("platform = ? AND cost_multiplier_snapshot = 0", platform).Find(&quotas).Error; err != nil {
+		return err
+	}
+	flowQuery := DB.Where("platform = ? AND cost_multiplier = 0", platform)
+	if len(quotas) > 0 {
+		first, last := quotas[0].CreatedAt, quotas[0].CreatedAt
+		for _, row := range quotas {
+			first, last = min(first, row.CreatedAt), max(last, row.CreatedAt)
+		}
+		flowQuery = DB.Where("platform = ? AND (cost_multiplier = 0 OR (window_start >= ? AND window_start <= ?))", platform, first, last)
+	}
+	var flows []ExternalFlowData
+	if err := flowQuery.Find(&flows).Error; err != nil {
+		return err
+	}
+	if len(quotas) == 0 && len(flows) == 0 {
+		return nil
+	}
+	var capabilities []ExternalChannelCapability
+	if err := DB.Where("platform = ?", platform).Find(&capabilities).Error; err != nil {
+		return err
+	}
+	type channelModel struct {
+		channel int
+		model   string
+	}
+	multipliers := make(map[channelModel]decimal.Decimal, len(capabilities))
+	for _, capability := range capabilities {
+		if capability.CostMultiplier > 0 {
+			multipliers[channelModel{capability.RemoteChannelID, capability.ModelName}] = decimal.NewFromFloat(capability.CostMultiplier)
+		}
+	}
+	type usageKey struct {
+		user, model string
+		hour        int64
+		allUsers    bool
+	}
+	type share struct{ list, charged decimal.Decimal }
+	shares := make(map[usageKey]*share)
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for i := range flows {
+			flow := &flows[i]
+			if flow.CostMultiplier == 0 {
+				multiplier, ok := multipliers[channelModel{flow.RemoteChannelID, flow.ModelName}]
+				if !ok {
+					multiplier = decimal.NewFromInt(1)
+				}
+				list := flow.Quota
+				flow.Quota = decimal.NewFromInt(list).Mul(multiplier).Round(0).IntPart()
+				flow.ListQuotaDelta, flow.CostMultiplier = list-flow.Quota, multiplier.InexactFloat64()
+				if err := tx.Model(flow).Updates(map[string]any{
+					"quota": flow.Quota, "list_quota_delta": flow.ListQuotaDelta, "cost_multiplier": flow.CostMultiplier,
+				}).Error; err != nil {
+					return err
+				}
+			}
+			// The unrounded charge keeps the rate above 0 for tiny amounts.
+			list := decimal.NewFromInt(flow.Quota + flow.ListQuotaDelta)
+			charged := list.Mul(decimal.NewFromFloat(flow.CostMultiplier))
+			user := strings.ToLower(strings.TrimSpace(flow.RemoteUsername))
+			for _, key := range []usageKey{{user, flow.ModelName, flow.WindowStart, false}, {"", flow.ModelName, flow.WindowStart, true}} {
+				if shares[key] == nil {
+					shares[key] = &share{}
+				}
+				shares[key].list, shares[key].charged = shares[key].list.Add(list), shares[key].charged.Add(charged)
+			}
+		}
+		for i := range quotas {
+			row := &quotas[i]
+			rate := decimal.NewFromInt(1)
+			flowShare := shares[usageKey{strings.ToLower(strings.TrimSpace(row.RemoteUsername)), row.ModelName, row.CreatedAt, false}]
+			if flowShare == nil || !flowShare.list.IsPositive() {
+				flowShare = shares[usageKey{"", row.ModelName, row.CreatedAt, true}]
+			}
+			if flowShare != nil && flowShare.list.IsPositive() {
+				rate = flowShare.charged.Div(flowShare.list)
+			}
+			list := row.Quota
+			row.Quota = decimal.NewFromInt(list).Mul(rate).Round(0).IntPart()
+			if err := tx.Model(row).Updates(map[string]any{
+				"quota": row.Quota, "list_quota_delta": list - row.Quota, "cost_multiplier_snapshot": rate.InexactFloat64(),
+			}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

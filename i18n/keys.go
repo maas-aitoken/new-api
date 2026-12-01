@@ -26,6 +26,7 @@ const (
 	MsgDistributorInvalidRequest                 = "distributor.invalid_request"
 	MsgDistributorInvalidChannelId               = "distributor.invalid_channel_id"
 	MsgDistributorChannelDisabled                = "distributor.channel_disabled"
+	MsgDistributorLockedChannelUnavailable       = "distributor.locked_channel_unavailable"
 	MsgDistributorTokenNoModelAccess             = "distributor.token_no_model_access"
 	MsgDistributorTokenModelForbidden            = "distributor.token_model_forbidden"
 	MsgDistributorTokenAutoForbidden             = "distributor.token_auto_forbidden"
@@ -43,7 +44,6 @@ const (
 	MsgQuotaUserInsufficient                 = "quota.user_insufficient"
 	MsgQuotaPreConsumeInsufficient           = "quota.pre_consume_insufficient"
 	MsgQuotaSubscriptionInsufficient         = "quota.subscription_insufficient"
-	MsgQuotaTierExhausted                    = "quota.tier_exhausted"
 	MsgRelayModelPriceNotConfigured          = "relay.model_price_not_configured"
 	MsgRelayModelPriceNotConfiguredAdmin     = "relay.model_price_not_configured_admin"
 	MsgRelayTaskUsagePriceUnsupported        = "relay.task_usage_price_unsupported"
@@ -111,6 +111,8 @@ const (
 const (
 	MsgNotifyQuotaIncreased      = "notify.quota_increased"
 	MsgNotifyQuotaIncreasedFirst = "notify.quota_increased_first"
+	MsgNotifyQuotaAutoIncreased  = "notify.quota_auto_increased"
+	MsgNotifyQuotaAutoLeader     = "notify.quota_auto_increased_leader" // the same raise as told to the TL
 	MsgNotifyQuotaUnlimited      = "notify.quota_unlimited"
 	MsgNotifyQuotaUsageAlert     = "notify.quota_usage_alert"
 )
@@ -126,6 +128,15 @@ const (
 	MsgResourcePoolAlertTargetPool   = "resource_pool.alert_target_pool"
 	MsgResourcePoolAlertTargetWindow = "resource_pool.alert_target_window"
 	MsgResourcePoolAlertTest         = "resource_pool.alert_test"
+)
+
+// Channel quota usage notices sent to the WeCom group bot, in
+// DEFAULT_LANGUAGE
+const (
+	MsgChannelQuotaAlertHeader = "channel_quota.alert_header"
+	MsgChannelQuotaAlertHourly = "channel_quota.alert_hourly"
+	MsgChannelQuotaAlertDaily  = "channel_quota.alert_daily"
+	MsgChannelQuotaAlertTest   = "channel_quota.alert_test"
 )
 
 // Channel notices sent to administrators who receive them and to model update
