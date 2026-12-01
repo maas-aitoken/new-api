@@ -8483,6 +8483,8 @@
   "Notified at": "通知時間",
   "Quota alert settings saved": "用量超額告警設定已儲存",
   "Usage is as of the moment the notification was sent.": "用量為發送通知時的數值。",
-  "Channel quota alert check": "渠道用量超額檢測"
+  "Channel quota alert check": "渠道用量超額檢測",
+  "Retry #{{index}}": "重試 #{{index}}",
+  "View error in usage logs": "前往使用日誌查看錯誤"
 }
 }

@@ -8483,6 +8483,8 @@
   "Notified at": "Thời điểm thông báo",
   "Quota alert settings saved": "Đã lưu cài đặt cảnh báo hạn mức",
   "Usage is as of the moment the notification was sent.": "Mức sử dụng tính tại thời điểm gửi thông báo.",
-  "Channel quota alert check": "Kiểm tra cảnh báo hạn mức kênh"
+  "Channel quota alert check": "Kiểm tra cảnh báo hạn mức kênh",
+  "Retry #{{index}}": "Thử lại #{{index}}",
+  "View error in usage logs": "Xem lỗi trong nhật ký sử dụng"
 }
 }

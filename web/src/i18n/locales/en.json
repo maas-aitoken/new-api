@@ -8557,6 +8557,8 @@
   "Notified at": "Notified at",
   "Quota alert settings saved": "Quota alert settings saved",
   "Usage is as of the moment the notification was sent.": "Usage is as of the moment the notification was sent.",
-  "Channel quota alert check": "Channel quota alert check"
+  "Channel quota alert check": "Channel quota alert check",
+  "Retry #{{index}}": "Retry #{{index}}",
+  "View error in usage logs": "View error in usage logs"
 }
 }

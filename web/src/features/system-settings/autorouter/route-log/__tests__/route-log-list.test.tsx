@@ -115,6 +115,33 @@ test('the first page is requested without filters and its rows show the outcome 
   expect(within(failedRow).getByText('No model available')).toBeVisible()
 })
 
+test('the list shows only the final succeeded model after retries, and shows dashes when every attempt failed', async () => {
+  mockApi([
+    item(1, {
+      outcome: 'routed',
+      model: 'glm-5.3-flash',
+      effort: 'medium',
+    }),
+    item(2, {
+      outcome: 'failed',
+      judgment: 'live',
+      model: '',
+      effort: '',
+    }),
+  ])
+  renderList()
+
+  expect(await screen.findByText('glm-5.3-flash')).toBeVisible()
+  const [, retriedRow, allFailedRow] = screen.getAllByRole('row')
+  expect(within(retriedRow).getByText('glm-5.3-flash')).toBeVisible()
+  expect(within(retriedRow).getByText('medium')).toBeVisible()
+  expect(within(allFailedRow).getByText('Failed')).toBeVisible()
+  const failedCells = within(allFailedRow).getAllByRole('cell')
+  // 列顺序：Time(0), Result(1), Model(2), Effort(3)
+  expect(failedCells[2]).toHaveTextContent('-')
+  expect(failedCells[3]).toHaveTextContent('-')
+})
+
 test('filters are sent only after Search, trimmed and without the empty ones, and start again from the first page', async () => {
   const user = userEvent.setup()
   const get = mockApi([item(1)])

@@ -8483,6 +8483,8 @@
   "Notified at": "通知日時",
   "Quota alert settings saved": "使用量超過アラートの設定を保存しました",
   "Usage is as of the moment the notification was sent.": "使用量は通知を送信した時点の値です。",
-  "Channel quota alert check": "チャネル使用量超過チェック"
+  "Channel quota alert check": "チャネル使用量超過チェック",
+  "Retry #{{index}}": "再試行 #{{index}}",
+  "View error in usage logs": "使用ログでエラーを確認"
 }
 }

@@ -8483,6 +8483,8 @@
   "Notified at": "Notifié le",
   "Quota alert settings saved": "Paramètres d'alerte de quota enregistrés",
   "Usage is as of the moment the notification was sent.": "L'utilisation est celle au moment de l'envoi de la notification.",
-  "Channel quota alert check": "Vérification des alertes de quota des canaux"
+  "Channel quota alert check": "Vérification des alertes de quota des canaux",
+  "Retry #{{index}}": "Nouvelle tentative #{{index}}",
+  "View error in usage logs": "Voir l'erreur dans les journaux d'utilisation"
 }
 }

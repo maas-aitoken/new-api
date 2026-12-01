@@ -34,8 +34,13 @@ import { cn } from '@/lib/utils'
 
 import { formatScore, previewNoteLabel, previewOutcomeLabel } from './labels'
 import { routePickSchema } from './presentation'
-import { ToneBadge } from './route-process-parts'
-import type { RouteLogTruncation, RoutePick, RoutePickCandidate } from './types'
+import { ErrorEntry, ToneBadge } from './route-process-parts'
+import type {
+  RouteAttemptStatus,
+  RouteLogTruncation,
+  RoutePick,
+  RoutePickCandidate,
+} from './types'
 
 const priceFormat = { digitsLarge: 4, digitsSmall: 6, abbreviate: false }
 
@@ -195,6 +200,9 @@ function costSourceLabel(t: TFunction, row: RoutePickCandidate): string {
 export function PickTable(props: {
   pick: RoutePick
   truncated?: RouteLogTruncation
+  /** What became of each model that served an attempt; without it the chosen model is the one that served. */
+  outcomes?: ReadonlyMap<string, RouteAttemptStatus>
+  onOpenErrorLog?: () => void
 }) {
   const { t, i18n } = useTranslation()
   const [sortState, setSortState] = useState<{
@@ -203,6 +211,12 @@ export function PickTable(props: {
   } | null>(null)
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const pick = props.pick
+  const rowOutcome = (
+    row: RoutePickCandidate
+  ): RouteAttemptStatus | undefined => {
+    if (props.outcomes) return props.outcomes.get(row.model)
+    return row.model === pick.chosen ? 'succeeded' : undefined
+  }
   const sort = sortState?.pick === pick ? sortState.sort : null
   const band = Array.isArray(pick.band) ? pick.band : []
   const schema = routePickSchema(pick)
@@ -235,14 +249,22 @@ export function PickTable(props: {
       header: t('Model'),
       className: 'h-9',
       cellClassName: 'py-2',
-      cell: (row) => (
-        <div className='flex flex-wrap items-center gap-1.5'>
-          <span className='font-mono'>{row.model}</span>
-          {row.model === pick.chosen && (
-            <ToneBadge tone='success' label={t('Chosen')} />
-          )}
-        </div>
-      ),
+      cell: (row) => {
+        const outcome = rowOutcome(row)
+        return (
+          <div className='flex flex-col items-start gap-0.5'>
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <span className='font-mono'>{row.model}</span>
+              {outcome === 'succeeded' && (
+                <ToneBadge tone='success' label={t('Chosen')} />
+              )}
+            </div>
+            {outcome === 'failed' && (
+              <ErrorEntry onOpenErrorLog={props.onOpenErrorLog} />
+            )}
+          </div>
+        )
+      },
     },
     {
       ...scoreColumn(
@@ -487,9 +509,13 @@ export function PickTable(props: {
         columns={columns}
         data={rows}
         getRowKey={(row) => row.model}
-        getRowClassName={(row) =>
-          cn(row.model === pick.chosen && 'bg-success/10')
-        }
+        getRowClassName={(row) => {
+          const outcome = rowOutcome(row)
+          return cn(
+            outcome === 'succeeded' && 'bg-success/10',
+            outcome === 'failed' && 'bg-destructive/10'
+          )
+        }}
       />
     </div>
   )

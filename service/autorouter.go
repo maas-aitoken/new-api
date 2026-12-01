@@ -432,10 +432,12 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 		"auto_router_preference": result.Preference,
 	}
 	otelRuntime.FinishObservation(routeSpan, route)
-	recordAutoRoute(c, result, route.Err, otelRuntime.LangfuseObservationURL(routeSpan))
+	langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
 	if !ok {
+		recordAutoRoute(c, result, route.Err, langfuseURL)
 		return result, route.Err
 	}
+	BeginAutoRouteLog(c, result, langfuseURL)
 	c.Set(ginKeyAutoRouterResult, result)
 	common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
 	return result, nil

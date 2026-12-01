@@ -8557,6 +8557,8 @@
   "Notified at": "通知时间",
   "Quota alert settings saved": "用量超额告警设置已保存",
   "Usage is as of the moment the notification was sent.": "用量为发送通知时的数值。",
-  "Channel quota alert check": "渠道用量超额检测"
+  "Channel quota alert check": "渠道用量超额检测",
+  "Retry #{{index}}": "重试 #{{index}}",
+  "View error in usage logs": "前往使用日志查看错误"
 }
 }
