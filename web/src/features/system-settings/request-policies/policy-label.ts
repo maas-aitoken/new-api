@@ -43,6 +43,8 @@ export function policyLabel(t: TFunction, value: string): string {
       return t('Part of the response was sent; it cannot be replayed')
     case 'upstream_refusal':
       return t('Upstream refused before any output')
+    case 'auto_model_rejected':
+      return t('Upstream rejected the auto-selected model; trying another model')
     case 'pinned_channel':
       return t('Fixed channel constraint')
     case 'local_rejection':

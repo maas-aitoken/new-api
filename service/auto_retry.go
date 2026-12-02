@@ -43,12 +43,13 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 	if routing.Metrics == nil {
 		routing.Metrics = autoModelMetricsStore.Snapshot
 	}
-	initial := GetAutoRouterResult(c)
+	initial := GetInitialAutoRouterResult(c)
 	var decision *autorouter.Decision
 	if initial != nil {
 		decision = initial.Decision
 	}
-	route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, routing, nil)
+	retryTrace := &autorouter.Trace{}
+	route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, routing, retryTrace)
 	if !ok {
 		return nil, false
 	}
@@ -62,6 +63,11 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 		return nil, false
 	}
 	result := &autorouter.Result{Route: route, ResolvedModel: resolved, EffortInBody: effortInBody, EffortOverride: effortOverride, Pick: pick, Decision: decision}
+	if initial != nil {
+		result.Source = initial.Source
+		result.Preference = initial.Preference
+		result.Jev = initial.Jev
+	}
 	if effortInBody {
 		result.EffortAction = autorouter.EffortKeep
 		if effortOverride {
@@ -70,6 +76,7 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 			CapabilityGateFromContext(c).OverrideReasoning(result.EffortAction, result.AppliedEffort)
 		}
 	}
+	AppendAutoRouteRetryAttempt(c, result, retryTrace.Ladder)
 	c.Set(ginKeyAutoRouterResult, result)
 	return result, true
 }

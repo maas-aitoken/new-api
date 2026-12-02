@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useNavigate } from '@tanstack/react-router'
 import { Info } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -76,7 +77,19 @@ function LogHeader(props: { log: RouteLog }) {
 
 function DrawerBody(props: RouteProcessDrawerProps) {
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const query = useRouteLog(props.requestId, true, props.scope ?? 'all')
+  const openErrorLog =
+    props.requestId !== ''
+      ? () => {
+          props.onClose()
+          void navigate({
+            to: '/usage-logs/$section',
+            params: { section: 'common' },
+            search: { requestId: props.requestId },
+          })
+        }
+      : undefined
 
   if (query.isPending) {
     return (
@@ -101,7 +114,10 @@ function DrawerBody(props: RouteProcessDrawerProps) {
     return (
       <>
         <LogHeader log={query.data} />
-        <RouteProcess detail={query.data.detail ?? {}} />
+        <RouteProcess
+          detail={query.data.detail ?? {}}
+          onOpenErrorLog={openErrorLog}
+        />
       </>
     )
   }
@@ -116,7 +132,10 @@ function DrawerBody(props: RouteProcessDrawerProps) {
             )}
           </AlertDescription>
         </Alert>
-        <RouteProcess detail={{ result: props.summary }} />
+        <RouteProcess
+          detail={{ result: props.summary }}
+          onOpenErrorLog={openErrorLog}
+        />
       </>
     )
   }

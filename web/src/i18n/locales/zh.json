@@ -69,6 +69,7 @@
     "Credits": "额度",
     "Last refresh": "上次刷新",
     "Upstream refused before any output": "上游在输出正文之前拒答",
+    "Upstream rejected the auto-selected model; trying another model": "上游拒绝了 auto 选中的模型，改用其他模型",
     "Upstream refused; this answer was not sent to the client": "上游拒答，这次回答没有发给客户端",
     "Upstream refused; this answer was not sent to the client: {{text}}": "上游拒答，这次回答没有发给客户端：{{text}}",
     "When the upstream refuses before any output reaches the client, that attempt is billed as usual but its answer is not sent, and the request is retried. Applies to chat, Responses, Claude and Gemini text requests.": "上游在客户端收到任何正文之前拒答时，这次尝试照常计费，但回答不发给客户端，按重试规则换渠道或换模型重试。适用于 Chat、Responses、Claude 和 Gemini 的文本请求。",
@@ -8568,6 +8569,8 @@
   "Notifications turned off for this group": "已关闭该分组的告警通知",
   "Notifications turned on for this group": "已开启该分组的告警通知",
   "Failed to load Claude groups": "加载 Claude 分组失败",
-  "No Claude groups yet": "暂无 Claude 分组"
+  "No Claude groups yet": "暂无 Claude 分组",
+  "Retry #{{index}}": "重试 #{{index}}",
+  "View error in usage logs": "前往使用日志查看错误"
 }
 }

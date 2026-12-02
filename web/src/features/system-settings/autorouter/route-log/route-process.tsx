@@ -33,9 +33,9 @@ function TruncationNotice(props: { truncated?: RouteLogTruncation }) {
   const { t } = useTranslation()
   const fields = props.truncated?.fields ?? []
   const strings = props.truncated?.strings ?? []
-  const collections = Object.entries(
-    props.truncated?.collections ?? {}
-  ).filter(([path]) => path !== 'result.pick.band')
+  const collections = Object.entries(props.truncated?.collections ?? {}).filter(
+    ([path]) => path !== 'result.pick.band'
+  )
   const reason = props.truncated?.reason
   if (
     !reason &&
@@ -55,7 +55,9 @@ function TruncationNotice(props: { truncated?: RouteLogTruncation }) {
             ? t(
                 'The original routing detail could not be encoded; only the readable core is shown.'
               )
-            : t('Some routing details were omitted or shortened to fit the log.')}
+            : t(
+                'Some routing details were omitted or shortened to fit the log.'
+              )}
         </p>
         {collections.map(([path, summary]) => (
           <p key={path} className='font-mono break-all'>
@@ -76,8 +78,11 @@ function TruncationNotice(props: { truncated?: RouteLogTruncation }) {
 function ProcessStep(props: {
   id: RouteProcessStepId
   detail: RouteLogDetail
+  hasSelection: boolean
+  onOpenErrorLog?: () => void
 }) {
-  const { result, trace, error, truncated, langfuse_trace_url } = props.detail
+  const { result, trace, attempts, error, truncated, langfuse_trace_url } =
+    props.detail
   switch (props.id) {
     case 'request':
       // trace.request 缺失（detail 被改库改坏）时跳过这一步，不让整个抽屉崩掉。
@@ -102,14 +107,16 @@ function ProcessStep(props: {
     case 'mode':
       return trace?.mode ? <ModeStep mode={trace.mode} /> : null
     case 'selection':
-      return trace?.ladder ? (
+      return (
         <SelectionStep
-          ladder={trace.ladder}
+          ladder={trace?.ladder}
+          attempts={attempts}
           pick={result?.pick}
-          pressure={trace.continuation ? undefined : trace.previous_pressure}
+          pressure={trace?.continuation ? undefined : trace?.previous_pressure}
           truncated={truncated}
+          onOpenErrorLog={props.onOpenErrorLog}
         />
-      ) : null
+      )
     case 'effort':
       return trace?.effort ? (
         <EffortStep effort={trace.effort} result={result} />
@@ -120,7 +127,7 @@ function ProcessStep(props: {
           result={result}
           error={error}
           unroutable={trace?.unroutable?.reasons}
-          pick={trace?.ladder?.length ? undefined : result?.pick}
+          pick={props.hasSelection ? undefined : result?.pick}
           truncated={truncated}
         />
       )
@@ -128,10 +135,18 @@ function ProcessStep(props: {
 }
 
 /** How one request got to its model, one step after another. */
-export function RouteProcess(props: { detail: RouteLogDetail }) {
+export function RouteProcess(props: {
+  detail: RouteLogDetail
+  onOpenErrorLog?: () => void
+}) {
   const { t } = useTranslation()
   const empty =
-    !props.detail.result && !props.detail.trace && !props.detail.error
+    !props.detail.result &&
+    !props.detail.trace &&
+    !props.detail.attempts?.length &&
+    !props.detail.error
+  const steps = routeProcessSteps(props.detail)
+  const hasSelection = steps.includes('selection')
   return (
     <div className='space-y-4'>
       <TruncationNotice truncated={props.detail.truncated} />
@@ -141,8 +156,14 @@ export function RouteProcess(props: { detail: RouteLogDetail }) {
           className='min-h-40'
         />
       ) : (
-        routeProcessSteps(props.detail).map((id) => (
-          <ProcessStep key={id} id={id} detail={props.detail} />
+        steps.map((id) => (
+          <ProcessStep
+            key={id}
+            id={id}
+            detail={props.detail}
+            hasSelection={hasSelection}
+            onOpenErrorLog={props.onOpenErrorLog}
+          />
         ))
       )}
     </div>

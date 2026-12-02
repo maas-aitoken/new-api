@@ -1959,6 +1959,7 @@
     "Live usage for channel #{{id}}": "Live usage for channel #{{id}}",
     "{{value}} left": "{{value}} left",
     "Upstream {{model}}; aliases of the same upstream share these limits": "Upstream {{model}}; aliases of the same upstream share these limits",
+    "Upstream rejected the auto-selected model; trying another model": "auto が選んだモデルを上流が拒否したため、別のモデルを試します",
     "Upstream {{model}}; limits shared with {{models}}": "Upstream {{model}}; limits shared with {{models}}",
     "Only for {{model}}": "Only for {{model}}",
     "Live usage is unavailable right now.": "Live usage is unavailable right now.",
@@ -8494,6 +8495,8 @@
   "Notifications turned off for this group": "このグループの通知をオフにしました",
   "Notifications turned on for this group": "このグループの通知をオンにしました",
   "Failed to load Claude groups": "Claude グループの読み込みに失敗しました",
-  "No Claude groups yet": "Claude グループはまだありません"
+  "No Claude groups yet": "Claude グループはまだありません",
+  "Retry #{{index}}": "再試行 #{{index}}",
+  "View error in usage logs": "使用ログでエラーを確認"
 }
 }

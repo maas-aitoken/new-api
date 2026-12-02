@@ -71,6 +71,11 @@ func Distribute() func(c *gin.Context) {
 
 		var channel *model.Channel
 		defer func() {
+			if recovered := recover(); recovered != nil {
+				service.FailAutoRouteLogOnPanic(c)
+				panic(recovered)
+			}
+			service.FinalizeAutoRouteLog(c)
 			if c.Writer.Status() >= 400 {
 				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
 			}

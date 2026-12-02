@@ -267,10 +267,27 @@ export type RouteLogTruncation = {
   reason?: string
 }
 
+export type RouteAttemptStatus = 'succeeded' | 'failed'
+
+export type RouteAttemptRoute = {
+  profile?: string
+  model?: string
+  effort?: string
+}
+
+export type RouteAttempt = {
+  retry_index: number
+  route: RouteAttemptRoute
+  resolved_model?: string
+  ladder?: RouteTraceStep[]
+  status: RouteAttemptStatus
+}
+
 /** What the log stores about the process; every part can be absent. */
 export type RouteLogDetail = {
   result?: RouteResult
   trace?: RouteTrace
+  attempts?: RouteAttempt[]
   langfuse_trace_url?: string
   error?: string
   truncated?: RouteLogTruncation
