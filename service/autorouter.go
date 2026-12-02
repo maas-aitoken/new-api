@@ -129,6 +129,42 @@ func AutoRouterListed(visible []string) bool {
 	return false
 }
 
+// AutoRankedModel returns the ranked model a requested model name counts toward
+// in the auto router's success rate: the name itself when it is on the ranking,
+// or its base when it is a ranked model's effort-suffixed variant (as
+// autorouter.ResolveVariant names them). Requests that name a ranked model
+// directly count the same as auto-routed ones, so the rate reflects all traffic.
+// It returns "" when auto routing is disabled or the model is not ranked.
+func AutoRankedModel(name string) string {
+	setting := autorouter_setting.GetAutoRouterSetting()
+	if !setting.Enabled || name == "" {
+		return ""
+	}
+	base := name
+	if index := strings.LastIndex(name, "-"); index > 0 && slices.Contains(autorouter.Efforts(), name[index+1:]) {
+		base = name[:index]
+	}
+	ranking := setting.Ranking()
+	ranked := func(model string) bool {
+		if slices.Contains(ranking.DefaultModels, model) {
+			return true
+		}
+		for _, models := range ranking.TaskModels {
+			if slices.Contains(models, model) {
+				return true
+			}
+		}
+		return false
+	}
+	if ranked(name) {
+		return name
+	}
+	if base != name && ranked(base) {
+		return base
+	}
+	return ""
+}
+
 // autoRouterCacheKey scopes keys by token so short instructions such as "ok"
 // from different users never share a decision, and instruction text never
 // crosses tenants.

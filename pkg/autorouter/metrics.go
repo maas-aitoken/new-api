@@ -12,7 +12,8 @@ type MetricSample struct {
 	Failures  int64
 }
 
-// Metrics records auto-routed outcomes and reads their sliding-window samples.
+// Metrics records the relay attempt outcomes of ranked models, auto-routed or
+// requested by name, and reads their sliding-window samples.
 // Implementations must not make the outcome counter depend on telemetry sampling.
 type Metrics interface {
 	Finish(model string, success bool)

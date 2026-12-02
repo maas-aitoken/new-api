@@ -1827,3 +1827,28 @@ func TestAutoRouteLogRecordsModelRetriesAndFinalOutcome(t *testing.T) {
 		assert.Equal(t, AutoRouteAttemptSucceeded, got.Attempts[1].Status)
 	})
 }
+
+func TestAutoRankedModelCountsDirectRequestsOfRankedModels(t *testing.T) {
+	useAutoRouterSetting(t, "http://jev.invalid", 1000)
+	autorouter_setting.GetAutoRouterSetting().TaskModels["general.chat"] = []string{"chat", "gpt-5.1-codex-max"}
+
+	tests := []struct {
+		name string
+		want string
+	}{
+		{"coder", "coder"},
+		{"general", "general"},
+		{"coder-high", "coder"},
+		{"chat-none", "chat"},
+		{"gpt-5.1-codex-max", "gpt-5.1-codex-max"},
+		{"coder-turbo", ""},
+		{"unranked", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, AutoRankedModel(tt.name), tt.name)
+	}
+
+	autorouter_setting.GetAutoRouterSetting().Enabled = false
+	assert.Empty(t, AutoRankedModel("coder"))
+}
