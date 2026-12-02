@@ -301,3 +301,65 @@ func (a *Attempt) applyUsage(record *model.RelayAttempt, endTime time.Time, firs
 	tps := float64(a.outputTokens) / (float64(windowMs) / 1000)
 	record.TpsActual = &tps
 }
+
+// AttemptSummary 导出一次尝试结束时的非持久化内存摘要，供 Auto 会话账本与失败重选读取，
+// 即使 attemptlog 采样或落库关闭也始终可用。
+type AttemptSummary struct {
+	ChannelID           int
+	HTTPStatus          int
+	SentFirstToken      bool
+	TtftMs              int64
+	TotalLatencyMs      int64
+	Tps                 float64
+	UsageKnown          bool
+	InputTokens         int
+	OutputTokens        int
+	CachedTokens        int
+	CacheCreationTokens int
+	ReasoningTokens     int
+	CostActualQuota     int
+}
+
+// Summary 在 Finish 之前或之后安全读取本次尝试的耗时与结算用量快照。
+func (a *Attempt) Summary(fallbackFirstToken *time.Time) AttemptSummary {
+	if a == nil {
+		return AttemptSummary{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := time.Now()
+	totalMs := max(now.Sub(a.startTime).Milliseconds(), 0)
+	firstToken := a.resolveFirstTokenTime(fallbackFirstToken)
+	var ttftMs int64
+	if firstToken != nil {
+		ttftMs = max(firstToken.Sub(a.startTime).Milliseconds(), 0)
+	}
+	var tps float64
+	if a.usageKnown && a.outputTokens > 0 {
+		var windowMs int64
+		if firstToken != nil {
+			windowMs = now.Sub(*firstToken).Milliseconds()
+		} else if !a.features.IsStream {
+			windowMs = totalMs
+		}
+		if windowMs > 0 {
+			tps = float64(a.outputTokens) / (float64(windowMs) / 1000)
+		}
+	}
+	return AttemptSummary{
+		ChannelID:           a.target.ChannelId,
+		HTTPStatus:          a.httpStatus,
+		SentFirstToken:      firstToken != nil,
+		TtftMs:              ttftMs,
+		TotalLatencyMs:      totalMs,
+		Tps:                 tps,
+		UsageKnown:          a.usageKnown,
+		InputTokens:         a.inputTokens,
+		OutputTokens:        a.outputTokens,
+		CachedTokens:        a.cachedTokens,
+		CacheCreationTokens: a.cacheCreationTokens,
+		ReasoningTokens:     a.reasoningTokens,
+		CostActualQuota:     a.costActual,
+	}
+}

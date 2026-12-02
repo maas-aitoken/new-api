@@ -95,6 +95,11 @@ type AutoRouterSetting struct {
 	// database expires them through the table TTL instead.
 	RouteLogMode          string `json:"route_log_mode"`
 	RouteLogRetentionDays int    `json:"route_log_retention_days"`
+	// 可插拔 Auto 策略注册表、切流治理规则及只写密钥项（*_api_key 结尾在 /api/option 中自动隐藏）。
+	Strategies     []StrategyConfig  `json:"strategies"`
+	TrafficPolicy  TrafficPolicy     `json:"traffic_policy"`
+	StrategyAPIKey map[string]string `json:"strategy_api_key"`
+	CatalogAPIKey  string            `json:"catalog_api_key"`
 }
 
 // The values of RouteLogMode.

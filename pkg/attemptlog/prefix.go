@@ -133,11 +133,18 @@ type PrefixHashes struct {
 // would require rewriting the messages array, conflicting with zero-copy
 // extraction.
 func ComputePrefixHashes(body []byte, relayFormat types.RelayFormat) PrefixHashes {
+	hashes, _ := ComputePrefixHashesWithSize(body, relayFormat)
+	return hashes
+}
+
+// ComputePrefixHashesWithSize 返回字节精确的前缀链式哈希与参与哈希的提示词总字节数。
+func ComputePrefixHashesWithSize(body []byte, relayFormat types.RelayFormat) (PrefixHashes, int) {
 	if len(body) == 0 {
-		return PrefixHashes{}
+		return PrefixHashes{}, 0
 	}
 
 	var hashes PrefixHashes
+	var spans [][]byte
 	switch relayFormat {
 	case types.RelayFormatOpenAI:
 		tools := extractRaw(body, "tools")
@@ -156,32 +163,67 @@ func ComputePrefixHashes(body []byte, relayFormat types.RelayFormat) PrefixHashe
 			}
 			hashes.System = hashHex(system)
 		}
-		hashes.Prefix = sparseChainHashSpans([][]byte{tools, messages})
+		spans = [][]byte{tools, messages}
 	case types.RelayFormatClaude:
 		system := extractRaw(body, "system")
 		tools := extractRaw(body, "tools")
 		messages := extractRaw(body, "messages")
 		hashes.System = hashHex(system)
 		hashes.Tools = hashHex(tools)
-		hashes.Prefix = sparseChainHashSpans([][]byte{system, tools, messages})
+		spans = [][]byte{system, tools, messages}
 	case types.RelayFormatGemini:
 		system := extractRaw(body, "systemInstruction")
 		tools := extractRaw(body, "tools")
 		contents := extractRaw(body, "contents")
 		hashes.System = hashHex(system)
 		hashes.Tools = hashHex(tools)
-		hashes.Prefix = sparseChainHashSpans([][]byte{system, tools, contents})
+		spans = [][]byte{system, tools, contents}
 	case types.RelayFormatOpenAIResponses:
 		instructions := extractRaw(body, "instructions")
 		tools := extractRaw(body, "tools")
 		input := extractRaw(body, "input")
 		hashes.System = hashHex(instructions)
 		hashes.Tools = hashHex(tools)
-		hashes.Prefix = sparseChainHashSpans([][]byte{instructions, tools, input})
+		spans = [][]byte{instructions, tools, input}
 	default:
-		return PrefixHashes{}
+		return PrefixHashes{}, 0
 	}
-	return hashes
+	totalBytes := 0
+	for _, s := range spans {
+		totalBytes += len(s)
+	}
+	hashes.Prefix = sparseChainHashSpans(spans)
+	return hashes, totalBytes
+}
+
+// MatchedPrefixBytes 比较两轮链式前缀哈希，估算从开头起字节完全相同的连续前缀长度。
+// 每个 16 字符 hex 块对应 sparseBlockSizes 里的一个连续块；最后一块可能是不足整块的尾块，
+// 因此结果以 currTotalBytes 封顶。
+func MatchedPrefixBytes(prevChain, currChain string, currTotalBytes int) int {
+	const hexChunk = 16
+	if prevChain == "" || currChain == "" || currTotalBytes <= 0 {
+		return 0
+	}
+	limit := min(len(prevChain), len(currChain)) / hexChunk
+	limit = min(limit, len(sparseBlockSizes))
+	matched := 0
+	for i := range limit {
+		start := i * hexChunk
+		if prevChain[start:start+hexChunk] != currChain[start:start+hexChunk] {
+			break
+		}
+		matched += sparseBlockSizes[i]
+	}
+	return min(matched, currTotalBytes)
+}
+
+// RootPrefixBlock 返回链式前缀哈希的第一个块（前 256 字节，覆盖 system/tools/首条消息开头），
+// 供无显式 session_id 的客户端作会话根锚点辅助串联。
+func RootPrefixBlock(chain string) string {
+	if len(chain) < 16 {
+		return chain
+	}
+	return chain[:16]
 }
 
 // extractRaw returns the raw JSON bytes of a gjson path result, slicing the

@@ -22,33 +22,88 @@ var contentFields = map[Protocol][]string{
 // is left out whole, which keeps the result valid JSON. It is empty when the
 // protocol is unknown, the body is not a JSON object, or no parameter fits.
 func RequestParams(body []byte, protocol Protocol, maxBytes int) string {
-	content, known := contentFields[protocol]
-	root := gjson.ParseBytes(body)
-	if !known || !root.IsObject() {
+	return RequestParamsWithMeta(body, protocol, nil, maxBytes)
+}
+
+// RequestParamsWithMeta 在保留客户端非正文参数的同时，把可插拔选路的实验与策略标签
+// 写入顶层（以 _auto_ 为前缀，优先装入上限内），让零 DDL 的 request_params 子串检索
+// 能直接筛选 strategy / experiment / variant / fallback。
+func RequestParamsWithMeta(body []byte, protocol Protocol, meta map[string]string, maxBytes int) string {
+	if maxBytes < 2 {
 		return ""
 	}
 	params := []byte{'{'}
-	root.ForEach(func(key, value gjson.Result) bool {
-		if slices.Contains(content, key.String()) {
-			return true
-		}
-		size := len(params) + len(key.Raw) + 1 + len(value.Raw) + 1 // field, ':' and the closing brace
+	appendRawField := func(rawKey, rawVal []byte) bool {
+		size := len(params) + len(rawKey) + 1 + len(rawVal) + 1
 		if len(params) > 1 {
-			size++ // separator
+			size++
 		}
 		if size > maxBytes {
-			return true
+			return false
 		}
 		if len(params) > 1 {
 			params = append(params, ',')
 		}
-		params = append(params, key.Raw...)
+		params = append(params, rawKey...)
 		params = append(params, ':')
-		params = append(params, value.Raw...)
+		params = append(params, rawVal...)
 		return true
-	})
+	}
+
+	if len(meta) > 0 {
+		keys := make([]string, 0, len(meta))
+		for k, v := range meta {
+			if k != "" && v != "" {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			appendRawField(quoteSimpleJSONString(k), quoteSimpleJSONString(meta[k]))
+		}
+	}
+
+	content, known := contentFields[protocol]
+	root := gjson.ParseBytes(body)
+	if known && root.IsObject() {
+		root.ForEach(func(key, value gjson.Result) bool {
+			if slices.Contains(content, key.String()) {
+				return true
+			}
+			if _, collision := meta[key.String()]; collision {
+				return true
+			}
+			appendRawField([]byte(key.Raw), []byte(value.Raw))
+			return true
+		})
+	}
 	if len(params) == 1 {
 		return ""
 	}
 	return string(append(params, '}'))
+}
+
+func quoteSimpleJSONString(s string) []byte {
+	out := make([]byte, 0, len(s)+2)
+	out = append(out, '"')
+	for i := range len(s) {
+		switch c := s[i]; c {
+		case '"':
+			out = append(out, '\\', '"')
+		case '\\':
+			out = append(out, '\\', '\\')
+		case '\n':
+			out = append(out, '\\', 'n')
+		case '\r':
+			out = append(out, '\\', 'r')
+		case '\t':
+			out = append(out, '\\', 't')
+		default:
+			if c < 0x20 {
+				continue
+			}
+			out = append(out, c)
+		}
+	}
+	return append(out, '"')
 }

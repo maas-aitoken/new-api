@@ -325,6 +325,7 @@ const (
 	SourceCache   = "cache"   // that decision came from the cache; the route is recomputed
 	SourceInherit = "inherit" // the task type was unknown, or there was no valid decision; previous route kept
 	SourceDefault = "default" // the same, with no previous route
+	SourceRemote  = "remote"  // selected by an external HTTP auto-routing strategy
 )
 
 // Result is the routing outcome of one request.
@@ -336,6 +337,13 @@ type Result struct {
 	// Preference is the capability/price preference this request ran under: the
 	// key's own, else the platform default.
 	Preference string `json:"preference,omitempty"`
+	// 可插拔策略与实验治理元数据（零 DDL 写入消费日志 admin_info.auto_router 与选路日志 detail）。
+	StrategyID        string `json:"strategy_id,omitempty"`
+	ExperimentID      string `json:"experiment_id,omitempty"`
+	Variant           string `json:"variant,omitempty"`
+	FallbackFrom      string `json:"fallback_from,omitempty"`
+	FallbackReason    string `json:"fallback_reason,omitempty"`
+	StrategyLatencyMs int64  `json:"strategy_latency_ms,omitempty"`
 	// EffortInBody 表示档位写进请求体而不是拼在模型名后缀上：只有模型声明了
 	// 推理维度，并且裸模型名本身可用时才这样做，其余沿用后缀。
 	EffortInBody bool `json:"effort_in_body,omitempty"`

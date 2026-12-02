@@ -120,8 +120,14 @@ func ValidateOption(key, value string) error {
 		}
 	case "jev_model":
 		return plainText(value, 128)
-	case "jev_api_key", "artificial_analysis_api_key", "design_arena_api_key", "openrouter_api_key":
+	case "jev_api_key", "artificial_analysis_api_key", "design_arena_api_key", "openrouter_api_key", "catalog_api_key":
 		return plainText(value, 512)
+	case "strategy_api_key":
+		return validateStrategyAPIKeyMap(value)
+	case "strategies":
+		return validateStrategiesOption(value)
+	case "traffic_policy":
+		return validateTrafficPolicyOption(value)
 	}
 	return nil
 }

@@ -32,6 +32,8 @@ const (
 	JudgmentAuxiliary     = "auxiliary"      // a client background request, never classified
 	JudgmentNoInstruction = "no_instruction" // nothing readable to classify
 	JudgmentUnroutable    = "unroutable"     // no model could serve it, so jev was not called
+	JudgmentRemote        = "remote"         // decided by an external pluggable strategy
+	JudgmentRemoteFailed  = "remote_failed"  // external strategy failed/timed out with no fallback
 )
 
 // Why a request has no valid decision to route by. A task type of unknown is a
