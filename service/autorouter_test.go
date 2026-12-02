@@ -15,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
-	"github.com/QuantumNous/new-api/pkg/autorouter/standalone"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/gin-gonic/gin"
@@ -273,21 +272,27 @@ func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
 		assert.Len(t, got.Result.Pick.Band, 1)
 	})
 
-	t.Run("the shipped candidate comparison keeps its evidence", func(t *testing.T) {
-		shipped := standalone.ShippedRanking()
+	t.Run("a large candidate comparison keeps its evidence", func(t *testing.T) {
+		const rankedCount = 160
+		models := make([]string, rankedCount)
+		scores := make(map[string]float64, rankedCount)
+		for i := range rankedCount {
+			name := "model-" + strconv.Itoa(i)
+			models[i] = name
+			scores[name] = 0.99 - float64(i)/1000
+		}
 		policy := autorouter.Policy{
-			TaskModels:        shipped.TaskModels,
-			DefaultModels:     shipped.DefaultModels,
-			TaskScores:        shipped.TaskScores,
+			TaskModels:        map[string][]string{"data.business": models},
+			DefaultModels:     models,
+			TaskScores:        map[string]map[string]float64{"data.business": scores},
 			DifficultyEfforts: []string{"low", "medium", "high", "xhigh"},
 			DefaultEffort:     "medium",
 			Preference:        autorouter.PreferenceBalanced,
-			DimensionWeights:  standalone.DefaultPreferenceWeights[autorouter.PreferenceBalanced],
+			DimensionWeights:  autorouter.DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Temperature: 0.12},
 			Adaptive:          true,
 		}
 		decision := &autorouter.Decision{TaskType: "data.business", Difficulty: 2}
-		shippedCount := len(policy.TaskModels[decision.TaskType])
-		require.NotZero(t, shippedCount)
+		require.NotZero(t, len(policy.TaskModels[decision.TaskType]))
 		available := func(string) bool { return true }
 		trace := &autorouter.Trace{}
 		route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, autorouter.Candidates{
@@ -303,7 +308,7 @@ func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
 		}, trace)
 		require.True(t, ok)
 		require.NotNil(t, pick)
-		require.Len(t, pick.Band, shippedCount)
+		require.Len(t, pick.Band, rankedCount)
 		result := &autorouter.Result{Route: route, ResolvedModel: route.Model, Decision: decision, Pick: pick, Trace: trace}
 		full, err := common.Marshal(autoRouteDetail{Result: result, Trace: trace})
 		require.NoError(t, err)

@@ -1,8 +1,6 @@
 package service
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,13 +13,9 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/attemptlog"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
-	"github.com/QuantumNous/new-api/pkg/autorouter/standalone"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -340,133 +334,4 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	assert.Equal(t, "safe-builtin", res2.ResolvedModel)
 	assert.Equal(t, "slow_algo", res2.FallbackFrom)
 	assert.Equal(t, "strategy_timeout", res2.FallbackReason)
-}
-
-func TestStandaloneServiceSyncsCatalogAndRoutesViaGatewayMiddleware(t *testing.T) {
-	setting := snapshotAndRestoreAutoSetting(t)
-	common.QuotaPerUnit = 500000
-	origModelRatio := ratio_setting.ModelRatio2JSONString()
-	origCompRatio := ratio_setting.CompletionRatio2JSONString()
-	origCacheRatio := ratio_setting.CacheRatio2JSONString()
-	t.Cleanup(func() {
-		_ = ratio_setting.UpdateModelRatioByJSONString(origModelRatio)
-		_ = ratio_setting.UpdateCompletionRatioByJSONString(origCompRatio)
-		_ = ratio_setting.UpdateCacheRatioByJSONString(origCacheRatio)
-	})
-	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"coder-pro":2.0,"coder-lite":0.5}`))
-	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"coder-pro":2.0,"coder-lite":2.0}`))
-	require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(`{"coder-pro":0.1}`))
-
-	setting.Enabled = true
-	setting.CatalogAPIKey = "cat-tok-xyz"
-	customRanking := &standalone.Ranking{
-		DefaultModels: []string{"coder-pro", "coder-lite"},
-		TaskModels: map[string][]string{
-			"code.build": {"coder-pro", "coder-lite"},
-			"code":       {"coder-pro", "coder-lite"},
-		},
-		TaskScores: map[string]map[string]float64{
-			"code.build": {"coder-pro": 0.92, "coder-lite": 0.80},
-			"code":       {"coder-pro": 0.92, "coder-lite": 0.80},
-			"general":    {"coder-pro": 0.92, "coder-lite": 0.80},
-		},
-	}
-
-	// 桩 JEV 服务：返回真实 JevResponse 结构（choice="code.build", 0-based difficulty rung "3" -> Difficulty=4 -> xhigh）
-	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{
-			"model":"jev-mock",
-			"answers":{
-				"task_type":{"type":"choice","choice":"code.build","probabilities":{"code.build":0.95}},
-				"difficulty":{"type":"choice","score":3.0,"probabilities":{"0":0.0,"1":0.0,"2":0.0,"3":1.0}},
-				"larger_model_benefit":{"type":"noul","noul":0.2}
-			}
-		}`))
-	}))
-	defer jevSrv.Close()
-
-	// 构造无敏感字段的网关 Catalog HTTP 端点供独立 autorouterd 同步
-	chSetting := `{"cost_multiplier":{"coder-pro":1.0,"coder-lite":0.8}}`
-	baseURL := "https://secret-upstream.internal"
-	channels := []*model.Channel{{
-		Id:      10,
-		Status:  common.ChannelStatusEnabled,
-		Group:   "default",
-		Models:  "coder-pro,coder-pro-xhigh,coder-lite,coder-lite-xhigh",
-		Key:     "sk-must-never-leak",
-		BaseURL: &baseURL,
-		Setting: &chSetting,
-	}}
-	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer cat-tok-xyz" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		snap, err := BuildAutoRouterCatalogFromChannels(channels)
-		require.NoError(t, err)
-		raw, err := common.Marshal(snap)
-		require.NoError(t, err)
-		assert.NotContains(t, string(raw), "sk-must-never-leak")
-		assert.NotContains(t, string(raw), "secret-upstream.internal")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(raw)
-	}))
-	defer catalogSrv.Close()
-
-	// 启动剥离后的独立 Auto 服务（自带自定义榜单，只从网关拉取价格/倍率/性能目录）
-	standaloneSvc := standalone.NewService(standalone.Config{
-		GatewayBaseURL: catalogSrv.URL,
-		CatalogToken:   "cat-tok-xyz",
-		ServerAPIKey:   "route-rpc-secret",
-		JevEndpoint:    jevSrv.URL,
-		JevModel:       "jev-mock",
-		Ranking:        customRanking,
-	})
-	require.NoError(t, standaloneSvc.SyncCatalogOnce(context.Background()))
-	standaloneHTTPSrv := httptest.NewServer(standaloneSvc.Handler())
-	defer standaloneHTTPSrv.Close()
-
-	// 网关将流量 100% 切给剥离后的独立 Auto 服务（且禁用兜底以确认结果确实来自独立服务）
-	setting.Strategies = []autorouter_setting.StrategyConfig{{
-		ID:             "standalone_default",
-		Type:           autorouter_setting.StrategyTypeRemoteHTTP,
-		Endpoint:       standaloneHTTPSrv.URL,
-		TimeoutMs:      3000,
-		RerouteOnRetry: false,
-	}}
-	setting.StrategyAPIKey = map[string]string{"standalone_default": "route-rpc-secret"}
-	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
-		ActiveStrategy:   "standalone_default",
-		FallbackStrategy: autorouter_setting.FallbackDisabled,
-	}
-
-	candidates := testAutoCandidates(
-		map[string][]int{
-			"coder-pro":        {10},
-			"coder-pro-xhigh":  {10},
-			"coder-lite":       {10},
-			"coder-lite-xhigh": {10},
-		},
-		map[string]float64{"coder-pro": 5.0, "coder-lite": 1.25},
-	)
-
-	c := newAutoTestGinContext(t, "/v1/chat/completions",
-		`{"model":"auto","messages":[{"role":"user","content":"定位分布式死锁并给出架构修复方案"}]}`,
-		7, 301, "default")
-	res, err := ResolveAutoModel(c, candidates)
-	require.NoError(t, err)
-	assert.Equal(t, "standalone_default", res.StrategyID)
-	assert.Equal(t, "coder-pro", res.Model)
-	assert.Equal(t, "coder-pro-xhigh", res.ResolvedModel)
-	assert.Equal(t, "code.build", res.Profile)
-
-	// 验证首轮已带回 Top-2 备选 coder-lite：当 coder-pro 打上游 500 失败时 0ms 切到 coder-lite-xhigh
-	RecordAutoAttemptFailure(c, attemptlog.AttemptSummary{ChannelID: 10, HTTPStatus: 500, TotalLatencyMs: 120},
-		types.NewErrorWithStatusCode(io.ErrUnexpectedEOF, types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError))
-	ExcludeAutoModel(c, res.ResolvedModel)
-	nextRes, found := ResolveAutoRetryModel(c, candidates)
-	require.True(t, found)
-	assert.Equal(t, "coder-lite", nextRes.Model)
-	assert.Equal(t, "coder-lite-xhigh", nextRes.ResolvedModel)
-	_ = bytes.Buffer{}
 }

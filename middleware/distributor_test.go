@@ -2,9 +2,12 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
-	"github.com/QuantumNous/new-api/pkg/autorouter/standalone"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -426,8 +428,8 @@ type autoDistributeBench struct {
 
 var activeAutoBench *autoDistributeBench
 
-// setupAutoRoutingDistribute 建一个内存库并挂载真实的独立 standalone.Service 策略端点，
-// 完整走通 Distribute -> 整流层 -> POST /v1/route -> standalone.Service（含 Catalog 同步）。
+// setupAutoRoutingDistribute 建一个内存库并挂载进程内的参考选路策略端点，
+// 完整走通 Distribute -> 整流层 -> POST /v1/route -> 选择算法（含 Catalog 计价与 JEV 分类）。
 func setupAutoRoutingDistribute(t *testing.T, defaultModels []string, channels map[int][]string) *gorm.DB {
 	t.Helper()
 	require.NoError(t, i18n.Init())
@@ -465,37 +467,12 @@ func setupAutoRoutingDistribute(t *testing.T, defaultModels []string, channels m
 	prevBench := activeAutoBench
 	activeAutoBench = bench
 
-	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		var dbChannels []*model.Channel
-		_ = model.DB.Find(&dbChannels).Error
-		snap, snapErr := service.BuildAutoRouterCatalogFromChannels(dbChannels)
-		require.NoError(t, snapErr)
-		raw, _ := common.Marshal(snap)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(raw)
-	}))
-
 	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req autorouter.RouteRequest
 		require.NoError(t, common.DecodeJson(r.Body, &req))
 		bench.LastRouteRequest = &req
 
-		svc := standalone.NewService(standalone.Config{
-			GatewayBaseURL: catalogSrv.URL,
-			JevEndpoint:    bench.JevEndpoint,
-			PreferenceWeights: autorouter.PreferenceWeights{
-				autorouter.PreferenceCapability: {Quality: 1, Cost: 0},
-				autorouter.PreferenceBalanced:   {Quality: 0.93, Cost: 0.07},
-				autorouter.PreferenceCost:       {Quality: 0.7, Cost: 0.3},
-			},
-			Ranking: &standalone.Ranking{
-				DefaultModels: bench.DefaultModels,
-				TaskModels:    bench.TaskModels,
-				TaskScores:    bench.TaskScores,
-			},
-		})
-		require.NoError(t, svc.SyncCatalogOnce(r.Context()))
-		resp := svc.Route(r.Context(), &req)
+		resp := routeWithTestAlgorithm(t, bench, &req)
 		raw, _ := common.Marshal(resp)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(raw)
@@ -516,7 +493,6 @@ func setupAutoRoutingDistribute(t *testing.T, defaultModels []string, channels m
 
 	t.Cleanup(func() {
 		strategySrv.Close()
-		catalogSrv.Close()
 		activeAutoBench = prevBench
 		*setting = saved
 		model.DB = previousDB
@@ -527,6 +503,277 @@ func setupAutoRoutingDistribute(t *testing.T, defaultModels []string, channels m
 		}
 	})
 	return db
+}
+
+// routeWithTestAlgorithm 在进程内执行与 autorouterd 相同的选择流程：Catalog 计价、
+// JEV 分类、效用选择与 Top-K 备选。网关测试因此不再依赖独立 daemon 仓库，
+// 同时保留价格、渠道倍率、榜单与思考档位的完整选择语义。
+func routeWithTestAlgorithm(t *testing.T, bench *autoDistributeBench, req *autorouter.RouteRequest) autorouter.RouteResponse {
+	t.Helper()
+	if len(req.Candidates) == 0 {
+		return autorouter.RouteResponse{}
+	}
+	var dbChannels []*model.Channel
+	require.NoError(t, model.DB.Find(&dbChannels).Error)
+	snap, err := service.BuildAutoRouterCatalogFromChannels(dbChannels)
+	require.NoError(t, err)
+
+	byModel := make(map[string]autorouter.CandidateRouteInfo, len(req.Candidates))
+	for _, cand := range req.Candidates {
+		byModel[cand.Model] = cand
+	}
+	available := func(name string) bool {
+		cand, ok := byModel[name]
+		return ok && cand.AllowsClientReasoning
+	}
+	overridable := func(name string) bool {
+		_, ok := byModel[name]
+		return ok
+	}
+
+	preference := autorouter.PreferenceBalanced
+	if slices.Contains(autorouter.Preferences, req.Caller.AutoPreference) {
+		preference = req.Caller.AutoPreference
+	}
+	weights := autorouter.PreferenceWeights{
+		autorouter.PreferenceCapability: {Quality: 1, Cost: 0},
+		autorouter.PreferenceBalanced:   {Quality: 0.93, Cost: 0.07},
+		autorouter.PreferenceCost:       {Quality: 0.7, Cost: 0.3},
+	}[preference]
+	policy := autorouter.Policy{
+		TaskModels:             bench.TaskModels,
+		DefaultModels:          bench.DefaultModels,
+		TaskScores:             bench.TaskScores,
+		DifficultyEfforts:      []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:          "medium",
+		UpgradeBenefit:         0.5,
+		ContinuationTaskChange: 0.5,
+		Preference:             preference,
+		DimensionWeights:       weights,
+		Adaptive:               preference == autorouter.PreferenceBalanced,
+	}
+	routing := autorouter.Candidates{
+		Available:   available,
+		Overridable: overridable,
+		Price:       func(name string) (float64, bool) { return testCatalogPrice(snap, byModel, req, name) },
+		Costs: func(models []string, _ string, _ bool) (map[string]autorouter.Cost, *autorouter.PreviewOutcome) {
+			return testCatalogCosts(snap, byModel, req, models)
+		},
+		Metrics: func(models []string) map[string]autorouter.MetricSample {
+			out := make(map[string]autorouter.MetricSample, len(models))
+			for _, name := range models {
+				if cm, ok := snap.Models[name]; ok && (cm.Metrics5m.Successes > 0 || cm.Metrics5m.Failures > 0) {
+					out[name] = cm.Metrics5m
+				}
+			}
+			return out
+		},
+	}
+
+	var decision *autorouter.Decision
+	if bench.JevEndpoint != "" && req.Instruction.Text != "" {
+		state := autorouter.BuildState(req.Instruction.Text, req.Instruction.Previous, 2000, 500)
+		jevCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		client := autorouter.JevClient{Endpoint: bench.JevEndpoint, HTTPClient: &http.Client{Timeout: 4 * time.Second}}
+		jevResp, classifyErr := client.Classify(jevCtx, state)
+		cancel()
+		if classifyErr == nil {
+			decided := jevResp.Decision(req.Instruction.Previous != "")
+			decision = &decided
+		}
+	}
+
+	route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, routing, nil)
+	if !ok {
+		route = autorouter.Route{Model: req.Candidates[0].Model, Effort: policy.DefaultEffort}
+	}
+
+	effortMode := autorouter.EffortModeKeepClient
+	effort := ""
+	if decision != nil {
+		effortMode = autorouter.EffortModeSet
+		effort = route.Effort
+	}
+	decisions := make([]autorouter.DecisionItem, 0, 5)
+	var topScore *float64
+	if pick != nil && len(pick.Band) > 0 {
+		value := pick.Band[0].Utility
+		topScore = &value
+	}
+	decisions = append(decisions, autorouter.DecisionItem{
+		Model: route.Model, EffortMode: effortMode, Effort: effort, Score: topScore,
+	})
+	added := map[string]bool{route.Model: true}
+	if pick != nil {
+		for _, cand := range pick.Band {
+			if len(decisions) >= 5 {
+				break
+			}
+			if added[cand.Model] {
+				continue
+			}
+			added[cand.Model] = true
+			score := cand.Utility
+			decisions = append(decisions, autorouter.DecisionItem{
+				Model: cand.Model, EffortMode: effortMode, Effort: effort, Score: &score, Reason: "utility_runner_up",
+			})
+		}
+	}
+	var backupLists [][]string
+	if route.Profile != "" {
+		backupLists = append(backupLists, policy.TaskModels[route.Profile])
+		if class := autorouter.TaskClass(route.Profile); class != "" {
+			backupLists = append(backupLists, policy.TaskModels[class])
+		}
+	}
+	backupLists = append(backupLists, policy.DefaultModels)
+	serves := available
+	if effortMode == autorouter.EffortModeSet {
+		serves = overridable
+	}
+	for _, list := range backupLists {
+		for _, name := range list {
+			if len(decisions) >= 5 {
+				break
+			}
+			if added[name] || !serves(name) {
+				continue
+			}
+			added[name] = true
+			decisions = append(decisions, autorouter.DecisionItem{
+				Model: name, EffortMode: effortMode, Effort: effort, Reason: "ranking_fallback",
+			})
+		}
+	}
+
+	taskType := route.Profile
+	if decision != nil && decision.TaskType != "" && decision.TaskType != autorouter.TaskTypeUnknown {
+		taskType = decision.TaskType
+	}
+	return autorouter.RouteResponse{TaskType: taskType, Decisions: decisions}
+}
+
+func testCatalogPrice(snap *autorouter.CatalogSnapshot, byModel map[string]autorouter.CandidateRouteInfo, req *autorouter.RouteRequest, name string) (float64, bool) {
+	cm, found := snap.Models[name]
+	if !found {
+		return 0, false
+	}
+	switch cm.Pricing.Kind {
+	case autorouter.CatalogPricePerToken, autorouter.CatalogPriceTiered:
+	default:
+		return 0, false
+	}
+	inPrice, outPrice := cm.Pricing.InputPricePerM, cm.Pricing.OutputPricePerM
+	if cm.Pricing.Kind == autorouter.CatalogPriceTiered && len(cm.Pricing.Tiers) > 0 {
+		estTokens := req.TurnSignals.EstimatedInputTokensByFamily[cm.TokenizerFamily]
+		if estTokens <= 0 {
+			estTokens = 1
+		}
+		picked := cm.Pricing.Tiers[len(cm.Pricing.Tiers)-1]
+		for _, tier := range cm.Pricing.Tiers {
+			if tier.MaxInputTokens == 0 || estTokens <= tier.MaxInputTokens {
+				picked = tier
+				break
+			}
+		}
+		inPrice, outPrice = picked.InputPricePerM, picked.OutputPricePerM
+	}
+	groupRatio := req.Caller.EffectiveGroupRatio
+	if groupRatio <= 0 {
+		groupRatio = 1
+	}
+	if cand, ok := byModel[name]; ok && cand.GroupRatioOverride != nil && *cand.GroupRatioOverride > 0 {
+		groupRatio = *cand.GroupRatioOverride
+	}
+	blended := (3*inPrice + outPrice) / 4 * groupRatio
+	if blended < 0 || math.IsNaN(blended) || math.IsInf(blended, 0) {
+		return 0, false
+	}
+	return blended, true
+}
+
+func testCatalogCosts(snap *autorouter.CatalogSnapshot, byModel map[string]autorouter.CandidateRouteInfo, req *autorouter.RouteRequest, names []string) (map[string]autorouter.Cost, *autorouter.PreviewOutcome) {
+	out := make(map[string]autorouter.Cost, len(names))
+	for _, name := range names {
+		basePrice, priced := testCatalogPrice(snap, byModel, req, name)
+		if !priced {
+			continue
+		}
+		cand, exists := byModel[name]
+		if !exists {
+			continue
+		}
+		mult, capacity, capacityKnown, channels := testChannelCostAndCapacity(cand, snap.Models[name].Channels)
+		out[name] = autorouter.Cost{
+			Price: basePrice, Multiplier: mult, ChannelID: cand.PreselectedChannelID,
+			Channels: channels, Source: cand.ChannelSource, Capacity: capacity, CapacityKnown: capacityKnown,
+		}
+	}
+	return out, nil
+}
+
+func testChannelCostAndCapacity(cand autorouter.CandidateRouteInfo, catalogChannels []autorouter.CatalogChannel) (mult float64, capacity float64, capacityKnown bool, count int) {
+	if len(catalogChannels) == 0 {
+		return 1, 1, false, max(len(cand.AllowedChannelIDs), 1)
+	}
+	if cand.PreselectedChannelID > 0 {
+		for _, ch := range catalogChannels {
+			if ch.ChannelID == cand.PreselectedChannelID {
+				m := ch.CostMultiplier
+				if m <= 0 {
+					m = 1
+				}
+				return m, ch.CapacityScore, ch.CapacityKnown, 1
+			}
+		}
+	}
+
+	var matched []autorouter.CatalogChannel
+	maxPriority := int64(math.MinInt64)
+	for _, ch := range catalogChannels {
+		if len(cand.AllowedChannelIDs) > 0 && !slices.Contains(cand.AllowedChannelIDs, ch.ChannelID) {
+			continue
+		}
+		matched = append(matched, ch)
+		if ch.Priority > maxPriority {
+			maxPriority = ch.Priority
+		}
+	}
+	if len(matched) == 0 {
+		return 1, 1, false, 0
+	}
+
+	var topTier []autorouter.CatalogChannel
+	totalWeight := 0
+	for _, ch := range matched {
+		if ch.Priority == maxPriority {
+			w := max(ch.Weight, 1)
+			ch.Weight = w
+			topTier = append(topTier, ch)
+			totalWeight += w
+		}
+	}
+	if totalWeight <= 0 {
+		return 1, 1, false, len(topTier)
+	}
+	weightedMult := 0.0
+	weightedCapacity := 0.0
+	anyCapacityKnown := false
+	for _, ch := range topTier {
+		share := float64(ch.Weight) / float64(totalWeight)
+		m := ch.CostMultiplier
+		if m <= 0 {
+			m = 1
+		}
+		weightedMult += share * m
+		if ch.CapacityKnown {
+			anyCapacityKnown = true
+			weightedCapacity += share * ch.CapacityScore
+		} else {
+			weightedCapacity += share * 1.0
+		}
+	}
+	return weightedMult, weightedCapacity, anyCapacityKnown, len(topTier)
 }
 
 // serveAutoRoutingRequest 让请求经过真实的 Distribute，返回处理器看到的存储请求体。
