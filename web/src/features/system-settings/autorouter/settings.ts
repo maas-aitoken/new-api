@@ -19,13 +19,39 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 import * as z from 'zod'
 
-import { AUTO_PREFERENCES } from '@/features/keys/lib'
+import type { AUTO_PREFERENCES } from '@/features/keys/lib'
 
 import type { UpdateOptionRequest } from '../types'
+import type {
+  AutoRouterAllowlistRule,
+  AutoRouterBucketingUnit,
+  AutoRouterExperimentBucket,
+  AutoRouterMessagesMode,
+  AutoRouterStrategyConfig,
+  AutoRouterTrafficPolicy,
+} from './types'
 
 export const OPTION_PREFIX = 'autorouter_setting.'
+export const FALLBACK_DISABLED = 'none'
+export const DEFAULT_STRATEGY_TIMEOUT_MS = 1500
+export const MIN_STRATEGY_TIMEOUT_MS = 50
+export const MAX_STRATEGY_TIMEOUT_MS = 30000
+export const MAX_MESSAGE_WINDOW = 200
 
-/** An integer in [min, max], the same range the server checks before storing. */
+export type AutoPreference = (typeof AUTO_PREFERENCES)[number]
+
+export const BUCKETING_UNITS: readonly AutoRouterBucketingUnit[] = [
+  'token',
+  'user',
+  'token_session',
+]
+
+export const MESSAGES_MODES: readonly AutoRouterMessagesMode[] = [
+  'none',
+  'window',
+  'full_sanitized',
+]
+
 export function integerBetween(t: TFunction, min: number, max: number) {
   return z
     .number()
@@ -34,7 +60,6 @@ export function integerBetween(t: TFunction, min: number, max: number) {
     .max(max, t('Must be an integer between {{min}} and {{max}}', { min, max }))
 }
 
-/** A single token that goes into a URL or an HTTP header: no spaces or line breaks. */
 export function plainText(t: TFunction, maxLength: number) {
   return z
     .string()
@@ -43,115 +68,302 @@ export function plainText(t: TFunction, maxLength: number) {
     .regex(/^\S*$/, t('Must not contain spaces or line breaks'))
 }
 
-/** A number in [0, 1]. */
-export function fractionBetween(t: TFunction) {
-  const message = t('Must be a number between {{min}} and {{max}}', {
-    min: 0,
-    max: 1,
-  })
-  return z.number().min(0, message).max(1, message)
+export function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value.trim())
+    return (
+      Boolean(parsed.host) &&
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+    )
+  } catch {
+    return false
+  }
 }
 
-export type AutoPreference = (typeof AUTO_PREFERENCES)[number]
-export type RoutingWeights = {
-  quality: number
-  cost: number
-  capacity: number
-  success: number
+export function normalizeStrategyConfig(
+  raw: Record<string, unknown>
+): AutoRouterStrategyConfig | null {
+  const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+  const endpoint = typeof raw.endpoint === 'string' ? raw.endpoint.trim() : ''
+  if (!id || !endpoint) {
+    return null
+  }
+  const modeRaw = typeof raw.messages_mode === 'string' ? raw.messages_mode : ''
+  const messagesMode: AutoRouterMessagesMode =
+    modeRaw === 'window' || modeRaw === 'full_sanitized' ? modeRaw : 'none'
+
+  const cfg: AutoRouterStrategyConfig = {
+    id,
+    type: 'remote_http',
+    endpoint,
+  }
+  if (typeof raw.api_key_env === 'string' && raw.api_key_env.trim() !== '') {
+    cfg.api_key_env = raw.api_key_env.trim()
+  }
+  if (
+    typeof raw.timeout_ms === 'number' &&
+    Number.isFinite(raw.timeout_ms) &&
+    raw.timeout_ms >= MIN_STRATEGY_TIMEOUT_MS &&
+    raw.timeout_ms <= MAX_STRATEGY_TIMEOUT_MS
+  ) {
+    cfg.timeout_ms = Math.trunc(raw.timeout_ms)
+  }
+  if (Array.isArray(raw.candidate_models)) {
+    const models = raw.candidate_models
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean)
+    if (models.length > 0) {
+      cfg.candidate_models = [...new Set(models)]
+    }
+  }
+  if (raw.need_scheduler_preview === true) {
+    cfg.need_scheduler_preview = true
+  }
+  if (raw.reroute_on_retry === true) {
+    cfg.reroute_on_retry = true
+  }
+  if (messagesMode !== 'none') {
+    cfg.messages_mode = messagesMode
+  }
+  if (messagesMode === 'window') {
+    const head =
+      typeof raw.head_messages === 'number' &&
+      Number.isFinite(raw.head_messages)
+        ? Math.max(0, Math.min(MAX_MESSAGE_WINDOW, Math.trunc(raw.head_messages)))
+        : 0
+    const tail =
+      typeof raw.tail_messages === 'number' &&
+      Number.isFinite(raw.tail_messages)
+        ? Math.max(0, Math.min(MAX_MESSAGE_WINDOW, Math.trunc(raw.tail_messages)))
+        : 0
+    cfg.head_messages = head
+    cfg.tail_messages = tail
+  }
+  return cfg
 }
-export type PreferenceWeights = Record<AutoPreference, RoutingWeights>
 
-/** Reasoning efforts a route can carry, weakest first. */
-export const AUTO_ROUTER_EFFORTS: readonly string[] = [
-  'none',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-]
-
-/** The judge scores difficulty on four rungs: simple, moderate, complex, very complex. */
-export const DIFFICULTY_RUNGS = 4
-
-/** The policy the router uses for a preference the option leaves out. */
-export const DEFAULT_PREFERENCE_WEIGHTS: PreferenceWeights = {
-  capability: {
-    quality: 0.6,
-    cost: 0,
-    capacity: 0.2,
-    success: 0.2,
-  },
-  balanced: {
-    quality: 0.4,
-    cost: 0.2,
-    capacity: 0.2,
-    success: 0.2,
-  },
-  cost: {
-    quality: 0.2,
-    cost: 0.4,
-    capacity: 0.2,
-    success: 0.2,
-  },
-}
-
-/** Reads the stored preference_weights JSON; invalid dimensions keep their defaults. */
-export function parsePreferenceWeights(raw: string): PreferenceWeights {
-  let stored: Record<string, unknown> = {}
+export function parseStrategies(raw: string): AutoRouterStrategyConfig[] {
+  if (!raw || raw.trim() === '') {
+    return []
+  }
   try {
     const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed === 'object' && parsed !== null) {
-      stored = parsed as Record<string, unknown>
+    if (!Array.isArray(parsed)) {
+      return []
     }
+    const result: AutoRouterStrategyConfig[] = []
+    const seen = new Set<string>()
+    for (const item of parsed) {
+      if (typeof item !== 'object' || item === null) continue
+      const normalized = normalizeStrategyConfig(
+        item as Record<string, unknown>
+      )
+      if (!normalized || seen.has(normalized.id)) continue
+      seen.add(normalized.id)
+      result.push(normalized)
+    }
+    return result
   } catch {
-    /* A malformed value falls back to the defaults. */
+    return []
   }
-  const weights: PreferenceWeights = {
-    capability: { ...DEFAULT_PREFERENCE_WEIGHTS.capability },
-    balanced: { ...DEFAULT_PREFERENCE_WEIGHTS.balanced },
-    cost: { ...DEFAULT_PREFERENCE_WEIGHTS.cost },
+}
+
+export function serializeStrategies(
+  strategies: readonly AutoRouterStrategyConfig[]
+): string {
+  return JSON.stringify(strategies)
+}
+
+function parsePositiveIntArray(value: unknown): number[] {
+  if (!Array.isArray(value)) return []
+  const nums: number[] = []
+  for (const item of value) {
+    if (typeof item === 'number' && Number.isInteger(item) && item > 0) {
+      nums.push(item)
+    }
   }
-  for (const preference of AUTO_PREFERENCES) {
-    const entry = stored[preference]
-    if (typeof entry !== 'object' || entry === null) continue
-    for (const dimension of [
-      'quality',
-      'cost',
-      'capacity',
-      'success',
-    ] as const) {
-      const value = (entry as Record<string, unknown>)[dimension]
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        weights[preference][dimension] = value
+  return [...new Set(nums)]
+}
+
+export function parseTrafficPolicy(raw: string): AutoRouterTrafficPolicy {
+  if (!raw || raw.trim() === '') {
+    return {}
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {}
+    }
+    const obj = parsed as Record<string, unknown>
+    const policy: AutoRouterTrafficPolicy = {}
+    if (
+      typeof obj.active_strategy === 'string' &&
+      obj.active_strategy.trim() !== ''
+    ) {
+      policy.active_strategy = obj.active_strategy.trim()
+    }
+    if (
+      typeof obj.fallback_strategy === 'string' &&
+      obj.fallback_strategy.trim() !== ''
+    ) {
+      policy.fallback_strategy = obj.fallback_strategy.trim()
+    }
+    if (
+      typeof obj.shadow_strategy === 'string' &&
+      obj.shadow_strategy.trim() !== ''
+    ) {
+      policy.shadow_strategy = obj.shadow_strategy.trim()
+    }
+    if (Array.isArray(obj.allowlist)) {
+      const rules: AutoRouterAllowlistRule[] = []
+      for (const item of obj.allowlist) {
+        if (typeof item !== 'object' || item === null) continue
+        const r = item as Record<string, unknown>
+        const strategyId =
+          typeof r.strategy_id === 'string' ? r.strategy_id.trim() : ''
+        const userIds = parsePositiveIntArray(r.user_ids)
+        const tokenIds = parsePositiveIntArray(r.token_ids)
+        if (!strategyId || (userIds.length === 0 && tokenIds.length === 0)) {
+          continue
+        }
+        const rule: AutoRouterAllowlistRule = { strategy_id: strategyId }
+        if (userIds.length > 0) rule.user_ids = userIds
+        if (tokenIds.length > 0) rule.token_ids = tokenIds
+        if (typeof r.variant === 'string' && r.variant.trim() !== '') {
+          rule.variant = r.variant.trim()
+        }
+        rules.push(rule)
+      }
+      if (rules.length > 0) {
+        policy.allowlist = rules
       }
     }
+    if (typeof obj.experiment === 'object' && obj.experiment !== null) {
+      const exp = obj.experiment as Record<string, unknown>
+      const id = typeof exp.id === 'string' ? exp.id.trim() : ''
+      const bucketsRaw = Array.isArray(exp.buckets) ? exp.buckets : []
+      const buckets: AutoRouterExperimentBucket[] = []
+      for (const b of bucketsRaw) {
+        if (typeof b !== 'object' || b === null) continue
+        const bucketObj = b as Record<string, unknown>
+        const variant =
+          typeof bucketObj.variant === 'string' ? bucketObj.variant.trim() : ''
+        const strategyId =
+          typeof bucketObj.strategy_id === 'string'
+            ? bucketObj.strategy_id.trim()
+            : ''
+        const weightBps =
+          typeof bucketObj.weight_bps === 'number' &&
+          Number.isFinite(bucketObj.weight_bps)
+            ? Math.trunc(bucketObj.weight_bps)
+            : 0
+        if (variant && strategyId && weightBps > 0 && weightBps <= 10000) {
+          buckets.push({
+            variant,
+            strategy_id: strategyId,
+            weight_bps: weightBps,
+          })
+        }
+      }
+      if (id) {
+        const unitRaw = typeof exp.unit === 'string' ? exp.unit : ''
+        const unit: AutoRouterBucketingUnit =
+          unitRaw === 'user' || unitRaw === 'token_session'
+            ? unitRaw
+            : 'token'
+        policy.experiment = {
+          id,
+          unit,
+          buckets,
+          ...(typeof exp.salt === 'string' && exp.salt.trim() !== ''
+            ? { salt: exp.salt.trim() }
+            : {}),
+        }
+      }
+    }
+    return policy
+  } catch {
+    return {}
   }
-  return weights
 }
 
-/** The stored form of every preference's policy, in a fixed order. */
-export function serializePreferenceWeights(weights: PreferenceWeights): string {
-  return JSON.stringify(weights)
+export function serializeTrafficPolicy(policy: AutoRouterTrafficPolicy): string {
+  const clean: AutoRouterTrafficPolicy = {}
+  if (policy.active_strategy?.trim()) {
+    clean.active_strategy = policy.active_strategy.trim()
+  }
+  if (policy.fallback_strategy?.trim()) {
+    clean.fallback_strategy = policy.fallback_strategy.trim()
+  }
+  if (policy.shadow_strategy?.trim()) {
+    clean.shadow_strategy = policy.shadow_strategy.trim()
+  }
+  if (policy.allowlist && policy.allowlist.length > 0) {
+    clean.allowlist = policy.allowlist
+  }
+  if (policy.experiment && policy.experiment.id.trim()) {
+    clean.experiment = {
+      id: policy.experiment.id.trim(),
+      ...(policy.experiment.salt?.trim()
+        ? { salt: policy.experiment.salt.trim() }
+        : {}),
+      unit: policy.experiment.unit ?? 'token',
+      buckets: policy.experiment.buckets,
+    }
+  }
+  return JSON.stringify(clean)
 }
-/**
- * One effort per difficulty rung, the way the router reads the list: a rung past
- * the end reuses the last entry, and an unknown effort counts as medium.
- */
-export function normalizeDifficultyEfforts(
-  efforts: readonly string[]
+
+export function bpsToPercent(bps: number): number {
+  return Math.round(bps) / 100
+}
+
+export function percentToBps(percent: number): number {
+  if (!Number.isFinite(percent)) return 0
+  return Math.round(percent * 100)
+}
+
+export function generateRandomSalt(): string {
+  const bytes = new Uint8Array(4)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256)
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** Find references to a strategy ID in TrafficPolicy before deleting it. */
+export function findStrategyPolicyUsages(
+  strategyId: string,
+  policy: AutoRouterTrafficPolicy
 ): string[] {
-  return Array.from({ length: DIFFICULTY_RUNGS }, (_, rung) => {
-    const effort = efforts.at(Math.min(rung, efforts.length - 1)) ?? ''
-    return AUTO_ROUTER_EFFORTS.includes(effort) ? effort : 'medium'
-  })
+  const usages: string[] = []
+  if (policy.active_strategy === strategyId) {
+    usages.push('active_strategy')
+  }
+  if (policy.fallback_strategy === strategyId) {
+    usages.push('fallback_strategy')
+  }
+  if (policy.shadow_strategy === strategyId) {
+    usages.push('shadow_strategy')
+  }
+  if (policy.allowlist?.some((rule) => rule.strategy_id === strategyId)) {
+    usages.push('allowlist')
+  }
+  if (
+    policy.experiment?.buckets.some(
+      (bucket) => bucket.strategy_id === strategyId
+    )
+  ) {
+    usages.push('experiment')
+  }
+  return usages
 }
 
-/**
- * The option writes needed to turn previous into next. Both are keyed by the
- * option name without its prefix; composite values are already serialized.
- */
 export function changedOptions(
   previous: Record<string, string | number | boolean>,
   next: Record<string, string | number | boolean>

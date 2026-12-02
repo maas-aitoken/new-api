@@ -16,105 +16,76 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { SystemTask } from '../types'
 
-/**
- * Option values the Auto routing pages read. The secret keys are never returned by
- * the options API, so they are not part of this type; whether they are set comes
- * from the status endpoint.
- */
 export type AutoRouterSettings = {
   'autorouter_setting.enabled': boolean
-  'autorouter_setting.jev_endpoint': string
-  'autorouter_setting.jev_model': string
-  'autorouter_setting.jev_timeout_ms': number
-  'autorouter_setting.max_runes': number
-  'autorouter_setting.previous_max_runes': number
-  'autorouter_setting.cache_ttl_seconds': number
   'autorouter_setting.max_retries': number
   'autorouter_setting.default_preference': string
-  /** JSON object: preference -> deterministic utility formula strengths. */
-  'autorouter_setting.preference_weights': string
-  'autorouter_setting.continuation_task_change': number
-  'autorouter_setting.upgrade_benefit': number
-  'autorouter_setting.default_effort': string
-  /** JSON array: the effort of each difficulty rung. */
-  'autorouter_setting.difficulty_efforts': string[]
-  'autorouter_setting.rank_refresh_enabled': boolean
-  'autorouter_setting.rank_refresh_interval_hours': number
-  /** Which requests leave a routing log: off, decisions or all. */
+  /** JSON array of StrategyConfig. */
+  'autorouter_setting.strategies': string
+  /** JSON object of TrafficPolicy. */
+  'autorouter_setting.traffic_policy': string
   'autorouter_setting.route_log_mode': 'off' | 'decisions' | 'all'
   'autorouter_setting.route_log_retention_days': number
 }
 
-/** Where a connection value comes from; empty when it is not set anywhere. */
 export type AutoRouterConnectionSource = 'option' | 'env' | ''
 
-export type AutoRouterConnectionKey =
-  | 'jev_endpoint'
-  | 'jev_model'
-  | 'jev_api_key'
-  | 'artificial_analysis_api_key'
-  | 'design_arena_api_key'
-  | 'openrouter_api_key'
+export type AutoRouterConnectionKey = 'catalog_api_key'
+
+export type AutoRouterMessagesMode = 'none' | 'window' | 'full_sanitized'
+
+export type AutoRouterBucketingUnit = 'token' | 'user' | 'token_session'
+
+export type AutoRouterStrategyConfig = {
+  id: string
+  type: 'remote_http'
+  endpoint: string
+  api_key_env?: string
+  timeout_ms?: number
+  candidate_models?: string[]
+  need_scheduler_preview?: boolean
+  reroute_on_retry?: boolean
+  messages_mode?: AutoRouterMessagesMode
+  head_messages?: number
+  tail_messages?: number
+}
+
+export type AutoRouterAllowlistRule = {
+  user_ids?: number[]
+  token_ids?: number[]
+  strategy_id: string
+  variant?: string
+}
+
+export type AutoRouterExperimentBucket = {
+  variant: string
+  strategy_id: string
+  weight_bps: number
+}
+
+export type AutoRouterExperimentConfig = {
+  id: string
+  salt?: string
+  unit?: AutoRouterBucketingUnit
+  buckets: AutoRouterExperimentBucket[]
+}
+
+export type AutoRouterTrafficPolicy = {
+  active_strategy?: string
+  fallback_strategy?: string
+  shadow_strategy?: string
+  allowlist?: AutoRouterAllowlistRule[]
+  experiment?: AutoRouterExperimentConfig
+}
 
 export type AutoRouterStatus = {
   enabled: boolean
-  jev_ready: boolean
-  rank_keys_ready: boolean
-  ranking_current: boolean
-  taxonomy_version: string
-  rank_sources: Record<string, string> | null
+  ready: boolean
+  active_strategy: string
+  strategy_count: number
+  strategy_key_sources: Record<string, AutoRouterConnectionSource>
   sources: Record<AutoRouterConnectionKey, AutoRouterConnectionSource>
-  /** The latest leaderboard refresh task; absent before the first run. */
-  rank_refresh?: SystemTask<
-    Record<string, unknown>,
-    Record<string, unknown>,
-    { stale_metrics?: string[] }
-  >
-}
-
-export type AutoRouterRankedModel = {
-  model: string
-  /** Null for a model the list names but the scores do not cover. */
-  score: number | null
-  /**
-   * Whether an enabled channel on the gateway serves the model, bare or with an
-   * effort suffix. Token allowlists, groups, capabilities and prices are not
-   * considered, so a request may still be unable to use it.
-   */
-  served: boolean
-}
-
-export type AutoRouterRankedProfile = {
-  profile: string
-  models: AutoRouterRankedModel[]
-}
-
-export type AutoRouterRanking = {
-  current: boolean
-  taxonomy_version: string
-  sources: Record<string, string> | null
-  profiles: AutoRouterRankedProfile[]
-}
-
-/**
- * A hand-edited ranking: every profile with its full list. base carries the
- * generated_at and edited_at the editor loaded, so the server can refuse a save
- * over a ranking that changed in the meantime.
- */
-export type AutoRouterRankingEdit = {
-  base: { generated_at: string; edited_at: string }
-  profiles: {
-    profile: string
-    models: { model: string; score: number | null }[]
-  }[]
-}
-
-export type AutoRouterRefreshResult = {
-  task: SystemTask
-  /** False when a refresh was already running and is returned as is. */
-  created: boolean
 }
 
 export type AutoRouterResponse<TData> = {

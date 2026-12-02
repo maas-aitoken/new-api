@@ -19,100 +19,91 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import {
-  DEFAULT_PREFERENCE_WEIGHTS,
+  bpsToPercent,
   changedOptions,
-  normalizeDifficultyEfforts,
-  parsePreferenceWeights,
-  serializePreferenceWeights,
+  findStrategyPolicyUsages,
+  parseStrategies,
+  parseTrafficPolicy,
+  percentToBps,
+  serializeStrategies,
+  serializeTrafficPolicy,
 } from '../settings'
 
-describe('parsePreferenceWeights', () => {
-  test.each([
-    ['an empty object', '{}'],
-    ['malformed JSON', '{not json'],
-    ['JSON null', 'null'],
-    ['an empty string', ''],
-  ])('%s keeps every built-in weight', (_name, raw) => {
-    expect(parsePreferenceWeights(raw)).toEqual(DEFAULT_PREFERENCE_WEIGHTS)
-  })
+describe('parseStrategies and serializeStrategies', () => {
+  test.each(['', '[]', '{not json', 'null'])(
+    'returns empty array for %s',
+    (raw) => {
+      expect(parseStrategies(raw)).toEqual([])
+    }
+  )
 
-  test('stored dimensions replace their defaults and the others keep theirs', () => {
-    expect(
-      parsePreferenceWeights(
-        '{"balanced":{"quality":0.4,"cost":0.12,"temperature":0}}'
-      )
-    ).toEqual({
-      ...DEFAULT_PREFERENCE_WEIGHTS,
-      balanced: {
-        ...DEFAULT_PREFERENCE_WEIGHTS.balanced,
-        quality: 0.4,
-        cost: 0.12,
+  test('normalizes valid strategy entries and deduplicates IDs', () => {
+    const raw = JSON.stringify([
+      {
+        id: ' autorouter-v1 ',
+        type: 'remote_http',
+        endpoint: 'http://127.0.0.1:8310/v1/route',
+        timeout_ms: 1200,
+        messages_mode: 'window',
+        head_messages: 1,
+        tail_messages: 3,
+        need_scheduler_preview: true,
+        candidate_models: ['gpt-5', 'gpt-5', 'claude-sonnet-4-5'],
+      },
+      {
+        id: 'autorouter-v1',
+        endpoint: 'http://duplicate.example',
+      },
+    ])
+    const parsed = parseStrategies(raw)
+    expect(parsed).toEqual([
+      {
+        id: 'autorouter-v1',
+        type: 'remote_http',
+        endpoint: 'http://127.0.0.1:8310/v1/route',
+        timeout_ms: 1200,
+        messages_mode: 'window',
+        head_messages: 1,
+        tail_messages: 3,
+        need_scheduler_preview: true,
+        candidate_models: ['gpt-5', 'claude-sonnet-4-5'],
+      },
+    ])
+    expect(parseStrategies(serializeStrategies(parsed))).toEqual(parsed)
+  })
+})
+
+describe('parseTrafficPolicy and findStrategyPolicyUsages', () => {
+  test('parses allowlist and experiment buckets and detects strategy references', () => {
+    const raw = JSON.stringify({
+      active_strategy: 'autorouter-v1',
+      fallback_strategy: 'autorouter-v1',
+      shadow_strategy: 'algo-b',
+      allowlist: [{ user_ids: [42], token_ids: [7], strategy_id: 'algo-b' }],
+      experiment: {
+        id: 'exp_1',
+        salt: 's1',
+        unit: 'token',
+        buckets: [
+          { variant: 'control', strategy_id: 'autorouter-v1', weight_bps: 5000 },
+          { variant: 'treatment', strategy_id: 'algo-b', weight_bps: 2500 },
+        ],
       },
     })
-  })
-
-  test('a stored policy without quality keeps the built-in quality strength', () => {
-    expect(parsePreferenceWeights('{"balanced":{"cost":0.2}}')).toEqual({
-      ...DEFAULT_PREFERENCE_WEIGHTS,
-      balanced: { ...DEFAULT_PREFERENCE_WEIGHTS.balanced, cost: 0.2 },
-    })
-  })
-
-  test('a non-numeric dimension and an unknown preference are ignored', () => {
-    expect(
-      parsePreferenceWeights('{"cost":"high","cheap":{"cost":0.9}}')
-    ).toEqual(DEFAULT_PREFERENCE_WEIGHTS)
-  })
-
-  test('a stored adaptive entry is not a preference, so it is ignored and never written back', () => {
-    const weights = parsePreferenceWeights(
-      '{"adaptive":{"cost":0.5},"cost":{"cost":0.2}}'
-    )
-
-    expect(weights).toEqual({
-      ...DEFAULT_PREFERENCE_WEIGHTS,
-      cost: { ...DEFAULT_PREFERENCE_WEIGHTS.cost, cost: 0.2 },
-    })
-    expect(serializePreferenceWeights(weights)).not.toContain('adaptive')
-  })
-})
-
-test('serializePreferenceWeights writes every preference in a fixed order', () => {
-  const weights = parsePreferenceWeights('{}')
-  expect(serializePreferenceWeights(weights)).toBe(
-    '{"capability":{"quality":0.6,"cost":0,"capacity":0.2,"success":0.2},"balanced":{"quality":0.4,"cost":0.2,"capacity":0.2,"success":0.2},"cost":{"quality":0.2,"cost":0.4,"capacity":0.2,"success":0.2}}'
-  )
-})
-
-describe('normalizeDifficultyEfforts', () => {
-  test('a list shorter than the four rungs repeats its last entry', () => {
-    expect(normalizeDifficultyEfforts(['low', 'high'])).toEqual([
-      'low',
-      'high',
-      'high',
-      'high',
+    const policy = parseTrafficPolicy(raw)
+    expect(findStrategyPolicyUsages('algo-b', policy)).toEqual([
+      'shadow_strategy',
+      'allowlist',
+      'experiment',
     ])
+    expect(parseTrafficPolicy(serializeTrafficPolicy(policy))).toEqual(policy)
   })
 
-  test('entries past the fourth rung are dropped', () => {
-    expect(
-      normalizeDifficultyEfforts(['low', 'medium', 'high', 'xhigh', 'max'])
-    ).toEqual(['low', 'medium', 'high', 'xhigh'])
-  })
-
-  test('an unknown effort and an empty list both read as medium', () => {
-    expect(normalizeDifficultyEfforts(['extreme', 'low'])).toEqual([
-      'medium',
-      'low',
-      'low',
-      'low',
-    ])
-    expect(normalizeDifficultyEfforts([])).toEqual([
-      'medium',
-      'medium',
-      'medium',
-      'medium',
-    ])
+  test('converts basis points and percentages accurately', () => {
+    expect(percentToBps(0.05)).toBe(5)
+    expect(percentToBps(50)).toBe(5000)
+    expect(bpsToPercent(5)).toBe(0.05)
+    expect(bpsToPercent(10000)).toBe(100)
   })
 })
 
@@ -120,23 +111,21 @@ describe('changedOptions', () => {
   test('returns only the options whose value differs, under the option prefix', () => {
     expect(
       changedOptions(
-        { enabled: false, jev_timeout_ms: 5000, jev_model: 'a' },
-        { enabled: true, jev_timeout_ms: 5000, jev_model: 'b' }
+        { enabled: false, max_retries: 10, default_preference: 'balanced' },
+        { enabled: true, max_retries: 10, default_preference: 'cost' }
       )
     ).toEqual([
       { key: 'autorouter_setting.enabled', value: true },
-      { key: 'autorouter_setting.jev_model', value: 'b' },
+      { key: 'autorouter_setting.default_preference', value: 'cost' },
     ])
   })
 
-  test('returns nothing when no value differs', () => {
-    expect(changedOptions({ enabled: true }, { enabled: true })).toEqual([])
-  })
-
   test('a secret whose default is empty is returned only once something is typed', () => {
-    expect(changedOptions({ jev_api_key: '' }, { jev_api_key: '' })).toEqual([])
     expect(
-      changedOptions({ jev_api_key: '' }, { jev_api_key: 'sk-new' })
-    ).toEqual([{ key: 'autorouter_setting.jev_api_key', value: 'sk-new' }])
+      changedOptions({ catalog_api_key: '' }, { catalog_api_key: '' })
+    ).toEqual([])
+    expect(
+      changedOptions({ catalog_api_key: '' }, { catalog_api_key: 'cat-new' })
+    ).toEqual([{ key: 'autorouter_setting.catalog_api_key', value: 'cat-new' }])
   })
 })

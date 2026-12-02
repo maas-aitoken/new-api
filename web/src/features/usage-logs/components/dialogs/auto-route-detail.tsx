@@ -57,6 +57,18 @@ export function AutoRouteDetail(props: AutoRouteDetailProps) {
             value={summary.resolved_model || summary.model || '-'}
             mono
           />
+          {!props.self && summary.strategy_id && (
+            <DetailRow label={t('Strategy')} value={summary.strategy_id} mono />
+          )}
+          {!props.self && (summary.experiment_id || summary.variant) && (
+            <DetailRow
+              label={t('Experiment')}
+              value={[summary.experiment_id, summary.variant]
+                .filter(Boolean)
+                .join(' : ')}
+              mono
+            />
+          )}
           {summary.decision?.task_type && (
             <DetailRow label={t('Task type')} value={summary.decision.task_type} mono />
           )}

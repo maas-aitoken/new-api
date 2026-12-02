@@ -18,46 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
 
-import type {
-  AutoRouterRanking,
-  AutoRouterRankingEdit,
-  AutoRouterRefreshResult,
-  AutoRouterResponse,
-  AutoRouterStatus,
-} from './types'
+import type { AutoRouterResponse, AutoRouterStatus } from './types'
 
 export async function getAutoRouterStatus() {
   const res = await api.get<AutoRouterResponse<AutoRouterStatus>>(
     '/api/autorouter/status'
-  )
-  return res.data
-}
-
-export async function getAutoRouterRanking() {
-  const res = await api.get<AutoRouterResponse<AutoRouterRanking>>(
-    '/api/autorouter/ranking'
-  )
-  return res.data
-}
-
-export async function saveAutoRouterRanking(edit: AutoRouterRankingEdit) {
-  const res = await api.put<AutoRouterResponse<null>>(
-    '/api/autorouter/ranking',
-    edit
-  )
-  return res.data
-}
-
-export async function refreshAutoRouterRanking() {
-  const res = await api.post<AutoRouterResponse<AutoRouterRefreshResult>>(
-    '/api/autorouter/ranking/refresh'
-  )
-  return res.data
-}
-
-export async function restoreAutoRouterRanking() {
-  const res = await api.post<AutoRouterResponse<null>>(
-    '/api/autorouter/ranking/restore'
   )
   return res.data
 }

@@ -56,6 +56,10 @@ export function judgmentLabel(t: TFunction, judgment: string): string {
       return t('No instruction to classify')
     case 'unroutable':
       return t('No model available')
+    case 'remote':
+      return t('Strategy decision')
+    case 'remote_failed':
+      return t('Strategy failed')
     default:
       return judgment
   }
@@ -91,6 +95,14 @@ export function judgmentNote(t: TFunction, judgment: string): string {
       return t(
         'None of the ranked models can serve this request, so the classifier was not called.'
       )
+    case 'remote':
+      return t(
+        'Selected by a pluggable HTTP routing strategy using gateway candidate signals.'
+      )
+    case 'remote_failed':
+      return t(
+        'The routing strategy timed out or returned no valid decision, and automatic fallback was disabled.'
+      )
     default:
       return ''
   }
@@ -99,6 +111,7 @@ export function judgmentNote(t: TFunction, judgment: string): string {
 export function judgmentTone(judgment: string): RouteTone {
   switch (judgment) {
     case 'live':
+    case 'remote':
       return 'success'
     case 'cache':
     case 'session':
@@ -106,6 +119,7 @@ export function judgmentTone(judgment: string): RouteTone {
     case 'recent_failure':
       return 'warning'
     case 'live_failed':
+    case 'remote_failed':
     case 'unroutable':
       return 'danger'
     default:
@@ -249,8 +263,69 @@ export function routeSourceLabel(t: TFunction, source: string): string {
       return t('Previous route')
     case 'default':
       return t('Default models')
+    case 'remote':
+      return t('External strategy')
     default:
       return source
+  }
+}
+
+export function fallbackReasonLabel(t: TFunction, reason: string): string {
+  switch (reason) {
+    case 'strategy_timeout':
+      return t('Strategy timed out')
+    case 'strategy_error':
+      return t('Strategy call failed')
+    case 'abstained':
+      return t('Strategy abstained')
+    case 'invalid_decision':
+      return t('Returned ineligible model')
+    case 'strategy_not_found':
+      return t('Strategy not registered')
+    case 'empty_response':
+      return t('Empty strategy response')
+    default:
+      return reason
+  }
+}
+
+export type RouteParamsMeta = {
+  strategy?: string
+  experiment?: string
+  variant?: string
+  fallback?: string
+  cleanParams: string
+}
+
+export function parseRouteParamsMeta(raw: string): RouteParamsMeta {
+  if (!raw || raw.trim() === '') {
+    return { cleanParams: '' }
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { cleanParams: raw }
+    }
+    const obj = parsed as Record<string, unknown>
+    const strategy =
+      typeof obj._auto_strategy === 'string' ? obj._auto_strategy : undefined
+    const experiment =
+      typeof obj._auto_exp === 'string' ? obj._auto_exp : undefined
+    const variant =
+      typeof obj._auto_var === 'string' ? obj._auto_var : undefined
+    const fallback =
+      typeof obj._auto_fallback === 'string' ? obj._auto_fallback : undefined
+    const rest: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (!k.startsWith('_auto_')) {
+        rest[k] = v
+      }
+    }
+    const cleanParams =
+      Object.keys(rest).length > 0 ? JSON.stringify(rest) : ''
+    return { strategy, experiment, variant, fallback, cleanParams }
+  } catch {
+    return { cleanParams: raw }
   }
 }
 

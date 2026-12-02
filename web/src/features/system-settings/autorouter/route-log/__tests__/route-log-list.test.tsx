@@ -137,9 +137,9 @@ test('the list shows only the final succeeded model after retries, and shows das
   expect(within(retriedRow).getByText('medium')).toBeVisible()
   expect(within(allFailedRow).getByText('Failed')).toBeVisible()
   const failedCells = within(allFailedRow).getAllByRole('cell')
-  // 列顺序：Time(0), Result(1), Model(2), Effort(3)
-  expect(failedCells[2]).toHaveTextContent('-')
+  // 列顺序：Time(0), Result(1), Strategy(2), Model(3), Effort(4)
   expect(failedCells[3]).toHaveTextContent('-')
+  expect(failedCells[4]).toHaveTextContent('-')
 })
 
 test('filters are sent only after Search, trimmed and without the empty ones, and start again from the first page', async () => {
@@ -327,6 +327,8 @@ test('self scope asks the /self endpoint, hides the user filter and opens the pr
     params: { p: 1, page_size: 20 },
   })
   expect(screen.queryByLabelText('User ID')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Strategy')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Experiment')).not.toBeInTheDocument()
 
   await user.click(screen.getByRole('button', { name: 'View process' }))
 
