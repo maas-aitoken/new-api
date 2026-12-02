@@ -26,6 +26,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -298,13 +299,23 @@ func Distribute() func(c *gin.Context) {
 						}
 						seen := map[string]bool{}
 						var out []string
+						add := func(name string) {
+							name = strings.TrimSpace(name)
+							if name == "" || name == autorouter.AutoModel || seen[name] {
+								return
+							}
+							seen[name] = true
+							out = append(out, name)
+						}
 						for _, group := range groups {
-							for _, name := range model.GetGroupEnabledModels(group) {
-								if seen[name] {
-									continue
+							for _, name := range model.GetEnabledModelsForGroup(group) {
+								add(name)
+								if base := reasoning.BaseModelName(name); base != "" && base != name {
+									add(base)
 								}
-								seen[name] = true
-								out = append(out, name)
+								if idx := strings.LastIndex(name, "-"); idx > 0 && slices.Contains(autorouter.Efforts(), name[idx+1:]) {
+									add(name[:idx])
+								}
 							}
 						}
 						slices.Sort(out)
@@ -327,6 +338,10 @@ func Distribute() func(c *gin.Context) {
 						capabilityGate.LogSummary(c)
 					}
 					if err != nil {
+						if c.Request.Context().Err() != nil {
+							abortWithOpenAiMessage(c, 499, "client cancelled request", types.ErrorCodeClientCancelled)
+							return
+						}
 						if capabilityGate != nil && capabilityGate.AllEvaluatedRejected() {
 							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, capabilityGate.ExplainModelRejection(), types.ErrorCodeModelNotFound)
 							return

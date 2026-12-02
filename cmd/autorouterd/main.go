@@ -16,6 +16,7 @@ import (
 )
 
 func main() {
+	configPath := flag.String("config", envOrDefault("AUTOROUTER_CONFIG", ""), "Optional JSON config file path")
 	listenAddr := flag.String("listen", envOrDefault("AUTOROUTER_LISTEN", ":8310"), "HTTP listen address")
 	gatewayURL := flag.String("gateway-url", envOrDefault("AUTOROUTER_GATEWAY_URL", "http://127.0.0.1:3000"), "new-api gateway base URL for catalog pull")
 	catalogToken := flag.String("catalog-token", envOrDefault("AUTOROUTER_CATALOG_TOKEN", ""), "Bearer token for GET /api/autorouter/catalog")
@@ -30,7 +31,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	svc := standalone.NewService(standalone.Config{
+	cfg := standalone.Config{
 		GatewayBaseURL:  *gatewayURL,
 		CatalogToken:    *catalogToken,
 		CatalogInterval: *catalogInterval,
@@ -39,7 +40,14 @@ func main() {
 		JevModel:        *jevModel,
 		JevAPIKey:       *jevAPIKey,
 		JevTimeout:      *jevTimeout,
-	})
+	}
+	if strings.TrimSpace(*configPath) != "" {
+		if err := standalone.LoadConfigFile(*configPath, &cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "autorouterd config error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	svc := standalone.NewService(cfg)
 	svc.StartCatalogSync(ctx)
 
 	srv := &http.Server{

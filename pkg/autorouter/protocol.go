@@ -216,11 +216,10 @@ type DecisionItem struct {
 // CatalogSnapshot 是 GET /api/autorouter/catalog 导出的慢变与准实时聚合目录。
 // 绝不包含任何渠道密钥、BaseURL 或内部敏感配置。
 type CatalogSnapshot struct {
-	Version        string                  `json:"version"`
-	GeneratedAt    int64                   `json:"generated_at"`
-	GroupRatios    map[string]float64      `json:"group_ratios"`
-	Models         map[string]CatalogModel `json:"models"`
-	BuiltinRanking *CatalogRanking         `json:"builtin_ranking,omitempty"`
+	Version     string                  `json:"version"`
+	GeneratedAt int64                   `json:"generated_at"`
+	GroupRatios map[string]float64      `json:"group_ratios"`
+	Models      map[string]CatalogModel `json:"models"`
 }
 
 // CatalogPriceKind 表示模型在目录中的计费形态。
@@ -279,12 +278,4 @@ type CatalogModel struct {
 	Channels        []CatalogChannel    `json:"channels,omitempty"`
 	Perf1h          *CatalogPerfSummary `json:"perf_1h,omitempty"`
 	Metrics5m       MetricSample        `json:"metrics_5m"`
-}
-
-// CatalogRanking 导出网关当前生效的基准画像榜单与得分，供独立 Auto 服务或冷启动算法参考。
-type CatalogRanking struct {
-	TaxonomyVersion string                        `json:"taxonomy_version"`
-	DefaultModels   []string                      `json:"default_models"`
-	TaskModels      map[string][]string           `json:"task_models"`
-	TaskScores      map[string]map[string]float64 `json:"task_scores"`
 }

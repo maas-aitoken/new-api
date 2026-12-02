@@ -23,7 +23,7 @@ import (
 
 func main() {
 	cfg := modelrank.DefaultConfig()
-	out := flag.String("out", "setting/autorouter_setting/task_models.json", "generated mapping file")
+	out := flag.String("out", "pkg/autorouter/standalone/task_models.json", "generated mapping file")
 	aaKeyEnv := flag.String("aa-key-env", "ARTIFICIAL_ANALYSIS_API_KEY", "env var holding the Artificial Analysis key")
 	daKeyEnv := flag.String("da-key-env", "DESIGN_ARENA_API_KEY", "env var holding the Design Arena key")
 	orKeyEnv := flag.String("openrouter-key-env", "OPENROUTER_API_KEY", "env var holding the OpenRouter key, used for Design Arena without its own key")

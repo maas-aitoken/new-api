@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,12 +25,48 @@ import (
 	"github.com/QuantumNous/new-api/tokenkit"
 )
 
-var catalogTierCheckpoints = []int64{32_000, 128_000, 200_000, 500_000}
+var (
+	catalogTierCheckpoints = []int64{32_000, 128_000, 200_000, 500_000}
+	lenThresholdPattern    = regexp.MustCompile(`\blen\s*(<=|<|>=|>)\s*(\d+)\b`)
+)
+
+func collectTierCheckpoints(expr string) []int64 {
+	seen := make(map[int64]bool, len(catalogTierCheckpoints)+4)
+	add := func(v int64) {
+		if v > 0 {
+			seen[v] = true
+		}
+	}
+	for _, pt := range catalogTierCheckpoints {
+		add(pt)
+	}
+	for _, m := range lenThresholdPattern.FindAllStringSubmatch(expr, -1) {
+		n, err := strconv.ParseInt(m[2], 10, 64)
+		if err != nil || n <= 0 {
+			continue
+		}
+		switch m[1] {
+		case "<":
+			add(n - 1)
+			add(n)
+		case "<=":
+			add(n)
+			add(n + 1)
+		case ">":
+			add(n)
+			add(n + 1)
+		case ">=":
+			add(n - 1)
+			add(n)
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
 
 // BuildAutoRouterCatalog 导出无敏感凭证的 Auto 选路聚合目录：
 // 拆解后的模型基础价格、分组倍率、渠道费用倍率与优先级/权重、能力声明、实时容量余量、
-// 近 1 小时性能统计、5 分钟成败计数，以及可选的内置基准榜单。
-func BuildAutoRouterCatalog(includeRanking bool) (*autorouter.CatalogSnapshot, error) {
+// 近 1 小时性能统计与 5 分钟成败计数。
+func BuildAutoRouterCatalog() (*autorouter.CatalogSnapshot, error) {
 	channels, err := model.GetAllChannels(0, 0, true, true)
 	if err != nil {
 		return nil, err
@@ -40,12 +78,12 @@ func BuildAutoRouterCatalog(includeRanking bool) (*autorouter.CatalogSnapshot, e
 	groupRatios := ratio_setting.GetGroupRatioCopy()
 	groupNames := append(slices.Sorted(maps.Keys(groupRatios)), "auto")
 	perfByModel := queryCatalogPerf1h(groupNames)
-	return buildAutoRouterCatalogSnapshot(channels, pools, perfByModel, includeRanking)
+	return buildAutoRouterCatalogSnapshot(channels, pools, perfByModel)
 }
 
 // BuildAutoRouterCatalogFromChannels 与数据库解耦，便于单元测试验证脱敏规则与价格/容量聚合。
-func BuildAutoRouterCatalogFromChannels(channels []*model.Channel, includeRanking bool) (*autorouter.CatalogSnapshot, error) {
-	return buildAutoRouterCatalogSnapshot(channels, nil, nil, includeRanking)
+func BuildAutoRouterCatalogFromChannels(channels []*model.Channel) (*autorouter.CatalogSnapshot, error) {
+	return buildAutoRouterCatalogSnapshot(channels, nil, nil)
 }
 
 func queryCatalogPerf1h(groupNames []string) map[string]*autorouter.CatalogPerfSummary {
@@ -84,10 +122,8 @@ func buildAutoRouterCatalogSnapshot(
 	channels []*model.Channel,
 	allPools []*model.CapacityPool,
 	perfByModel map[string]*autorouter.CatalogPerfSummary,
-	includeRanking bool,
 ) (*autorouter.CatalogSnapshot, error) {
 	setting := autorouter_setting.GetAutoRouterSetting()
-	ranking := setting.Ranking()
 	groupRatios := ratio_setting.GetGroupRatioCopy()
 
 	enabledChannels := make([]*model.Channel, 0, len(channels))
@@ -98,7 +134,7 @@ func buildAutoRouterCatalogSnapshot(
 		enabledChannels = append(enabledChannels, ch)
 	}
 
-	// 汇总所有活跃模型名：包括启用渠道直接提供的模型、它们对应的无推理后缀基础名、以及榜单中的模型。
+	// 汇总所有活跃模型名：包括启用渠道直接提供的模型、对应的无推理后缀基础名、以及各策略声明的候选模型。
 	modelSet := make(map[string]bool)
 	channelsByExactModel := make(map[string][]*model.Channel)
 	for _, ch := range enabledChannels {
@@ -112,16 +148,15 @@ func buildAutoRouterCatalogSnapshot(
 			if base := reasoning.BaseModelName(m); base != "" && base != m {
 				modelSet[base] = true
 			}
+			if idx := strings.LastIndex(m, "-"); idx > 0 && slices.Contains(autorouter.Efforts(), m[idx+1:]) {
+				modelSet[m[:idx]] = true
+			}
 		}
 	}
-	for _, m := range ranking.DefaultModels {
-		if m != "" {
-			modelSet[m] = true
-		}
-	}
-	for _, list := range ranking.TaskModels {
-		for _, m := range list {
-			if m != "" {
+	for _, cfg := range setting.Strategies {
+		for _, m := range cfg.CandidateModels {
+			m = strings.TrimSpace(m)
+			if m != "" && m != autorouter.AutoModel {
 				modelSet[m] = true
 			}
 		}
@@ -168,26 +203,15 @@ func buildAutoRouterCatalogSnapshot(
 		}
 	}
 
-	var catalogRanking *autorouter.CatalogRanking
-	if includeRanking {
-		catalogRanking = &autorouter.CatalogRanking{
-			TaxonomyVersion: autorouter.TaxonomyVersion,
-			DefaultModels:   slices.Clone(ranking.DefaultModels),
-			TaskModels:      cloneStringSliceMap(ranking.TaskModels),
-			TaskScores:      cloneNestedFloatMap(ranking.TaskScores),
-		}
-	}
-
-	// 版本哈希只针对结构化配置（价格、分组倍率、渠道拓扑与倍率、榜单），排除每秒变化的 5m 计数器，
+	// 版本哈希只针对结构化配置（价格、分组倍率、渠道拓扑与倍率），排除每秒变化的 5m 计数器，
 	// 方便调用方对比静态配置是否变更。
-	versionDigest := computeCatalogVersion(groupRatios, modelsMap, catalogRanking)
+	versionDigest := computeCatalogVersion(groupRatios, modelsMap)
 
 	return &autorouter.CatalogSnapshot{
-		Version:        versionDigest,
-		GeneratedAt:    time.Now().Unix(),
-		GroupRatios:    groupRatios,
-		Models:         modelsMap,
-		BuiltinRanking: catalogRanking,
+		Version:     versionDigest,
+		GeneratedAt: time.Now().Unix(),
+		GroupRatios: groupRatios,
+		Models:      modelsMap,
 	}, nil
 }
 
@@ -419,8 +443,9 @@ func resolveCatalogTieredPricing(billingName string) (autorouter.CatalogModelPri
 	hash := billingexpr.ExprHashString(expr)
 	reqIn := billingexpr.RequestInput{}
 
+	checkpoints := collectTierCheckpoints(expr)
 	var tiers []autorouter.CatalogPriceTier
-	for i, pt := range catalogTierCheckpoints {
+	for i, pt := range checkpoints {
 		tokens := float64(pt)
 		inCost, trace, err := billingexpr.RunExprByHashWithRequest(expr, hash,
 			billingexpr.TokenParams{P: tokens, C: 0, Len: tokens}, reqIn)
@@ -451,7 +476,7 @@ func resolveCatalogTieredPricing(billingName string) (autorouter.CatalogModelPri
 			crRate = crCost / tokens
 		}
 		maxTok := pt
-		if i == len(catalogTierCheckpoints)-1 {
+		if i == len(checkpoints)-1 {
 			maxTok = 0
 		}
 		if len(tiers) > 0 {
@@ -496,7 +521,6 @@ func resolveCatalogTieredPricing(billingName string) (autorouter.CatalogModelPri
 func computeCatalogVersion(
 	groupRatios map[string]float64,
 	models map[string]autorouter.CatalogModel,
-	ranking *autorouter.CatalogRanking,
 ) string {
 	type staticChannel struct {
 		ID             int      `json:"id"`
@@ -537,36 +561,12 @@ func computeCatalogVersion(
 		}
 	}
 	payload, _ := common.Marshal(struct {
-		Groups  map[string]float64         `json:"groups"`
-		Models  map[string]staticModel     `json:"models"`
-		Ranking *autorouter.CatalogRanking `json:"ranking,omitempty"`
+		Groups map[string]float64     `json:"groups"`
+		Models map[string]staticModel `json:"models"`
 	}{
-		Groups:  groupRatios,
-		Models:  staticMap,
-		Ranking: ranking,
+		Groups: groupRatios,
+		Models: staticMap,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:16])
-}
-
-func cloneStringSliceMap(src map[string][]string) map[string][]string {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[string][]string, len(src))
-	for k, v := range src {
-		dst[k] = slices.Clone(v)
-	}
-	return dst
-}
-
-func cloneNestedFloatMap(src map[string]map[string]float64) map[string]map[string]float64 {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[string]map[string]float64, len(src))
-	for k, v := range src {
-		dst[k] = maps.Clone(v)
-	}
-	return dst
 }

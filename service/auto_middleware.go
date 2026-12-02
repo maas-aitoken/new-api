@@ -35,7 +35,10 @@ const (
 
 	maxRemoteRouteResponseBytes = 512 * 1024
 	maxShadowTimeoutMs          = 2500
+	defaultMiddlewareEffort     = "medium"
 )
+
+var autoRouterHTTPClient = &http.Client{}
 
 // AutoAppliedEffort 是脱离具体选路算法后的通用推理覆写意图，供下游转换层（如 reasoning_suffix）读取。
 type AutoAppliedEffort struct {
@@ -79,13 +82,10 @@ type AutoTrafficAssignment struct {
 // SelectAutoTrafficAssignment 按「定向白名单 → 万分位一致性哈希实验桶 → 默认主策略」顺序选出策略。
 func SelectAutoTrafficAssignment(setting *autorouter_setting.AutoRouterSetting, userID, tokenID int, sessionID string) AutoTrafficAssignment {
 	policy := setting.TrafficPolicy
-	activeID := strings.TrimSpace(policy.ActiveStrategy)
-	if activeID == "" {
-		activeID = autorouter_setting.StrategyBuiltin
-	}
+	activeID := setting.EffectiveActiveStrategy()
 	fallbackID := strings.TrimSpace(policy.FallbackStrategy)
 	if fallbackID == "" {
-		fallbackID = autorouter_setting.StrategyBuiltin
+		fallbackID = autorouter_setting.FallbackDisabled
 	}
 
 	assign := AutoTrafficAssignment{
@@ -128,12 +128,6 @@ func SelectAutoTrafficAssignment(setting *autorouter_setting.AutoRouterSetting, 
 		}
 	}
 
-	if _, exists := setting.LookupStrategy(assign.StrategyID); !exists {
-		if assign.FallbackID != autorouter_setting.FallbackDisabled {
-			assign.StrategyID = autorouter_setting.StrategyBuiltin
-		}
-	}
-
 	if shadowID := strings.TrimSpace(policy.ShadowStrategy); shadowID != "" && shadowID != assign.StrategyID {
 		if _, exists := setting.LookupStrategy(shadowID); exists {
 			assign.ShadowStrategyID = shadowID
@@ -170,20 +164,6 @@ func hashExperimentSlot(expID, salt, unitKey string) int {
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(unitKey))
 	return int(h.Sum32() % 10000)
-}
-
-func usesPluggableGovernance(setting *autorouter_setting.AutoRouterSetting) bool {
-	if setting == nil {
-		return false
-	}
-	tp := setting.TrafficPolicy
-	if tp.ActiveStrategy != "" && tp.ActiveStrategy != autorouter_setting.StrategyBuiltin {
-		return true
-	}
-	if tp.ShadowStrategy != "" || len(tp.Allowlist) > 0 || tp.Experiment != nil {
-		return true
-	}
-	return false
 }
 
 // AutoShadowSummary 记录旁路暗跑策略的单次对比结果，挂进选路日志 detail.shadow。
@@ -236,6 +216,9 @@ func getAutoRouteSession(c *gin.Context) *autoRouteSession {
 
 // executePluggableAutoModel 执行整流、策略分流、超时/非法自动 Fallback、异步 Shadow 与请求级会话初始化。
 func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Result, error) {
+	if reqErr := c.Request.Context().Err(); reqErr != nil {
+		return nil, reqErr
+	}
 	setting := autorouter_setting.GetAutoRouterSetting()
 	protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
 	var rawBody []byte
@@ -266,35 +249,24 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 	}
 	c.Set(ginKeyAutoRouteSession, sess)
 
-	// 选中内置策略且无需实验特殊处理时，复用原生内置实现并补齐实验标签与可选 Shadow。
-	if assign.StrategyID == autorouter_setting.StrategyBuiltin {
-		sess.strategyCfg = autorouter_setting.BuiltinStrategyConfig()
-		if assign.ShadowStrategyID != "" {
-			shadowReq := sess.buildRouteRequest(c, setting, assign.ShadowStrategyID, autorouter.RunModeShadow, candidates, nil, nil)
-			var shadowSnapshot *autorouter.RouteRequest
-			if shadowReq != nil {
-				copied := *shadowReq
-				shadowSnapshot = &copied
-			}
-			res, err := resolveBuiltinAutoModel(c, candidates, assign, "", "", nil)
-			if err == nil && shadowSnapshot != nil {
-				launchShadowStrategy(c, setting, assign.ShadowStrategyID, shadowSnapshot, res.Model)
-			}
-			return res, err
-		}
-		return resolveBuiltinAutoModel(c, candidates, assign, "", "", nil)
-	}
-
 	primaryCfg, exists := setting.LookupStrategy(assign.StrategyID)
 	if !exists {
-		if assign.FallbackID == autorouter_setting.FallbackDisabled {
-			return failPluggableRoute(c, assign, "", "", nil, errors.New("configured auto strategy not found: "+assign.StrategyID))
+		if assign.FallbackID != "" && assign.FallbackID != autorouter_setting.FallbackDisabled {
+			if fallbackCfg, fbOK := setting.LookupStrategy(assign.FallbackID); fbOK {
+				sess.fallbackFrom = assign.StrategyID
+				sess.fallbackReason = "strategy_not_found"
+				sess.effectiveStrategyID = fallbackCfg.ID
+				primaryCfg = fallbackCfg
+				exists = true
+			}
 		}
-		sess.effectiveStrategyID = autorouter_setting.StrategyBuiltin
-		sess.strategyCfg = autorouter_setting.BuiltinStrategyConfig()
-		sess.fallbackFrom = assign.StrategyID
-		sess.fallbackReason = "strategy_not_found"
-		return resolveBuiltinAutoModel(c, candidates, assign, assign.StrategyID, "strategy_not_found", nil)
+		if !exists {
+			errMsg := "auto router has no configured strategy"
+			if assign.StrategyID != "" {
+				errMsg = "configured auto strategy not found: " + assign.StrategyID
+			}
+			return failPluggableRoute(c, assign, assign.StrategyID, "", sess, errors.New(errMsg))
+		}
 	}
 	sess.strategyCfg = primaryCfg
 
@@ -303,20 +275,22 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 
 	req := sess.buildRouteRequest(c, setting, primaryCfg.ID, autorouter.RunModeLive, candidates, nil, nil)
 	if len(req.Candidates) == 0 {
-		policy := setting.Policy(req.Caller.AutoPreference)
+		pool := discoverStrategyModelPool(primaryCfg, candidates)
 		trace := &autorouter.Trace{
 			Request:    buildRequestTraceFromPayload(protocol, instruction, false),
 			Judgment:   autorouter.JudgmentUnroutable,
-			Unroutable: policy.ExplainUnroutable(candidates.Why),
+			Unroutable: explainPoolUnroutable(pool, candidates.Why),
 		}
 		err := errors.New("auto router found no available model for this token and group")
 		result := &autorouter.Result{
-			Source:       autorouter.SourceRemote,
-			Preference:   req.Caller.AutoPreference,
-			StrategyID:   primaryCfg.ID,
-			ExperimentID: assign.ExperimentID,
-			Variant:      assign.Variant,
-			Trace:        trace,
+			Source:         autorouter.SourceRemote,
+			Preference:     req.Caller.AutoPreference,
+			StrategyID:     primaryCfg.ID,
+			ExperimentID:   assign.ExperimentID,
+			Variant:        assign.Variant,
+			FallbackFrom:   sess.fallbackFrom,
+			FallbackReason: sess.fallbackReason,
+			Trace:          trace,
 		}
 		otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: err, Output: result})
 		langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
@@ -335,19 +309,23 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 
 	validated, fallbackReason := sess.validateDecisions(resp, callErr, req.Candidates, candidates)
 	if len(validated) == 0 {
-		// 主策略超时、故障、弃权或没有返回任何合法可行模型：按配置执行自动 Fallback。
-		if assign.FallbackID != autorouter_setting.FallbackDisabled && assign.FallbackID != primaryCfg.ID {
-			otelRuntime.FinishObservation(routeSpan, observability.Observation{
-				Err: callErr,
-				Metadata: map[string]string{
-					"strategy_id":     primaryCfg.ID,
-					"fallback_to":     assign.FallbackID,
-					"fallback_reason": fallbackReason,
-				},
-			})
-			sess.fallbackFrom = primaryCfg.ID
-			sess.fallbackReason = fallbackReason
-			if fallbackCfg, ok := setting.LookupStrategy(assign.FallbackID); ok && fallbackCfg.Type == autorouter_setting.StrategyTypeRemoteHTTP {
+		if reqErr := c.Request.Context().Err(); reqErr != nil {
+			otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: reqErr})
+			return nil, reqErr
+		}
+		// 主策略超时、故障、弃权或没有返回任何合法可行模型：若配置了另一稳定兜底策略则自动回退调用。
+		if assign.FallbackID != "" && assign.FallbackID != autorouter_setting.FallbackDisabled && assign.FallbackID != primaryCfg.ID {
+			if fallbackCfg, ok := setting.LookupStrategy(assign.FallbackID); ok {
+				otelRuntime.FinishObservation(routeSpan, observability.Observation{
+					Err: callErr,
+					Metadata: map[string]string{
+						"strategy_id":     primaryCfg.ID,
+						"fallback_to":     fallbackCfg.ID,
+						"fallback_reason": fallbackReason,
+					},
+				})
+				sess.fallbackFrom = primaryCfg.ID
+				sess.fallbackReason = fallbackReason
 				sess.effectiveStrategyID = fallbackCfg.ID
 				sess.strategyCfg = fallbackCfg
 				fbReq := sess.buildRouteRequest(c, setting, fallbackCfg.ID, autorouter.RunModeLive, candidates, nil, nil)
@@ -362,17 +340,8 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 					return res, err
 				}
 			}
-			// 最终回退到进程内 builtin 基线，确保线上请求不断流。
-			sess.effectiveStrategyID = autorouter_setting.StrategyBuiltin
-			sess.strategyCfg = autorouter_setting.BuiltinStrategyConfig()
-			res, err := resolveBuiltinAutoModel(c, candidates, assign, primaryCfg.ID, fallbackReason, nil)
-			if err == nil && shadowSnapshot != nil {
-				launchShadowStrategy(c, setting, assign.ShadowStrategyID, shadowSnapshot, res.Model)
-			}
-			return res, err
 		}
 
-		// 显式关闭兜底（fallback_strategy = "none"）时直接返回失败。
 		if callErr == nil {
 			callErr = fmt.Errorf("auto strategy %s failed (%s)", primaryCfg.ID, fallbackReason)
 		}
@@ -437,7 +406,7 @@ func failPluggableRoute(
 
 func (s *autoRouteSession) logMeta() map[string]string {
 	meta := map[string]string{}
-	if s.effectiveStrategyID != "" && (s.effectiveStrategyID != autorouter_setting.StrategyBuiltin || s.assignment.ExperimentID != "" || s.fallbackFrom != "" || s.assignment.ShadowStrategyID != "") {
+	if s.effectiveStrategyID != "" {
 		meta["_auto_strategy"] = s.effectiveStrategyID
 	}
 	if s.assignment.ExperimentID != "" {
@@ -453,6 +422,42 @@ func (s *autoRouteSession) logMeta() map[string]string {
 		return nil
 	}
 	return meta
+}
+
+func explainPoolUnroutable(pool []string, why func(string) string) *autorouter.Unroutable {
+	if why == nil || len(pool) == 0 {
+		return nil
+	}
+	counts := make(map[string]int)
+	examples := make(map[string][]string)
+	for _, m := range pool {
+		reason := why(m)
+		if reason == "" {
+			reason = autorouter.ReasonUnavailable
+		}
+		counts[reason]++
+		if len(examples[reason]) < 5 {
+			examples[reason] = append(examples[reason], m)
+		}
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	reasons := make([]autorouter.ReasonCount, 0, len(counts))
+	for reason, count := range counts {
+		reasons = append(reasons, autorouter.ReasonCount{
+			Reason:   reason,
+			Count:    count,
+			Examples: examples[reason],
+		})
+	}
+	slices.SortFunc(reasons, func(a, b autorouter.ReasonCount) int {
+		if a.Count != b.Count {
+			return b.Count - a.Count
+		}
+		return strings.Compare(a.Reason, b.Reason)
+	})
+	return &autorouter.Unroutable{Reasons: reasons}
 }
 
 func (s *autoRouteSession) buildRouteRequest(
@@ -483,8 +488,7 @@ func (s *autoRouteSession) buildRouteRequest(
 		}
 	}
 
-	pref := common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference)
-	policy := setting.Policy(pref)
+	pref := setting.EffectivePreference(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference))
 
 	channelRoutingMode := ""
 	if rp, hasRP := common.GetContextKeyType[*dto.RoutingPreference](c, constant.ContextKeyTokenRoutingPreference); hasRP && rp != nil {
@@ -540,7 +544,7 @@ func (s *autoRouteSession) buildRouteRequest(
 			TokenID:               tokenID,
 			UsingGroup:            usingGroup,
 			EffectiveGroupRatio:   effectiveGroupRatio,
-			AutoPreference:        policy.Preference,
+			AutoPreference:        pref,
 			ChannelRoutingMode:    channelRoutingMode,
 			IsStream:              isStream,
 			ClientMaxOutputTokens: maxOut,
@@ -575,7 +579,7 @@ func (s *autoRouteSession) buildRouteRequest(
 
 func buildRectifiedCandidates(
 	c *gin.Context,
-	setting *autorouter_setting.AutoRouterSetting,
+	_ *autorouter_setting.AutoRouterSetting,
 	cfg autorouter_setting.StrategyConfig,
 	gate *CapabilityGate,
 	candidates AutoCandidates,
@@ -585,7 +589,7 @@ func buildRectifiedCandidates(
 	sysUnchanged *bool,
 	toolsUnchanged *bool,
 ) []autorouter.CandidateRouteInfo {
-	pool := discoverStrategyModelPool(setting, cfg, candidates)
+	pool := discoverStrategyModelPool(cfg, candidates)
 	availableFn := func(name string) bool { return candidates.Serves(name, false) }
 	overridableFn := func(name string) bool { return candidates.Serves(name, true) }
 
@@ -601,7 +605,7 @@ func buildRectifiedCandidates(
 		if base == "" || slices.Contains(failedModels, base) {
 			continue
 		}
-		serving, effortInBody, ok := AutoServingModel(base, setting.DefaultEffort, overridableFn)
+		serving, effortInBody, ok := AutoServingModel(base, defaultMiddlewareEffort, overridableFn)
 		if !ok {
 			continue
 		}
@@ -657,7 +661,7 @@ func buildRectifiedCandidates(
 	}
 
 	if cfg.NeedSchedulerPreview && candidates.Costs != nil && len(previewModels) > 0 {
-		costs, _ := candidates.Costs(previewModels, setting.DefaultEffort, true)
+		costs, _ := candidates.Costs(previewModels, defaultMiddlewareEffort, true)
 		filtered := prelim[:0]
 		for _, item := range prelim {
 			if cost, found := costs[item.Model]; found {
@@ -690,7 +694,6 @@ func buildRectifiedCandidates(
 }
 
 func discoverStrategyModelPool(
-	setting *autorouter_setting.AutoRouterSetting,
 	cfg autorouter_setting.StrategyConfig,
 	candidates AutoCandidates,
 ) []string {
@@ -709,27 +712,14 @@ func discoverStrategyModelPool(
 
 	seen := make(map[string]bool)
 	var out []string
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name == "" || name == autorouter.AutoModel || seen[name] {
-			return
-		}
-		seen[name] = true
-		out = append(out, name)
-	}
-
-	ranking := setting.Ranking()
-	for _, m := range ranking.DefaultModels {
-		add(m)
-	}
-	for _, profile := range autorouter.RankingProfiles() {
-		for _, m := range ranking.TaskModels[profile] {
-			add(m)
-		}
-	}
 	if candidates.AllModels != nil {
 		for _, m := range candidates.AllModels() {
-			add(m)
+			m = strings.TrimSpace(m)
+			if m == "" || m == autorouter.AutoModel || seen[m] {
+				continue
+			}
+			seen[m] = true
+			out = append(out, m)
 		}
 	}
 	return out
@@ -807,7 +797,7 @@ func callRemoteHTTPStrategy(
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	httpResp, err := autoRouterClient.Do(httpReq)
+	httpResp, err := autoRouterHTTPClient.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -976,7 +966,7 @@ func (s *autoRouteSession) materializeDecision(
 			support := gate.EffortSupport(resolved, chIDs)
 			target := desiredEffort
 			if target == "" {
-				target = autorouter_setting.GetAutoRouterSetting().DefaultEffort
+				target = defaultMiddlewareEffort
 			}
 			res.AppliedEffort, res.EffortAction = support.Clamp(target)
 			gate.OverrideReasoning(res.EffortAction, res.AppliedEffort)
@@ -1043,7 +1033,7 @@ func (s *autoRouteSession) finalizeRemotePick(
 			Model:   res.Model,
 		}},
 	}
-	beginAutoRouteLogWithMeta(c, res, langfuseURL, s.logMeta(), s.strategyTrace)
+	beginAutoRouteLogWithMeta(c, res, langfuseURL, s.logMeta(), s.strategyTrace, validated)
 	c.Set(ginKeyAutoRouterResult, res)
 	common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
 	// 先写入乐观路由与 Memo（与内置 rememberAutoRoute 同理），结算完成时按同一 request_id 原地补齐真实用量。
@@ -1157,7 +1147,7 @@ func RecordAutoSessionSuccess(c *gin.Context, summary attemptlog.AttemptSummary,
 	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
 	sess := getAutoRouteSession(c)
 
-	strategyID := autorouter_setting.StrategyBuiltin
+	strategyID := result.StrategyID
 	var instruction autorouter.Instruction
 	sessionID := ""
 	var prefix attemptlog.PrefixHashes
@@ -1294,7 +1284,7 @@ func RecordAutoSessionSuccess(c *gin.Context, summary attemptlog.AttemptSummary,
 
 func (s *autoRouteSession) resolveRemoteRetry(c *gin.Context, candidates AutoCandidates, failed []string) (*autorouter.Result, bool) {
 	setting := autorouter_setting.GetAutoRouterSetting()
-	pref := setting.Policy(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference)).Preference
+	pref := setting.EffectivePreference(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference))
 
 	// 首轮已返回 Top-K 备选且策略未要求每次按报错动态重算：直接在内存队列里 0ms 顺延下一个。
 	if !s.strategyCfg.RerouteOnRetry {

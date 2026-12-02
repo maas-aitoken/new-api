@@ -503,8 +503,12 @@ func TestListModelsFollowsTheKeyRoutingMode(t *testing.T) {
 	routerSetting := autorouter_setting.GetAutoRouterSetting()
 	saved := *routerSetting
 	t.Cleanup(func() { *routerSetting = saved })
-	routerSetting.TaskModels = map[string][]string{}
-	routerSetting.DefaultModels = []string{"zz-ranked-model"}
+	routerSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "autorouter_v1",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        "http://127.0.0.1:8310/v1/route",
+		CandidateModels: []string{"zz-ranked-model"},
+	}}
 
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.Create(&[]model.Ability{

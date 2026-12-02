@@ -15,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/hot"
@@ -23,6 +22,7 @@ import (
 
 const (
 	autoSessionLedgerNamespace = "new-api:autorouter:ledger:v1"
+	autoSessionLedgerTTL       = 2 * time.Hour
 	// defaultHotPromptCacheTTLMs 是主流上游（Anthropic / OpenAI / DeepSeek）默认隐式或 ephemeral
 	// KV-Cache 的存活窗口（5 分钟）。超过该间隔后，留守原模型通常不再享有热缓存折扣。
 	defaultHotPromptCacheTTLMs = 5 * 60 * 1000
@@ -126,17 +126,12 @@ func saveAutoSessionLedger(strategyID string, tokenID int, sessionID string, ins
 	if instruction.Auxiliary {
 		return
 	}
-	ttlSec := autorouter_setting.GetAutoRouterSetting().CacheTTLSeconds
-	if ttlSec <= 0 {
-		ttlSec = 7200
-	}
-	ttl := time.Duration(ttlSec) * time.Second
 	cache := getAutoSessionLedgerCache()
 	if sessionID != "" {
-		_ = cache.SetWithTTL(autoSessionLedgerKey(strategyID, "sess", tokenID, sessionID), rec, ttl)
+		_ = cache.SetWithTTL(autoSessionLedgerKey(strategyID, "sess", tokenID, sessionID), rec, autoSessionLedgerTTL)
 	}
 	if instruction.Text != "" {
-		_ = cache.SetWithTTL(autoSessionLedgerKey(strategyID, "inst", tokenID, instruction.Text), rec, ttl)
+		_ = cache.SetWithTTL(autoSessionLedgerKey(strategyID, "inst", tokenID, instruction.Text), rec, autoSessionLedgerTTL)
 	}
 }
 

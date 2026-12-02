@@ -53,6 +53,7 @@ type autoRouteTracker struct {
 	initialResult    *autorouter.Result
 	initialTrace     *autorouter.Trace
 	basePick         *autorouter.Pick
+	decisions        []autorouter.DecisionItem
 	requestParams    string
 	langfuseTraceURL string
 	strategyTrace    json.RawMessage
@@ -92,14 +93,15 @@ func (t *autoRouteTracker) getShadowSummary() *AutoShadowSummary {
 // autoRouteDetail 是选路日志里完整的选路过程。Result 与消费日志 admin_info.auto_router
 // 里的摘要是同一份数据，详情页可以读同样的字段；Trace 是只属于选路日志的部分。
 type autoRouteDetail struct {
-	Result           *autorouter.Result   `json:"result,omitempty"`
-	Trace            *autorouter.Trace    `json:"trace,omitempty"`
-	Attempts         []AutoRouteAttempt   `json:"attempts,omitempty"`
-	StrategyTrace    json.RawMessage      `json:"strategy_trace,omitempty"`
-	Shadow           *AutoShadowSummary   `json:"shadow,omitempty"`
-	Error            string               `json:"error,omitempty"`
-	Truncated        *autoRouteTruncation `json:"truncated,omitempty"`
-	LangfuseTraceURL string               `json:"langfuse_trace_url,omitempty"`
+	Result           *autorouter.Result        `json:"result,omitempty"`
+	Trace            *autorouter.Trace         `json:"trace,omitempty"`
+	Decisions        []autorouter.DecisionItem `json:"decisions,omitempty"`
+	Attempts         []AutoRouteAttempt        `json:"attempts,omitempty"`
+	StrategyTrace    json.RawMessage           `json:"strategy_trace,omitempty"`
+	Shadow           *AutoShadowSummary        `json:"shadow,omitempty"`
+	Error            string                    `json:"error,omitempty"`
+	Truncated        *autoRouteTruncation      `json:"truncated,omitempty"`
+	LangfuseTraceURL string                    `json:"langfuse_trace_url,omitempty"`
 }
 
 func getAutoRouteTracker(c *gin.Context) *autoRouteTracker {
@@ -139,10 +141,10 @@ func newAutoRouteAttempt(retryIndex int, result *autorouter.Result, ladder []aut
 
 // BeginAutoRouteLog 在初次选出可用模型后初始化请求级选路追踪器，等真实请求收尾时再一次性落库。
 func BeginAutoRouteLog(c *gin.Context, result *autorouter.Result, langfuseTraceURL string) {
-	beginAutoRouteLogWithMeta(c, result, langfuseTraceURL, nil, nil)
+	beginAutoRouteLogWithMeta(c, result, langfuseTraceURL, nil, nil, nil)
 }
 
-func beginAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, langfuseTraceURL string, extraMeta map[string]string, strategyTrace json.RawMessage) {
+func beginAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, langfuseTraceURL string, extraMeta map[string]string, strategyTrace json.RawMessage, decisions []autorouter.DecisionItem) {
 	if c == nil || result == nil || autoRouteLogs.Load() == nil || autorouter_setting.GetAutoRouterSetting().RouteLogMode == autorouter_setting.RouteLogOff {
 		return
 	}
@@ -150,6 +152,7 @@ func beginAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, langfu
 		initialResult:    result,
 		initialTrace:     result.Trace,
 		basePick:         result.Pick,
+		decisions:        slices.Clone(decisions),
 		langfuseTraceURL: langfuseTraceURL,
 		strategyTrace:    strategyTrace,
 		// 首轮榜单已经保存在顶层 trace。只有重试产生的新榜单才放进 attempts。
@@ -327,7 +330,7 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 		// 没有重试且请求成功时，顶层 result 已完整表达这次选路，不再附带 attempts。
 		attempts = nil
 	}
-	entry := buildAutoRouteLogWithExtras(c, &resultForLog, tracker.initialTrace, attempts, resolveErr, tracker.langfuseTraceURL, tracker.strategyTrace, shadow)
+	entry := buildAutoRouteLogWithExtras(c, &resultForLog, tracker.initialTrace, tracker.decisions, attempts, resolveErr, tracker.langfuseTraceURL, tracker.strategyTrace, shadow)
 	entry.RequestParams = tracker.requestParams
 	writer.enqueue(entry)
 }
@@ -363,7 +366,7 @@ func newAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, resolveE
 	if result != nil {
 		trace = result.Trace
 	}
-	entry := buildAutoRouteLogWithExtras(c, result, trace, nil, resolveErr, langfuseTraceURL, strategyTrace, nil)
+	entry := buildAutoRouteLogWithExtras(c, result, trace, nil, nil, resolveErr, langfuseTraceURL, strategyTrace, nil)
 	var body []byte
 	if sess := getAutoRouteSession(c); sess != nil && len(sess.originalBody) > 0 {
 		body = sess.originalBody
@@ -378,10 +381,10 @@ func newAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, resolveE
 }
 
 func buildAutoRouteLog(c *gin.Context, result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string) *model.AutoRouteLog {
-	return buildAutoRouteLogWithExtras(c, result, trace, attempts, resolveErr, langfuseTraceURL, nil, nil)
+	return buildAutoRouteLogWithExtras(c, result, trace, nil, attempts, resolveErr, langfuseTraceURL, nil, nil)
 }
 
-func buildAutoRouteLogWithExtras(c *gin.Context, result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) *model.AutoRouteLog {
+func buildAutoRouteLogWithExtras(c *gin.Context, result *autorouter.Result, trace *autorouter.Trace, decisions []autorouter.DecisionItem, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) *model.AutoRouteLog {
 	judgment := ""
 	if trace != nil {
 		judgment = trace.Judgment
@@ -396,7 +399,7 @@ func buildAutoRouteLogWithExtras(c *gin.Context, result *autorouter.Result, trac
 		Judgment:   judgment,
 		Source:     truncateStr(result.Source, 16),
 		Preference: truncateStr(result.Preference, 16),
-		Detail:     encodeAutoRouteDetailFull(result, trace, attempts, resolveErr, langfuseTraceURL, strategyTrace, shadow),
+		Detail:     encodeAutoRouteDetailFull(result, trace, decisions, attempts, resolveErr, langfuseTraceURL, strategyTrace, shadow),
 	}
 	if result.Decision != nil && result.Decision.TaskType != "" {
 		entry.TaskType = truncateStr(result.Decision.TaskType, 64)

@@ -16,7 +16,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/pkg/autorouter/modelrank"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -36,7 +35,6 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
-	service.RegisterSystemTaskHandler(autoRouterRankHandler{})
 	service.RegisterSystemTaskHandler(ssoUserSyncHandler{})
 	service.RegisterSystemTaskHandler(externalUsageSyncHandler{})
 	service.RegisterSystemTaskHandler(subscriptionUsageAlertHandler{})
@@ -140,84 +138,6 @@ func (externalUsageSyncHandler) Run(ctx context.Context, task *model.SystemTask,
 		status = model.SystemTaskStatusFailed
 	}
 	finishSystemTaskHandler(task, runnerID, status, result, err)
-}
-
-// autoRouterRankHandler regenerates the auto router's task → model lists from
-// public leaderboards. One node builds them under the task lease and writes
-// the options; the others pick them up through the option sync, so a new
-// ranking takes effect everywhere without a restart.
-type autoRouterRankHandler struct{}
-
-func (autoRouterRankHandler) Type() string { return model.SystemTaskTypeAutoRouterRank }
-
-func (autoRouterRankHandler) Enabled() bool {
-	setting := autorouter_setting.GetAutoRouterSetting()
-	return setting.Enabled && setting.RankRefreshEnabled && setting.Connections().RankKeysReady()
-}
-
-// Interval is the refresh period, or a short retry delay while the stored
-// ranking predates the current task types, so a new taxonomy gets its ranking
-// without waiting a whole period.
-func (autoRouterRankHandler) Interval() time.Duration {
-	setting := autorouter_setting.GetAutoRouterSetting()
-	if !setting.RankingCurrent() {
-		return autoRouterRankRetryInterval
-	}
-	return time.Duration(max(setting.RankRefreshIntervalHours, 1)) * time.Hour
-}
-
-const autoRouterRankRetryInterval = 10 * time.Minute
-
-func (autoRouterRankHandler) NewPayload() any { return nil }
-
-// Run leaves the current lists in place when any source fails, so a failed
-// refresh only delays the next ranking. rank_sources is written last and
-// marks a complete update.
-func (autoRouterRankHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	connections := autorouter_setting.GetAutoRouterSetting().Connections()
-	cfg := modelrank.DefaultConfig()
-	cfg.AAKey = connections.ArtificialAnalysisKey.Value
-	cfg.DAKey = connections.DesignArenaKey.Value
-	cfg.OpenRouterKey = connections.OpenRouterKey.Value
-	mapping, err := modelrank.Build(ctx, cfg)
-	if err != nil {
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
-		return
-	}
-	taskScores := make(map[string]map[string]float64, len(mapping.Evidence))
-	for taskType, entries := range mapping.Evidence {
-		taskScores[taskType] = make(map[string]float64, len(entries))
-		for _, entry := range entries {
-			taskScores[taskType][entry.Model] = entry.Score
-		}
-	}
-	options := []struct {
-		key   string
-		value any
-	}{
-		{"autorouter_setting.task_models", mapping.TaskModels},
-		{"autorouter_setting.task_scores", taskScores},
-		{"autorouter_setting.default_models", mapping.DefaultModels},
-		{"autorouter_setting.rank_sources", mapping.Sources},
-	}
-	for _, option := range options {
-		value, err := common.Marshal(option.value)
-		if err == nil {
-			err = model.UpdateOption(option.key, string(value))
-		}
-		if err != nil {
-			finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
-			return
-		}
-	}
-	summary := map[string]any{"rank_sources": mapping.Sources, "default_models": len(mapping.DefaultModels)}
-	if len(mapping.StaleMetrics) > 0 {
-		summary["stale_metrics"] = mapping.StaleMetrics
-	}
-	for profile, models := range mapping.TaskModels {
-		summary[profile] = map[string]any{"models": len(models), "top": models[:min(len(models), 3)]}
-	}
-	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
 }
 
 type channelModelRecoveryHandler struct{}

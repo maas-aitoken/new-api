@@ -2,6 +2,7 @@ package autorouter_setting
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
@@ -12,10 +13,6 @@ import (
 )
 
 const (
-	// StrategyBuiltin 是网关内置的默认 Auto 选路策略 ID。
-	StrategyBuiltin = "builtin"
-
-	StrategyTypeBuiltin    = "builtin"
 	StrategyTypeRemoteHTTP = "remote_http"
 
 	DefaultRemoteStrategyTimeoutMs = 1500
@@ -33,7 +30,7 @@ const (
 
 var validBucketingUnits = []string{BucketingUnitToken, BucketingUnitUser, BucketingUnitTokenSession}
 
-// StrategyConfig 定义一个可插拔 Auto 选路策略的静态注册项（不含明文密钥）。
+// StrategyConfig 定义一个可插拔外部 Auto 选路服务的静态注册项（不含明文密钥）。
 type StrategyConfig struct {
 	ID                   string   `json:"id"`
 	Type                 string   `json:"type"`
@@ -48,7 +45,6 @@ type StrategyConfig struct {
 	TailMessages         int      `json:"tail_messages,omitempty"`
 }
 
-// EffectiveTimeoutMs 返回策略单次调用的有效超时毫秒数。
 func (c StrategyConfig) EffectiveTimeoutMs() int {
 	if c.TimeoutMs < MinRemoteStrategyTimeoutMs || c.TimeoutMs > MaxRemoteStrategyTimeoutMs {
 		return DefaultRemoteStrategyTimeoutMs
@@ -56,7 +52,6 @@ func (c StrategyConfig) EffectiveTimeoutMs() int {
 	return c.TimeoutMs
 }
 
-// EffectiveMessagesWindow 返回归一化后的消息裁剪窗口规格。
 func (c StrategyConfig) EffectiveMessagesWindow() autorouter.MessageWindowSpec {
 	mode := c.MessagesMode
 	if mode != autorouter.MessagesModeWindow && mode != autorouter.MessagesModeFullSanitized {
@@ -94,10 +89,10 @@ type ExperimentConfig struct {
 
 // TrafficPolicy 控制 Auto 流量的策略选择、定向灰度、A/B 分桶、旁路暗跑与异常兜底。
 type TrafficPolicy struct {
-	// ActiveStrategy 是未命中白名单与实验桶时的主策略，空值默认为 "builtin"。
+	// ActiveStrategy 是未命中白名单与实验桶时的默认主策略；未显式填写且仅注册了策略时默认取第一条策略。
 	ActiveStrategy string `json:"active_strategy,omitempty"`
-	// FallbackStrategy 是远程策略超时、报错、弃权或返回非法候选时自动回退的兜底策略；
-	// 空值默认回退到 "builtin"，显式设为 "none" 表示禁用兜底直接报错。
+	// FallbackStrategy 是主策略超时、报错、弃权或返回非法候选时自动回退的稳定策略 ID；
+	// 空值或 "none" 表示禁用自动兜底直接报错。
 	FallbackStrategy string            `json:"fallback_strategy,omitempty"`
 	ShadowStrategy   string            `json:"shadow_strategy,omitempty"`
 	Allowlist        []AllowlistRule   `json:"allowlist,omitempty"`
@@ -106,25 +101,43 @@ type TrafficPolicy struct {
 
 const FallbackDisabled = "none"
 
-// BuiltinStrategyConfig 返回默认内置策略的等价描述。
-func BuiltinStrategyConfig() StrategyConfig {
-	return StrategyConfig{
-		ID:                   StrategyBuiltin,
-		Type:                 StrategyTypeBuiltin,
-		NeedSchedulerPreview: true,
-		RerouteOnRetry:       true,
-		MessagesMode:         autorouter.MessagesModeNone,
+// EffectiveActiveStrategy 返回当前默认生效的主策略 ID；若未显式填写但已注册策略则默认取首条策略。
+func (s *AutoRouterSetting) EffectiveActiveStrategy() string {
+	if s == nil {
+		return ""
 	}
+	if id := strings.TrimSpace(s.TrafficPolicy.ActiveStrategy); id != "" {
+		return id
+	}
+	if len(s.Strategies) > 0 {
+		return strings.TrimSpace(s.Strategies[0].ID)
+	}
+	return ""
 }
 
-// LookupStrategy 按 ID 查找已启用策略；"builtin" 始终内置可用。
+// Ready 报告网关是否已配置有效可调用的主选路策略。
+func (s *AutoRouterSetting) Ready() bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.LookupStrategy(s.EffectiveActiveStrategy())
+	return ok
+}
+
+// LookupStrategy 按 ID 查找已注册的外部选路策略。
 func (s *AutoRouterSetting) LookupStrategy(id string) (StrategyConfig, bool) {
+	if s == nil {
+		return StrategyConfig{}, false
+	}
 	id = strings.TrimSpace(id)
-	if id == "" || id == StrategyBuiltin {
-		return BuiltinStrategyConfig(), true
+	if id == "" || id == FallbackDisabled {
+		return StrategyConfig{}, false
 	}
 	for _, cfg := range s.Strategies {
-		if cfg.ID == id {
+		if strings.TrimSpace(cfg.ID) == id {
+			if cfg.Type == "" {
+				cfg.Type = StrategyTypeRemoteHTTP
+			}
 			return cfg, true
 		}
 	}
@@ -144,20 +157,60 @@ func (s *AutoRouterSetting) ResolveStrategyAPIKey(cfg StrategyConfig) string {
 	return ""
 }
 
-// CatalogToken 返回 GET /api/autorouter/catalog 期望的只读机器令牌。
-// 选项表 autorouter_setting.catalog_api_key 优先，依次回退 AUTOROUTER_CATALOG_TOKEN 与 AUTOROUTER_CATALOG_API_KEY。
-func (s *AutoRouterSetting) CatalogToken() Connection {
-	if s != nil {
-		if val := strings.TrimSpace(s.CatalogAPIKey); val != "" {
-			return Connection{Value: val, Source: SourceOption}
+// StrategyKeySources 返回各策略调用密钥的脱敏来源标记（"option" | "env" | ""），绝不返回密钥原文。
+func (s *AutoRouterSetting) StrategyKeySources() map[string]string {
+	sources := make(map[string]string)
+	if s == nil {
+		return sources
+	}
+	for _, cfg := range s.Strategies {
+		id := strings.TrimSpace(cfg.ID)
+		if id == "" {
+			continue
+		}
+		switch {
+		case strings.TrimSpace(s.StrategyAPIKey[id]) != "":
+			sources[id] = SourceOption
+		case strings.TrimSpace(cfg.APIKeyEnv) != "" && strings.TrimSpace(os.Getenv(strings.TrimSpace(cfg.APIKeyEnv))) != "":
+			sources[id] = SourceEnv
+		default:
+			sources[id] = ""
 		}
 	}
-	for _, envName := range []string{"AUTOROUTER_CATALOG_TOKEN", "AUTOROUTER_CATALOG_API_KEY"} {
-		if val := strings.TrimSpace(os.Getenv(envName)); val != "" {
-			return Connection{Value: val, Source: SourceEnv}
+	return sources
+}
+
+// MergeStrategyAPIKeys 将增量提交的策略密钥字典与现有库内密钥合并：
+// 非空值更新对应策略密钥，显式空串 "" 清除该策略已保存的密钥，未出现的策略保留原值。
+func (s *AutoRouterSetting) MergeStrategyAPIKeys(patchRaw string) (string, error) {
+	if err := validateStrategyAPIKeyMap(patchRaw); err != nil {
+		return "", err
+	}
+	var patch map[string]string
+	if !decodeJSON(patchRaw, &patch) {
+		return "", common.NewMessage("Must be a JSON object mapping strategy_id to api_key")
+	}
+	merged := make(map[string]string)
+	if s != nil && len(s.StrategyAPIKey) > 0 {
+		maps.Copy(merged, s.StrategyAPIKey)
+	}
+	for rawID, rawSecret := range patch {
+		id := strings.TrimSpace(rawID)
+		secret := strings.TrimSpace(rawSecret)
+		if id == "" {
+			continue
+		}
+		if secret == "" {
+			delete(merged, id)
+		} else {
+			merged[id] = secret
 		}
 	}
-	return Connection{}
+	encoded, err := common.Marshal(merged)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
 }
 
 func validateStrategiesOption(raw string) error {
@@ -165,7 +218,7 @@ func validateStrategiesOption(raw string) error {
 	if !decodeJSON(raw, &list) {
 		return common.NewMessage("Invalid auto router strategies configuration")
 	}
-	seen := map[string]bool{StrategyBuiltin: true}
+	seen := map[string]bool{}
 	for _, item := range list {
 		id := strings.TrimSpace(item.ID)
 		if id == "" || id == FallbackDisabled || seen[id] {
@@ -175,7 +228,7 @@ func validateStrategiesOption(raw string) error {
 			return err
 		}
 		seen[id] = true
-		if item.Type != StrategyTypeRemoteHTTP {
+		if item.Type != "" && item.Type != StrategyTypeRemoteHTTP {
 			return common.NewMessage("Custom strategy {{id}} must have type remote_http", map[string]any{"id": id})
 		}
 		if err := validateHTTPURL(item.Endpoint); err != nil {
@@ -215,6 +268,9 @@ func validateTrafficPolicyOption(raw string) error {
 		}
 		if allowNone && id == FallbackDisabled {
 			return nil
+		}
+		if !allowNone && id == FallbackDisabled {
+			return common.NewMessage("Invalid strategy id {{id}}", map[string]any{"id": id})
 		}
 		return plainText(id, 64)
 	}
@@ -287,6 +343,9 @@ func validateStrategyAPIKeyMap(raw string) error {
 		return common.NewMessage("Must be a JSON object mapping strategy_id to api_key")
 	}
 	for id, secret := range keys {
+		if strings.TrimSpace(id) == "" {
+			return common.NewMessage("Strategy id must not be empty")
+		}
 		if err := plainText(id, 64); err != nil {
 			return err
 		}

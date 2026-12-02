@@ -80,13 +80,14 @@ func encodeAutoRouteDetail(result *autorouter.Result, resolveErr error, langfuse
 }
 
 func encodeAutoRouteDetailWithAttempts(result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string) string {
-	return encodeAutoRouteDetailFull(result, trace, attempts, resolveErr, langfuseTraceURL, nil, nil)
+	return encodeAutoRouteDetailFull(result, trace, nil, attempts, resolveErr, langfuseTraceURL, nil, nil)
 }
 
-func encodeAutoRouteDetailFull(result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) string {
+func encodeAutoRouteDetailFull(result *autorouter.Result, trace *autorouter.Trace, decisions []autorouter.DecisionItem, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) string {
 	detail := autoRouteDetail{
 		Result:           result,
 		Trace:            trace,
+		Decisions:        decisions,
 		Attempts:         attempts,
 		StrategyTrace:    strategyTrace,
 		Shadow:           shadow,
@@ -211,6 +212,9 @@ func cloneAutoRouteDetail(detail autoRouteDetail) autoRouteDetail {
 			trace.Ladder[i].Skipped = slices.Clone(trace.Ladder[i].Skipped)
 		}
 		clone.Trace = &trace
+	}
+	if len(detail.Decisions) > 0 {
+		clone.Decisions = slices.Clone(detail.Decisions)
 	}
 	if len(detail.Attempts) > 0 {
 		attempts := slices.Clone(detail.Attempts)
@@ -653,6 +657,9 @@ func minimalAutoRouteDetail(detail autoRouteDetail) autoRouteDetail {
 		truncateAutoRouteField(&minimal.Result.Effort, "result.effort", 32, minimal.Truncated)
 		truncateAutoRouteField(&minimal.Result.ResolvedModel, "result.resolved_model", 128, minimal.Truncated)
 		truncateAutoRouteField(&minimal.Result.AppliedEffort, "result.applied_effort", 32, minimal.Truncated)
+	}
+	if len(detail.Decisions) > 0 {
+		minimal.Truncated.markField("decisions")
 	}
 	if len(detail.Attempts) > 0 {
 		keep := min(16, len(detail.Attempts))

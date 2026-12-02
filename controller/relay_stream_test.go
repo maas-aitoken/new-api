@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -61,11 +63,31 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 	previousGroups := ratio_setting.GroupRatio2JSONString()
 	autoSetting := autorouter_setting.GetAutoRouterSetting()
 	previousAutoSetting := *autoSetting
+	strategyModels := []string{"failed-model", "available-model", "last-model"}
+	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var routeReq autorouter.RouteRequest
+		_ = common.DecodeJson(r.Body, &routeReq)
+		ordered := slices.Clone(strategyModels)
+		if routeReq.Instruction.Text == "continue" && routeReq.SessionContext != nil && routeReq.SessionContext.LastTurn != nil && routeReq.SessionContext.LastTurn.Model != "" {
+			prev := routeReq.SessionContext.LastTurn.Model
+			ordered = append([]string{prev}, slices.DeleteFunc(ordered, func(m string) bool { return m == prev })...)
+		}
+		decisions := make([]autorouter.DecisionItem, 0, len(ordered))
+		for _, m := range ordered {
+			decisions = append(decisions, autorouter.DecisionItem{Model: m, EffortMode: autorouter.EffortModeKeepClient})
+		}
+		encoded, _ := common.Marshal(autorouter.RouteResponse{Decisions: decisions, TaskType: "code.build"})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(encoded)
+	}))
+	defer strategySrv.Close()
 	autoSetting.Enabled = true
-	autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
-	autoSetting.TaskModels = map[string][]string{}
-	autoSetting.TaskScores = map[string]map[string]float64{}
-	t.Setenv("JEV_ENDPOINT", "")
+	autoSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:       "test-strategy",
+		Type:     autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint: strategySrv.URL,
+	}}
+	autoSetting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "test-strategy"}
 	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/relay.db"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
@@ -167,7 +189,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 	response = httptest.NewRecorder()
 	request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"exhaust all models"}]}`))
 	request.Header.Set("Content-Type", "application/json")
-	autoSetting.DefaultModels = []string{"failed-model", "available-model"}
+	strategyModels = []string{"failed-model", "available-model"}
 	router.ServeHTTP(response, request)
 	require.Equal(t, http.StatusTooManyRequests, response.Code)
 	assert.Len(t, requests, 2, "the request ends after every eligible model has failed once")
@@ -183,7 +205,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 		response = httptest.NewRecorder()
 		request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"retry limit `+strconv.Itoa(tt.maxRetries)+`"}]}`))
 		request.Header.Set("Content-Type", "application/json")
-		autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
+		strategyModels = []string{"failed-model", "available-model", "last-model"}
 		autoSetting.MaxRetries = tt.maxRetries
 		router.ServeHTTP(response, request)
 		require.Equal(t, http.StatusTooManyRequests, response.Code, "max_retries=%d", tt.maxRetries)
@@ -195,7 +217,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 
 	t.Run("client cancellation stops subsequent auto retries", func(t *testing.T) {
 		requests = nil
-		autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
+		strategyModels = []string{"failed-model", "available-model", "last-model"}
 		autoSetting.MaxRetries = 5
 		requestContext, cancel := context.WithCancel(context.Background())
 		onRequest = func(model string) {
@@ -214,7 +236,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 	t.Run("already cancelled client starts no upstream attempt", func(t *testing.T) {
 		requests = nil
 		onRequest = nil
-		autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
+		strategyModels = []string{"failed-model", "available-model", "last-model"}
 		autoSetting.MaxRetries = 5
 		requestContext, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -245,7 +267,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 
 		requests = nil
 		onRequest = nil
-		autoSetting.DefaultModels = []string{"failed-model"}
+		strategyModels = []string{"failed-model"}
 		autoSetting.MaxRetries = 0
 		requestContext, cancel := context.WithCancel(context.Background())
 		onStream = cancel
@@ -279,21 +301,19 @@ func testRelayAutoRetryRefreshesModelScopedRequestState(t *testing.T) {
 	previousAutoSetting := *autoSetting
 	gateSetting := operation_setting.GetCapabilityGateSetting()
 	previousGateMode := gateSetting.Mode
-	autoSetting.Enabled = true
-	autoSetting.DefaultModels = []string{"auto-state-first", "auto-state-second", "auto-state-third"}
-	autoSetting.TaskModels = map[string][]string{"general.chat": {"auto-state-first", "auto-state-second", "auto-state-third"}}
-	autoSetting.TaskScores = map[string]map[string]float64{}
-	autoSetting.RankSources = map[string]string{"taxonomy_version": "3"}
-	autoSetting.JevEndpoint = ""
-	t.Setenv("JEV_ENDPOINT", "")
-	t.Setenv("JEV_MODEL", "")
-	t.Setenv("JEV_API_KEY", "")
-	jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"model":"jev","answers":{"task_type":{"choice":"general.chat","probabilities":{"general.chat":1}},"difficulty":{"probabilities":{"1":1}}}}`)
+		_, _ = io.WriteString(w, `{"decisions":[{"model":"auto-state-first","effort_mode":"set","effort":"medium"},{"model":"auto-state-second","effort_mode":"set","effort":"medium"},{"model":"auto-state-third","effort_mode":"set","effort":"medium"}],"task_type":"general.chat"}`)
 	}))
-	defer jev.Close()
-	autoSetting.JevEndpoint = jev.URL
+	defer strategySrv.Close()
+	autoSetting.Enabled = true
+	autoSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "test-strategy",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        strategySrv.URL,
+		CandidateModels: []string{"auto-state-first", "auto-state-second", "auto-state-third"},
+	}}
+	autoSetting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "test-strategy"}
 	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/relay.db"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
@@ -407,12 +427,19 @@ func testRelayAutoRetryReplacesCapabilityFilter(t *testing.T) {
 	previousAutoSetting := *autoSetting
 	gateSetting := operation_setting.GetCapabilityGateSetting()
 	previousGateMode := gateSetting.Mode
+	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"decisions":[{"model":"first","effort_mode":"keep_client"},{"model":"second","effort_mode":"keep_client"},{"model":"third","effort_mode":"keep_client"}]}`)
+	}))
+	defer strategySrv.Close()
 	autoSetting.Enabled = true
-	autoSetting.DefaultModels = []string{"first", "second", "third"}
-	autoSetting.TaskModels = map[string][]string{}
-	autoSetting.TaskScores = map[string]map[string]float64{}
-	autoSetting.RankSources = map[string]string{"taxonomy_version": "3"}
-	autoSetting.JevEndpoint = ""
+	autoSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "test-strategy",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        strategySrv.URL,
+		CandidateModels: []string{"first", "second", "third"},
+	}}
+	autoSetting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "test-strategy"}
 	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/relay.db"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()

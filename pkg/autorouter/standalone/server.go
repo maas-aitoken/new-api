@@ -19,8 +19,10 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
-	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 )
+
+func secondsDuration(sec int) time.Duration { return time.Duration(sec) * time.Second }
+func millisDuration(ms int) time.Duration   { return time.Duration(ms) * time.Millisecond }
 
 const (
 	defaultTopKDecisions    = 5
@@ -53,6 +55,7 @@ type Config struct {
 	UpgradeBenefit         float64
 	ContinuationTaskChange float64
 	PreferenceWeights      autorouter.PreferenceWeights
+	Ranking                *Ranking
 	TopK                   int
 
 	HTTPClient *http.Client
@@ -87,7 +90,11 @@ func (c *Config) normalize() {
 		c.ContinuationTaskChange = 0.5
 	}
 	if len(c.PreferenceWeights) == 0 {
-		c.PreferenceWeights = maps.Clone(autorouter_setting.DefaultPreferenceWeights)
+		c.PreferenceWeights = maps.Clone(DefaultPreferenceWeights)
+	}
+	if c.Ranking == nil {
+		shipped := ShippedRanking()
+		c.Ranking = &shipped
 	}
 	if c.TopK <= 0 {
 		c.TopK = defaultTopKDecisions
@@ -147,16 +154,9 @@ func NewService(cfg Config) *Service {
 		cfg:           cfg,
 		decisionCache: make(map[string]cachedDecisionEntry),
 	}
-	shipped := autorouter_setting.GetAutoRouterSetting().Ranking()
 	svc.catalog.Store(&autorouter.CatalogSnapshot{
 		Version: "bootstrap",
 		Models:  map[string]autorouter.CatalogModel{},
-		BuiltinRanking: &autorouter.CatalogRanking{
-			TaxonomyVersion: autorouter.TaxonomyVersion,
-			DefaultModels:   slices.Clone(shipped.DefaultModels),
-			TaskModels:      shipped.TaskModels,
-			TaskScores:      shipped.TaskScores,
-		},
 	})
 	return svc
 }
@@ -190,11 +190,6 @@ func (s *Service) SyncCatalogOnce(ctx context.Context) error {
 	var snap autorouter.CatalogSnapshot
 	if err := common.Unmarshal(body, &snap); err != nil {
 		return err
-	}
-	if snap.BuiltinRanking == nil {
-		if prev := s.catalog.Load(); prev != nil && prev.BuiltinRanking != nil {
-			snap.BuiltinRanking = prev.BuiltinRanking
-		}
 	}
 	s.catalog.Store(&snap)
 	return nil
@@ -561,23 +556,23 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	}
 }
 
-func (s *Service) buildPolicy(preference string, snap *autorouter.CatalogSnapshot) autorouter.Policy {
+func (s *Service) buildPolicy(preference string, _ *autorouter.CatalogSnapshot) autorouter.Policy {
 	pref := autorouter.PreferenceBalanced
 	if slices.Contains(autorouter.Preferences, preference) {
 		pref = preference
 	}
 	weights, ok := s.cfg.PreferenceWeights[pref]
 	if !ok {
-		weights = autorouter_setting.DefaultPreferenceWeights[pref]
+		weights = DefaultPreferenceWeights[pref]
 	}
 
 	var taskModels map[string][]string
 	var defaultModels []string
 	var taskScores map[string]map[string]float64
-	if snap != nil && snap.BuiltinRanking != nil {
-		taskModels = snap.BuiltinRanking.TaskModels
-		defaultModels = snap.BuiltinRanking.DefaultModels
-		taskScores = snap.BuiltinRanking.TaskScores
+	if s.cfg.Ranking != nil {
+		taskModels = s.cfg.Ranking.TaskModels
+		defaultModels = s.cfg.Ranking.DefaultModels
+		taskScores = s.cfg.Ranking.TaskScores
 	}
 	return autorouter.Policy{
 		TaskModels:             taskModels,

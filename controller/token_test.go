@@ -843,8 +843,12 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 	saved := *routerSetting
 	t.Cleanup(func() { *routerSetting = saved })
 	routerSetting.Enabled = true
-	routerSetting.TaskModels = map[string][]string{}
-	routerSetting.DefaultModels = []string{"ranked-model"}
+	routerSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "autorouter_v1",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        "http://127.0.0.1:8310/v1/route",
+		CandidateModels: []string{"ranked-model"},
+	}}
 
 	for _, tc := range []struct {
 		name     string

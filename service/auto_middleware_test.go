@@ -91,12 +91,13 @@ func snapshotAndRestoreAutoSetting(t *testing.T) *autorouter_setting.AutoRouterS
 func TestSelectAutoTrafficAssignmentAllowlistAndStableHash(t *testing.T) {
 	setting := snapshotAndRestoreAutoSetting(t)
 	setting.Strategies = []autorouter_setting.StrategyConfig{
+		{ID: "autorouter_v1", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9000"},
 		{ID: "algo_a", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9001"},
 		{ID: "algo_b", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9002"},
 		{ID: "shadow_x", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9003"},
 	}
 	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
-		ActiveStrategy: autorouter_setting.StrategyBuiltin,
+		ActiveStrategy: "autorouter_v1",
 		ShadowStrategy: "shadow_x",
 		Allowlist: []autorouter_setting.AllowlistRule{
 			{TokenIDs: []int{999}, StrategyID: "algo_b", Variant: "dogfood"},
@@ -106,7 +107,7 @@ func TestSelectAutoTrafficAssignmentAllowlistAndStableHash(t *testing.T) {
 			Salt: "s1",
 			Unit: autorouter_setting.BucketingUnitToken,
 			Buckets: []autorouter_setting.ExperimentBucket{
-				{Variant: "control", StrategyID: autorouter_setting.StrategyBuiltin, WeightBps: 5000},
+				{Variant: "control", StrategyID: "autorouter_v1", WeightBps: 5000},
 				{Variant: "treatment", StrategyID: "algo_a", WeightBps: 5000},
 			},
 		},
@@ -273,9 +274,6 @@ func TestPluggableRemoteStrategySessionKVCacheLedgerAndTopKRetry(t *testing.T) {
 func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	setting := snapshotAndRestoreAutoSetting(t)
 	setting.Enabled = true
-	setting.DefaultModels = []string{"safe-builtin"}
-	setting.TaskModels = map[string][]string{}
-	setting.TaskScores = map[string]map[string]float64{}
 	setting.RouteLogMode = autorouter_setting.RouteLogAll
 
 	// 1. 外部策略返回不在候选白名单内的越权模型 -> 宿主拦截并自动 Fallback 到 builtin
@@ -291,7 +289,13 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	}))
 	defer shadowSrv.Close()
 
-	// 2. 超时策略 -> 自动 Fallback 到 builtin
+	// 稳定兜底服务（例如独立部署的默认 autorouterd）
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"decisions":[{"model":"safe-builtin","effort_mode":"keep_client"}],"task_type":"general.chat"}`))
+	}))
+	defer fallbackSrv.Close()
+
+	// 2. 超时策略 -> 自动 Fallback 到稳定策略
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
@@ -301,6 +305,7 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	defer slowSrv.Close()
 
 	setting.Strategies = []autorouter_setting.StrategyConfig{
+		{ID: "safe_fallback", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: fallbackSrv.URL, TimeoutMs: 1000},
 		{ID: "rogue_algo", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: rogueSrv.URL, TimeoutMs: 1000},
 		{ID: "slow_algo", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: slowSrv.URL, TimeoutMs: 60},
 		{ID: "shadow_algo", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: shadowSrv.URL, TimeoutMs: 1000},
@@ -313,20 +318,21 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 
 	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
 		ActiveStrategy:   "rogue_algo",
-		FallbackStrategy: autorouter_setting.StrategyBuiltin,
+		FallbackStrategy: "safe_fallback",
 		ShadowStrategy:   "shadow_algo",
 	}
 	c1 := newAutoTestGinContext(t, "/v1/chat/completions", `{"model":"auto","messages":[{"role":"user","content":"hello"}]}`, 1, 201, "default")
 	res1, err := ResolveAutoModel(c1, candidates)
 	require.NoError(t, err)
 	assert.Equal(t, "safe-builtin", res1.ResolvedModel)
+	assert.Equal(t, "safe_fallback", res1.StrategyID)
 	assert.Equal(t, "rogue_algo", res1.FallbackFrom)
 	assert.Equal(t, "invalid_decision", res1.FallbackReason)
 	assert.Eventually(t, func() bool { return shadowCalled.Load() == 1 }, time.Second, 10*time.Millisecond)
 
 	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
 		ActiveStrategy:   "slow_algo",
-		FallbackStrategy: autorouter_setting.StrategyBuiltin,
+		FallbackStrategy: "safe_fallback",
 	}
 	c2 := newAutoTestGinContext(t, "/v1/chat/completions", `{"model":"auto","messages":[{"role":"user","content":"hello"}]}`, 1, 202, "default")
 	res2, err := ResolveAutoModel(c2, candidates)
@@ -353,16 +359,17 @@ func TestStandaloneServiceSyncsCatalogAndRoutesViaGatewayMiddleware(t *testing.T
 
 	setting.Enabled = true
 	setting.CatalogAPIKey = "cat-tok-xyz"
-	setting.RankSources = map[string]string{"taxonomy_version": autorouter.TaxonomyVersion}
-	setting.DefaultModels = []string{"coder-pro", "coder-lite"}
-	setting.TaskModels = map[string][]string{
-		"code.build": {"coder-pro", "coder-lite"},
-		"code":       {"coder-pro", "coder-lite"},
-	}
-	setting.TaskScores = map[string]map[string]float64{
-		"code.build": {"coder-pro": 0.92, "coder-lite": 0.80},
-		"code":       {"coder-pro": 0.92, "coder-lite": 0.80},
-		"general":    {"coder-pro": 0.92, "coder-lite": 0.80},
+	customRanking := &standalone.Ranking{
+		DefaultModels: []string{"coder-pro", "coder-lite"},
+		TaskModels: map[string][]string{
+			"code.build": {"coder-pro", "coder-lite"},
+			"code":       {"coder-pro", "coder-lite"},
+		},
+		TaskScores: map[string]map[string]float64{
+			"code.build": {"coder-pro": 0.92, "coder-lite": 0.80},
+			"code":       {"coder-pro": 0.92, "coder-lite": 0.80},
+			"general":    {"coder-pro": 0.92, "coder-lite": 0.80},
+		},
 	}
 
 	// 桩 JEV 服务：返回真实 JevResponse 结构（choice="code.build", 0-based difficulty rung "3" -> Difficulty=4 -> xhigh）
@@ -395,7 +402,7 @@ func TestStandaloneServiceSyncsCatalogAndRoutesViaGatewayMiddleware(t *testing.T
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		snap, err := BuildAutoRouterCatalogFromChannels(channels, true)
+		snap, err := BuildAutoRouterCatalogFromChannels(channels)
 		require.NoError(t, err)
 		raw, err := common.Marshal(snap)
 		require.NoError(t, err)
@@ -406,13 +413,14 @@ func TestStandaloneServiceSyncsCatalogAndRoutesViaGatewayMiddleware(t *testing.T
 	}))
 	defer catalogSrv.Close()
 
-	// 启动剥离后的独立 Auto 服务
+	// 启动剥离后的独立 Auto 服务（自带自定义榜单，只从网关拉取价格/倍率/性能目录）
 	standaloneSvc := standalone.NewService(standalone.Config{
 		GatewayBaseURL: catalogSrv.URL,
 		CatalogToken:   "cat-tok-xyz",
 		ServerAPIKey:   "route-rpc-secret",
 		JevEndpoint:    jevSrv.URL,
 		JevModel:       "jev-mock",
+		Ranking:        customRanking,
 	})
 	require.NoError(t, standaloneSvc.SyncCatalogOnce(context.Background()))
 	standaloneHTTPSrv := httptest.NewServer(standaloneSvc.Handler())

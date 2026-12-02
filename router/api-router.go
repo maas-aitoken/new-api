@@ -546,10 +546,6 @@ func SetApiRouter(router *gin.Engine) {
 		autoRouterRoute.Use(middleware.RootAuth())
 		{
 			autoRouterRoute.GET("/status", controller.GetAutoRouterStatus)
-			autoRouterRoute.GET("/ranking", controller.GetAutoRouterRanking)
-			autoRouterRoute.PUT("/ranking", controller.UpdateAutoRouterRanking)
-			autoRouterRoute.POST("/ranking/refresh", controller.RefreshAutoRouterRanking)
-			autoRouterRoute.POST("/ranking/restore", controller.RestoreAutoRouterRanking)
 		}
 
 		tvWatchRoute := apiRouter.Group("/tvwatch")
