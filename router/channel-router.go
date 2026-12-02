@@ -112,6 +112,7 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/resource_pools/alert", permission: authz.ResourcePoolRead, handler: controller.GetResourcePoolAlert},
 	{method: http.MethodPost, path: "/resource_pools/alert", permission: authz.ResourcePoolWrite, handler: controller.SaveResourcePoolAlert},
 	{method: http.MethodPost, path: "/resource_pools/alert/test", permission: authz.ResourcePoolWrite, handler: controller.TestResourcePoolAlert},
+	{method: http.MethodPost, path: "/resource_pools/alert/mute", permission: authz.ResourcePoolWrite, handler: controller.MuteResourcePoolAlert},
 	{method: http.MethodGet, path: "/resource_pools/capacity_pools", permission: authz.ResourcePoolRead, handler: controller.GetCapacityPools},
 	{method: http.MethodPost, path: "/resource_pools/capacity_pools", permission: authz.ResourcePoolWrite, handler: controller.SaveCapacityPool},
 	{method: http.MethodGet, path: "/resource_pools/capacity_pools/capacity", permission: authz.ResourcePoolRead, handler: controller.GetCapacityPoolCapacity},

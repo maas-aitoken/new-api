@@ -53,9 +53,12 @@ import { toIntlLocale } from '@/i18n/languages'
 
 import {
   getResourcePoolAlert,
+  getResourcePoolUsage,
+  muteResourcePoolAlert,
   saveResourcePoolAlert,
   testResourcePoolAlert,
   type ResourcePoolAlertConfig,
+  type ResourcePoolAlertMute,
 } from '../api'
 import {
   ALERT_PROVIDERS,
@@ -64,7 +67,7 @@ import {
   waterLevelAlertInputFromForm,
   type WaterLevelAlertFormValues,
 } from '../lib/water-level-alert-form'
-import { formatResetAt } from '../pool-metrics'
+import { accountGroup, formatResetAt, usageQueryKey } from '../pool-metrics'
 import { ProviderIcon } from '../pool-ui'
 import { PROVIDERS } from '../providers'
 
@@ -175,6 +178,7 @@ export function WaterLevelAlertDialog(props: {
   const loading = !props.config && !props.loadFailed
   const unavailable = !props.config
   const alerting = props.config?.alerting ?? []
+  const credits = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 })
 
   return (
     <Dialog
@@ -182,7 +186,7 @@ export function WaterLevelAlertDialog(props: {
       onOpenChange={(open) => !save.isPending && props.onOpenChange(open)}
       title={t('Water level alerts')}
       description={t(
-        'Checks the water level of every enabled provider once an hour and notifies a WeCom group when a target reaches its threshold, then once more when it drops back below.'
+        'Checks every enabled provider once an hour and notifies a WeCom group when a target crosses its threshold, then once more when it recovers.'
       )}
       contentClassName='sm:max-w-3xl'
       footer={
@@ -243,7 +247,7 @@ export function WaterLevelAlertDialog(props: {
                       <TableHead>{t('Provider')}</TableHead>
                       <TableHead>{t('Alert target')}</TableHead>
                       <TableHead className='text-right'>
-                        {t('Water level')}
+                        {t('Current value')}
                       </TableHead>
                       <TableHead>{t('Alerting since')}</TableHead>
                     </TableRow>
@@ -251,27 +255,48 @@ export function WaterLevelAlertDialog(props: {
                   <TableBody>
                     {alerting.map((target) => (
                       <TableRow
-                        key={`${target.provider}/${target.kind}/${target.name}`}
+                        key={`${target.provider}/${target.kind}/${target.source_id ?? target.name}/${target.group ?? ''}`}
                       >
                         <TableCell>
                           {providerMeta(target.provider)?.label ??
                             target.provider}
                         </TableCell>
                         <TableCell>
-                          {target.kind === 'pool' && t('Overall')}
-                          {target.kind !== 'pool' && (
+                          <span className='text-muted-foreground me-1.5 text-xs'>
+                            {t('Channel')}
+                          </span>
+                          {target.name || '-'}
+                          {target.kind === 'group' && (
                             <>
-                              <span className='text-muted-foreground me-1.5 text-xs'>
-                                {target.kind === 'group'
-                                  ? t('Group')
-                                  : t('Channel')}
+                              <span className='text-muted-foreground ms-3 me-1.5 text-xs'>
+                                {t('Group')}
                               </span>
-                              {target.name || t('Ungrouped')}
+                              {target.group || t('Ungrouped')}
                             </>
                           )}
                         </TableCell>
                         <TableCell className='text-right text-red-600 tabular-nums dark:text-red-400'>
-                          {target.level.toFixed(1)}%
+                          {target.kind === 'group' ? (
+                            <>
+                              {t('{{remaining}} left of {{total}}', {
+                                remaining: credits.format(
+                                  target.remaining ?? 0
+                                ),
+                                total: credits.format(target.total ?? 0),
+                              })}
+                              <div className='text-muted-foreground text-xs'>
+                                {t(
+                                  '{{accounts}} accounts, {{disabled}} disabled',
+                                  {
+                                    accounts: target.accounts ?? 0,
+                                    disabled: target.disabled ?? 0,
+                                  }
+                                )}
+                              </div>
+                            </>
+                          ) : (
+                            `${target.level.toFixed(1)}%`
+                          )}
                         </TableCell>
                         <TableCell className='text-muted-foreground tabular-nums'>
                           {formatResetAt(
@@ -284,7 +309,7 @@ export function WaterLevelAlertDialog(props: {
                   </TableBody>
                 </Table>
                 <p className='text-muted-foreground text-xs'>
-                  {t('Water levels are as of the last hourly check.')}
+                  {t('Values are as of the last hourly check.')}
                 </p>
               </div>
             )}
@@ -316,7 +341,7 @@ export function WaterLevelAlertDialog(props: {
               <div className='text-sm font-medium'>{t('Thresholds')}</div>
               <p className='text-muted-foreground text-xs'>
                 {t(
-                  'Claude is checked as a whole and per group by used quota. GPT, Gemini and Grok are checked per channel by the average 7-day window usage of live accounts.'
+                  'Claude is checked per group of every channel and alerts when the remaining credits drop below the threshold; a disabled account counts as fully used. GPT, Gemini and Grok are checked per channel and alert when the average 7-day window usage of live accounts reaches the threshold (%).'
                 )}
               </p>
               <Table>
@@ -324,13 +349,17 @@ export function WaterLevelAlertDialog(props: {
                   <TableRow>
                     <TableHead>{t('Provider')}</TableHead>
                     <TableHead>{t('Enabled')}</TableHead>
-                    <TableHead>{t('Threshold (%)')}</TableHead>
+                    <TableHead>{t('Threshold')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {ALERT_PROVIDERS.map((provider) => {
                     const meta = providerMeta(provider)
                     const label = meta?.label ?? provider
+                    const remaining = provider === 'claude'
+                    const thresholdLabel = remaining
+                      ? t('Remaining credits below')
+                      : t('Threshold (%)')
                     return (
                       <TableRow key={provider}>
                         <TableCell>
@@ -358,19 +387,24 @@ export function WaterLevelAlertDialog(props: {
                             name={`rules.${provider}.threshold`}
                             render={({ field }) => (
                               <FormItem>
-                                <FormControl>
-                                  <Input
-                                    type='number'
-                                    inputMode='decimal'
-                                    min={0}
-                                    max={100}
-                                    step='any'
-                                    className='h-8 w-28'
-                                    aria-label={`${label} ${t('Threshold (%)')}`}
-                                    {...field}
-                                    value={String(field.value ?? '')}
-                                  />
-                                </FormControl>
+                                <div className='flex items-center gap-2'>
+                                  <FormControl>
+                                    <Input
+                                      type='number'
+                                      inputMode='decimal'
+                                      min={0}
+                                      max={remaining ? undefined : 100}
+                                      step='any'
+                                      className='h-8 w-28'
+                                      aria-label={`${label} ${thresholdLabel}`}
+                                      {...field}
+                                      value={String(field.value ?? '')}
+                                    />
+                                  </FormControl>
+                                  <span className='text-muted-foreground text-xs'>
+                                    {remaining ? t('Credits') : '%'}
+                                  </span>
+                                </div>
                                 <FormMessage />
                               </FormItem>
                             )}
@@ -381,29 +415,11 @@ export function WaterLevelAlertDialog(props: {
                   })}
                 </TableBody>
               </Table>
-              <FormField
-                control={form.control}
-                name='claude_source_enabled'
-                render={({ field }) => (
-                  <FormItem className='flex items-start gap-3 pt-1'>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <div className='space-y-1'>
-                      <FormLabel>{t('Monitor Claude channels')}</FormLabel>
-                      <FormDescription>
-                        {t(
-                          'Also checks every Claude channel on its own, with the Claude threshold. Off by default, so Claude is only checked as a whole and per group.'
-                        )}
-                      </FormDescription>
-                    </div>
-                  </FormItem>
-                )}
-              />
             </div>
+
+            {props.config && (
+              <ClaudeGroupNotifications config={props.config} locale={locale} />
+            )}
 
             <div className='space-y-3'>
               <div className='text-sm font-medium'>
@@ -505,5 +521,170 @@ export function WaterLevelAlertDialog(props: {
         </Form>
       )}
     </Dialog>
+  )
+}
+
+type ClaudeGroupRow = {
+  source_id: number
+  channel: string
+  group: string
+  accounts: number
+  muted: boolean
+}
+
+/**
+ * 每个 Claude 渠道下每个分组的通知开关，切换后立即生效，不跟随表单保存。
+ * 分组取自最近一次轮询；已关闭但轮询里已不存在的分组也列出来，方便恢复。
+ */
+function ClaudeGroupNotifications(props: {
+  config: ResourcePoolAlertConfig
+  locale: string | undefined
+}) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const usage = useQuery({
+    queryKey: usageQueryKey('claude'),
+    queryFn: () => getResourcePoolUsage('claude'),
+    staleTime: 30_000,
+    retry: false,
+    meta: { errorToast: false },
+  })
+  const toggle = useMutation({
+    mutationFn: (input: { target: ResourcePoolAlertMute; muted: boolean }) =>
+      muteResourcePoolAlert(input.target, input.muted),
+    onSuccess: (config, input) => {
+      queryClient.setQueryData(alertQueryKey, config)
+      toast.success(
+        input.muted
+          ? t('Notifications turned off for this group')
+          : t('Notifications turned on for this group')
+      )
+    },
+  })
+
+  const muted = props.config.muted ?? []
+  const rowKey = (sourceId: number, group: string) => `${sourceId}/${group}`
+  const rows = new Map<string, ClaudeGroupRow>()
+  for (const account of usage.data?.accounts ?? []) {
+    const group = accountGroup(account).trim()
+    const key = rowKey(account.source_id, group)
+    const row = rows.get(key)
+    if (row) {
+      row.accounts++
+      continue
+    }
+    rows.set(key, {
+      source_id: account.source_id,
+      channel: account.source_name || account.source_endpoint,
+      group,
+      accounts: 1,
+      muted: false,
+    })
+  }
+  for (const item of muted) {
+    const key = rowKey(item.source_id, item.group)
+    const row = rows.get(key)
+    if (row) {
+      row.muted = true
+      continue
+    }
+    rows.set(key, {
+      source_id: item.source_id,
+      channel: `#${item.source_id}`,
+      group: item.group,
+      accounts: 0,
+      muted: true,
+    })
+  }
+  const list = [...rows.values()].sort(
+    (a, b) =>
+      a.channel.localeCompare(b.channel, props.locale) ||
+      a.group.localeCompare(b.group, props.locale)
+  )
+  const pending = toggle.isPending ? toggle.variables?.target : undefined
+
+  return (
+    <div className='space-y-2'>
+      <div className='flex items-center gap-2 text-sm font-medium'>
+        {t('Claude group notifications')}
+        {muted.length > 0 && (
+          <Badge variant='secondary'>
+            {t('{{count}} muted', { count: muted.length })}
+          </Badge>
+        )}
+      </div>
+      <p className='text-muted-foreground text-xs'>
+        {t(
+          'Turn off a group to stop checking it and drop its current alert without a recovery notice. Takes effect at once, without saving.'
+        )}
+      </p>
+      {usage.isPending && !list.length ? (
+        <Skeleton className='h-16 w-full' />
+      ) : (
+        <div className='max-h-64 overflow-y-auto rounded-md border'>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t('Channel')}</TableHead>
+                <TableHead>{t('Group')}</TableHead>
+                <TableHead className='text-right'>{t('Accounts')}</TableHead>
+                <TableHead className='w-24'>{t('Notify')}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {list.map((row) => {
+                const label = `${row.channel} ${row.group || t('Ungrouped')} ${t('Notify')}`
+                return (
+                  <TableRow key={rowKey(row.source_id, row.group)}>
+                    <TableCell>{row.channel}</TableCell>
+                    <TableCell>
+                      {row.group || (
+                        <span className='text-muted-foreground'>
+                          {t('Ungrouped')}
+                        </span>
+                      )}
+                    </TableCell>
+                    <TableCell className='text-right tabular-nums'>
+                      {row.accounts || '-'}
+                    </TableCell>
+                    <TableCell>
+                      <Switch
+                        aria-label={label}
+                        checked={!row.muted}
+                        disabled={
+                          pending?.source_id === row.source_id &&
+                          pending.group === row.group
+                        }
+                        onCheckedChange={(checked) =>
+                          toggle.mutate({
+                            target: {
+                              source_id: row.source_id,
+                              group: row.group,
+                            },
+                            muted: !checked,
+                          })
+                        }
+                      />
+                    </TableCell>
+                  </TableRow>
+                )
+              })}
+              {!list.length && (
+                <TableRow>
+                  <TableCell
+                    colSpan={4}
+                    className='text-muted-foreground h-16 text-center'
+                  >
+                    {usage.isError
+                      ? t('Failed to load Claude groups')
+                      : t('No Claude groups yet')}
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+    </div>
   )
 }
