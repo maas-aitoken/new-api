@@ -268,6 +268,40 @@ type CatalogPerfSummary struct {
 	SuccessRate  float64 `json:"success_rate"`
 }
 
+// Protocol 是入站请求的对话协议标识。
+type Protocol string
+
+const (
+	ProtocolChat      Protocol = "chat"
+	ProtocolResponses Protocol = "responses"
+	ProtocolAnthropic Protocol = "anthropic"
+)
+
+// SanitizedMessage 是剥离内联大体积媒体（base64 图片/音频/文件）后的轻量对话消息。
+// Role 取值包括 system / developer / user / assistant / tool / omitted（窗口裁剪占位）。
+type SanitizedMessage struct {
+	Role         string          `json:"role"`
+	Parts        []SanitizedPart `json:"parts,omitempty"`
+	OmittedCount int             `json:"omitted_count,omitempty"`
+}
+
+// SanitizedPart 表示消息中的一个轻量内容块。
+type SanitizedPart struct {
+	Type        string `json:"type"` // "text" | "tool_use" | "tool_result" | "thinking" | "media_ref"
+	Text        string `json:"text,omitempty"`
+	ToolName    string `json:"tool_name,omitempty"`
+	MediaKind   string `json:"media_kind,omitempty"` // "image" | "audio" | "video" | "file"
+	Mime        string `json:"mime,omitempty"`
+	ApproxBytes int    `json:"approx_bytes,omitempty"`
+	Signed      bool   `json:"signed,omitempty"`
+}
+
+// MetricSample 是模型近 5 分钟的成败计数快照。
+type MetricSample struct {
+	Successes int64 `json:"successes"`
+	Failures  int64 `json:"failures"`
+}
+
 // CatalogModel 汇总一个基础模型的分词家族、定价、容量上限、渠道分布与运行时指标。
 type CatalogModel struct {
 	TokenizerFamily string              `json:"tokenizer_family"`

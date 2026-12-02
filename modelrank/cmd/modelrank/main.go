@@ -17,8 +17,8 @@ import (
 	"os"
 	"slices"
 
-	"autorouterd/modelrank"
 	"autorouterd/internal/jsonx"
+	"autorouterd/modelrank"
 )
 
 func main() {

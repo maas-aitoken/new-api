@@ -323,7 +323,9 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 		sample := samples[candidate.Model]
 		candidate.Samples = sample.Successes + sample.Failures
 		if cost, found := estimated[candidate.Model]; found && cost.CapacityKnown {
-			candidate.Capacity = clampCapacity(cost.Capacity)
+			if !math.IsNaN(cost.Capacity) && !math.IsInf(cost.Capacity, 0) {
+				candidate.Capacity = min(max(cost.Capacity, 0), 1)
+			}
 		}
 		// Four prior successes keep a new model competitive without overwhelming
 		// measured failure once enough outcomes have accumulated.

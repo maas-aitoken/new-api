@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -199,17 +198,6 @@ func TestPickModelsScoresAllDimensionsAndSamples(t *testing.T) {
 	assert.Equal(t, int64(100), busy.Samples)
 	assert.InDelta(t, 0.8439784598, idle.Utility, 1e-9)
 	assert.InDelta(t, 0.5108412610, busy.Utility, 1e-9)
-}
-
-func TestAggregateCapacityUsesWeightedLimitsAndBottleneck(t *testing.T) {
-	capacity := AggregateCapacity([]CapacitySample{
-		{Share: 0.75, RPMLimit: 100, RPMUsed: 25, TPMLimit: 1000, TPMUsed: 100, ConcurrencyLimit: 10, ConcurrencyUsed: 2},
-		{Share: 0.25, RPMLimit: 20, RPMUsed: 10, TPMLimit: 200, TPMUsed: 100, ConcurrencyLimit: 4, ConcurrencyUsed: 4},
-	})
-	assert.InDelta(t, 6.0/8.5, capacity, 1e-9)
-
-	assert.Equal(t, 1.0, AggregateCapacity([]CapacitySample{{Share: 1, RPMUsed: 100}}))
-	assert.Equal(t, 0.0, AggregateCapacity([]CapacitySample{{Share: 1, Exhausted: true}}))
 }
 
 func TestPickModelsNormalizesFourDimensionWeights(t *testing.T) {
@@ -873,15 +861,4 @@ func TestResolveVariant(t *testing.T) {
 			assert.Equal(t, tt.wantOK, ok)
 		})
 	}
-}
-
-func TestMemoryMetricsWindow(t *testing.T) {
-	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
-	metrics := NewMemoryMetricsClock(5*time.Minute, func() time.Time { return now })
-	metrics.Finish("a", true)
-	now = now.Add(2 * time.Minute)
-	metrics.Finish("a", false)
-	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1}}, metrics.Snapshot([]string{"a", "b"}))
-	now = now.Add(5 * time.Minute)
-	assert.Empty(t, metrics.Snapshot([]string{"a"}))
 }
