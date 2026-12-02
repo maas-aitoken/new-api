@@ -69,6 +69,7 @@
     "Credits": "Credits",
     "Last refresh": "Last refresh",
     "Upstream refused before any output": "Upstream refused before any output",
+    "Upstream rejected the auto-selected model; trying another model": "Upstream rejected the auto-selected model; trying another model",
     "Upstream refused; this answer was not sent to the client": "Upstream refused; this answer was not sent to the client",
     "Upstream refused; this answer was not sent to the client: {{text}}": "Upstream refused; this answer was not sent to the client: {{text}}",
     "When the upstream refuses before any output reaches the client, that attempt is billed as usual but its answer is not sent, and the request is retried. Applies to chat, Responses, Claude and Gemini text requests.": "When the upstream refuses before any output reaches the client, that attempt is billed as usual but its answer is not sent, and the request is retried. Applies to chat, Responses, Claude and Gemini text requests.",
