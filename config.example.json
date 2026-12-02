@@ -1,0 +1,24 @@
+{
+  "listen": ":8310",
+  "gateway_base_url": "http://127.0.0.1:3000",
+  "catalog_token": "",
+  "catalog_interval_seconds": 15,
+  "server_api_key": "",
+  "jev_endpoint": "",
+  "jev_model": "typesafe/jev-1.13",
+  "jev_api_key": "",
+  "jev_timeout_ms": 4000,
+  "max_runes": 2000,
+  "previous_max_runes": 500,
+  "cache_ttl_seconds": 7200,
+  "difficulty_efforts": ["low", "medium", "high", "xhigh"],
+  "default_effort": "medium",
+  "upgrade_benefit": 0.5,
+  "continuation_task_change": 0.5,
+  "top_k": 5,
+  "preference_weights": {
+    "capability": { "quality": 0.6, "cost": 0.0, "capacity": 0.2, "success": 0.2, "temperature": 0.12 },
+    "balanced":   { "quality": 0.4, "cost": 0.2, "capacity": 0.2, "success": 0.2, "temperature": 0.12 },
+    "cost":       { "quality": 0.2, "cost": 0.4, "capacity": 0.2, "success": 0.2, "temperature": 0.12 }
+  }
+}

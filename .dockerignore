@@ -1,0 +1,6 @@
+.git
+.gitignore
+*.jsonl
+*.md
+modelrank
+jevexp
