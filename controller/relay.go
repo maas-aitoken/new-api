@@ -437,7 +437,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerInputTokens),
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
-		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, newAPIError))
+		finishIn := finishInputFor(c, relayInfo, newAPIError)
+		attemptSummary := attempt.Summary(finishIn.RelayFirstResponseTime)
+		outcome := attempt.Finish(c, finishIn)
 		if autoModel != "" {
 			switch outcome {
 			case attemptlog.OutcomeClientCancelled, attemptlog.OutcomeInvalidRequest,
@@ -452,6 +454,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if retryParam.GetRetry() > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
+			service.RecordAutoSessionSuccess(c, attemptSummary, retryParam.GetRetry())
 			if outcome != attemptlog.OutcomeClientCancelled {
 				service.ResetChannelModelFailureConsecutive(channel.Id, relayInfo.OriginModelName)
 			}
@@ -476,6 +479,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		service.RecordAutoAttemptFailure(c, attemptSummary, newAPIError)
 		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 

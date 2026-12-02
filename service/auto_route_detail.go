@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"maps"
 	"math"
 	"slices"
@@ -79,7 +80,18 @@ func encodeAutoRouteDetail(result *autorouter.Result, resolveErr error, langfuse
 }
 
 func encodeAutoRouteDetailWithAttempts(result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string) string {
-	detail := autoRouteDetail{Result: result, Trace: trace, Attempts: attempts, LangfuseTraceURL: langfuseTraceURL}
+	return encodeAutoRouteDetailFull(result, trace, attempts, resolveErr, langfuseTraceURL, nil, nil)
+}
+
+func encodeAutoRouteDetailFull(result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) string {
+	detail := autoRouteDetail{
+		Result:           result,
+		Trace:            trace,
+		Attempts:         attempts,
+		StrategyTrace:    strategyTrace,
+		Shadow:           shadow,
+		LangfuseTraceURL: langfuseTraceURL,
+	}
 	if resolveErr != nil {
 		detail.Error = resolveErr.Error()
 	}
@@ -93,6 +105,15 @@ func encodeAutoRouteDetailWithAttempts(result *autorouter.Result, trace *autorou
 
 	working := cloneAutoRouteDetail(detail)
 	working.Truncated = &autoRouteTruncation{}
+	// 超出 32KB 时优先去掉外部策略附带的自由诊断 JSON，尽量保留标准候选与重试轨迹。
+	if len(working.StrategyTrace) > 0 {
+		working.StrategyTrace = nil
+		working.Truncated.markField("strategy_trace")
+	}
+	if working.Shadow != nil && len(working.Shadow.StrategyTrace) > 0 {
+		working.Shadow.StrategyTrace = nil
+		working.Truncated.markField("shadow.strategy_trace")
+	}
 	var fullBand []autorouter.Candidate
 	if working.Result != nil && working.Result.Pick != nil {
 		fullBand = slices.Clone(working.Result.Pick.Band)
@@ -202,6 +223,16 @@ func cloneAutoRouteDetail(detail autoRouteDetail) autoRouteDetail {
 			}
 		}
 		clone.Attempts = attempts
+	}
+	if len(detail.StrategyTrace) > 0 {
+		clone.StrategyTrace = append(json.RawMessage(nil), detail.StrategyTrace...)
+	}
+	if detail.Shadow != nil {
+		sh := *detail.Shadow
+		if len(detail.Shadow.StrategyTrace) > 0 {
+			sh.StrategyTrace = append(json.RawMessage(nil), detail.Shadow.StrategyTrace...)
+		}
+		clone.Shadow = &sh
 	}
 	return clone
 }

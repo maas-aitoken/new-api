@@ -25,6 +25,9 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 	if len(failed) == 0 {
 		return nil, false
 	}
+	if sess := getAutoRouteSession(c); sess != nil && sess.effectiveStrategyID != "" && sess.effectiveStrategyID != autorouter_setting.StrategyBuiltin {
+		return sess.resolveRemoteRetry(c, candidates, failed)
+	}
 	available := func(name string) bool { return candidates.Serves(name, false) }
 	overridable := func(name string) bool { return candidates.Serves(name, true) }
 	// Policy shares its ranking slices with the global setting, so filter copies.
@@ -67,6 +70,11 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 		result.Source = initial.Source
 		result.Preference = initial.Preference
 		result.Jev = initial.Jev
+		result.StrategyID = initial.StrategyID
+		result.ExperimentID = initial.ExperimentID
+		result.Variant = initial.Variant
+		result.FallbackFrom = initial.FallbackFrom
+		result.FallbackReason = initial.FallbackReason
 	}
 	if effortInBody {
 		result.EffortAction = autorouter.EffortKeep
@@ -75,6 +83,9 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 			result.AppliedEffort, result.EffortAction = support.Clamp(route.Effort)
 			CapabilityGateFromContext(c).OverrideReasoning(result.EffortAction, result.AppliedEffort)
 		}
+		setAutoAppliedEffort(c, result.EffortAction, result.AppliedEffort)
+	} else {
+		setAutoAppliedEffort(c, "", "")
 	}
 	AppendAutoRouteRetryAttempt(c, result, retryTrace.Ladder)
 	c.Set(ginKeyAutoRouterResult, result)
@@ -85,6 +96,9 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 // route that actually answered. Cache failures remain best-effort after success.
 func RememberAutoRetrySuccess(c *gin.Context) {
 	if !common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
+		return
+	}
+	if sess := getAutoRouteSession(c); sess != nil && sess.effectiveStrategyID != "" && sess.effectiveStrategyID != autorouter_setting.StrategyBuiltin {
 		return
 	}
 	result := GetAutoRouterResult(c)

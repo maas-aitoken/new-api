@@ -191,6 +191,10 @@ type AutoCandidates struct {
 	// 预览的结果，见 autorouter.Candidates.Costs。为 nil 时只比较用户价。
 	Costs   func(names []string, effort string, ignoreClientReasoning bool) (map[string]autorouter.Cost, *autorouter.PreviewOutcome)
 	Metrics func(models []string) map[string]autorouter.MetricSample
+	// AllModels 返回当前令牌与分组范围内的候选基础模型全集（供未配置固定候选池的远程策略发现候选）。
+	AllModels func() []string
+	// GroupRatio 返回候选模型在首次命中分组下的用户分组倍率。
+	GroupRatio func(name string) float64
 }
 
 // rememberAutoRoute records the route the next instruction and its sub-agents inherit.
@@ -225,9 +229,33 @@ func rememberAutoRoute(c *gin.Context, instruction autorouter.Instruction, resul
 // 模型声明了推理维度且裸模型名可用时，档位按声明收敛后写进请求体（result 里记着
 // 写什么，由分发中间件落到请求体）；否则沿用旧办法，把档位拼在模型名后缀上。
 func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Result, error) {
+	if usesPluggableGovernance(autorouter_setting.GetAutoRouterSetting()) {
+		return executePluggableAutoModel(c, candidates)
+	}
+	return resolveBuiltinAutoModel(c, candidates, AutoTrafficAssignment{}, "", "", nil)
+}
+
+func resolveBuiltinAutoModel(
+	c *gin.Context,
+	candidates AutoCandidates,
+	assign AutoTrafficAssignment,
+	fallbackFrom string,
+	fallbackReason string,
+	extraMeta map[string]string,
+) (*autorouter.Result, error) {
 	setting := autorouter_setting.GetAutoRouterSetting()
 	policy := setting.Policy(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference))
-	result := &autorouter.Result{Source: autorouter.SourceDefault, Preference: policy.Preference}
+	result := &autorouter.Result{
+		Source:         autorouter.SourceDefault,
+		Preference:     policy.Preference,
+		ExperimentID:   assign.ExperimentID,
+		Variant:        assign.Variant,
+		FallbackFrom:   fallbackFrom,
+		FallbackReason: fallbackReason,
+	}
+	if assign.ExperimentID != "" || fallbackFrom != "" || assign.ShadowStrategyID != "" || assign.AssignmentSource == "allowlist" {
+		result.StrategyID = autorouter_setting.StrategyBuiltin
+	}
 	available := func(name string) bool { return candidates.Serves(name, false) }
 	overridable := func(name string) bool { return candidates.Serves(name, true) }
 	routing := autorouter.Candidates{
@@ -445,6 +473,7 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 				gate.OverrideReasoning(result.EffortAction, result.AppliedEffort)
 			}
 		}
+		setAutoAppliedEffort(c, result.EffortAction, result.AppliedEffort)
 	}
 	if !ok {
 		route.Err = errors.New("auto router found no available model for this token and group")
@@ -469,11 +498,14 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 	}
 	otelRuntime.FinishObservation(routeSpan, route)
 	langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
+	if sess := getAutoRouteSession(c); sess != nil && extraMeta == nil {
+		extraMeta = sess.logMeta()
+	}
 	if !ok {
-		recordAutoRoute(c, result, route.Err, langfuseURL)
+		recordAutoRouteWithMeta(c, result, route.Err, langfuseURL, extraMeta, nil)
 		return result, route.Err
 	}
-	BeginAutoRouteLog(c, result, langfuseURL)
+	beginAutoRouteLogWithMeta(c, result, langfuseURL, extraMeta, nil)
 	c.Set(ginKeyAutoRouterResult, result)
 	common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
 	return result, nil

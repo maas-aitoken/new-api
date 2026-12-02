@@ -47,6 +47,29 @@ func RoutingInputTokens(c *gin.Context, modelName string) int64 {
 	return routingInputEstimatorOf(c).tokens(modelName)
 }
 
+// RoutingInputTokensByFamily 一次性计算当前请求在五个分词器家族下的输入 token 估算值，
+// 供 V2.1 选路请求顶层传递，避免对几十个候选模型重复传输。
+func RoutingInputTokensByFamily(c *gin.Context) map[string]int64 {
+	e := routingInputEstimatorOf(c)
+	if e == nil || !e.load() {
+		return nil
+	}
+	representatives := map[tokenkit.Family]string{
+		tokenkit.FamilyOpenAI:   "gpt-5",
+		tokenkit.FamilyClaude:   "claude-sonnet-4-6",
+		tokenkit.FamilyClaude47: "claude-opus-4-7",
+		tokenkit.FamilyGemini:   "gemini-2.5-pro",
+		tokenkit.FamilyUnknown:  "deepseek-v3",
+	}
+	result := make(map[string]int64, len(representatives))
+	for family, repModel := range representatives {
+		if n := e.tokens(repModel); n > 0 {
+			result[string(family)] = n
+		}
+	}
+	return result
+}
+
 func (e *routingInputEstimator) tokens(modelName string) int64 {
 	if e == nil || !e.load() {
 		return 0

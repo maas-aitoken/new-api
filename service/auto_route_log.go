@@ -1,10 +1,12 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -53,10 +55,38 @@ type autoRouteTracker struct {
 	basePick         *autorouter.Pick
 	requestParams    string
 	langfuseTraceURL string
+	strategyTrace    json.RawMessage
+	shadowMu         sync.Mutex
+	shadow           *AutoShadowSummary
 	attempts         []AutoRouteAttempt
 	finalResult      *autorouter.Result
 	finalErr         error
 	recorded         bool
+}
+
+func (t *autoRouteTracker) setShadowSummary(summary *AutoShadowSummary) {
+	if t == nil || summary == nil {
+		return
+	}
+	t.shadowMu.Lock()
+	t.shadow = summary
+	t.shadowMu.Unlock()
+}
+
+func (t *autoRouteTracker) getShadowSummary() *AutoShadowSummary {
+	if t == nil {
+		return nil
+	}
+	t.shadowMu.Lock()
+	defer t.shadowMu.Unlock()
+	if t.shadow == nil {
+		return nil
+	}
+	copied := *t.shadow
+	if len(t.shadow.StrategyTrace) > 0 {
+		copied.StrategyTrace = append(json.RawMessage(nil), t.shadow.StrategyTrace...)
+	}
+	return &copied
 }
 
 // autoRouteDetail 是选路日志里完整的选路过程。Result 与消费日志 admin_info.auto_router
@@ -65,6 +95,8 @@ type autoRouteDetail struct {
 	Result           *autorouter.Result   `json:"result,omitempty"`
 	Trace            *autorouter.Trace    `json:"trace,omitempty"`
 	Attempts         []AutoRouteAttempt   `json:"attempts,omitempty"`
+	StrategyTrace    json.RawMessage      `json:"strategy_trace,omitempty"`
+	Shadow           *AutoShadowSummary   `json:"shadow,omitempty"`
 	Error            string               `json:"error,omitempty"`
 	Truncated        *autoRouteTruncation `json:"truncated,omitempty"`
 	LangfuseTraceURL string               `json:"langfuse_trace_url,omitempty"`
@@ -107,6 +139,10 @@ func newAutoRouteAttempt(retryIndex int, result *autorouter.Result, ladder []aut
 
 // BeginAutoRouteLog 在初次选出可用模型后初始化请求级选路追踪器，等真实请求收尾时再一次性落库。
 func BeginAutoRouteLog(c *gin.Context, result *autorouter.Result, langfuseTraceURL string) {
+	beginAutoRouteLogWithMeta(c, result, langfuseTraceURL, nil, nil)
+}
+
+func beginAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, langfuseTraceURL string, extraMeta map[string]string, strategyTrace json.RawMessage) {
 	if c == nil || result == nil || autoRouteLogs.Load() == nil || autorouter_setting.GetAutoRouterSetting().RouteLogMode == autorouter_setting.RouteLogOff {
 		return
 	}
@@ -115,14 +151,19 @@ func BeginAutoRouteLog(c *gin.Context, result *autorouter.Result, langfuseTraceU
 		initialTrace:     result.Trace,
 		basePick:         result.Pick,
 		langfuseTraceURL: langfuseTraceURL,
+		strategyTrace:    strategyTrace,
 		// 首轮榜单已经保存在顶层 trace。只有重试产生的新榜单才放进 attempts。
 		attempts: []AutoRouteAttempt{newAutoRouteAttempt(0, result, nil)},
 	}
-	if storage, err := common.GetBodyStorage(c); err == nil {
-		if body, err := storage.Bytes(); err == nil {
-			protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
-			tracker.requestParams = autorouter.RequestParams(body, protocol, model.AutoRouteLogParamsMax)
-		}
+	var body []byte
+	if sess := getAutoRouteSession(c); sess != nil && len(sess.originalBody) > 0 {
+		body = sess.originalBody
+	} else if storage, err := common.GetBodyStorage(c); err == nil {
+		body, _ = storage.Bytes()
+	}
+	if len(body) > 0 || len(extraMeta) > 0 {
+		protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
+		tracker.requestParams = autorouter.RequestParamsWithMeta(body, protocol, extraMeta, model.AutoRouteLogParamsMax)
 	}
 	c.Set(ginKeyAutoRouteTracker, tracker)
 }
@@ -241,7 +282,11 @@ func shouldRecordAutoRoute(judgment string, hasFailure bool, retried bool) bool 
 	case autorouter_setting.RouteLogAll:
 		return true
 	case autorouter_setting.RouteLogDecisions:
-		return hasFailure || retried || judgment == autorouter.JudgmentLive || judgment == autorouter.JudgmentLiveFailed
+		return hasFailure || retried ||
+			judgment == autorouter.JudgmentLive ||
+			judgment == autorouter.JudgmentLiveFailed ||
+			judgment == autorouter.JudgmentRemote ||
+			judgment == autorouter.JudgmentRemoteFailed
 	default:
 		return false
 	}
@@ -259,7 +304,9 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 	}
 	succeeded := tracker.finalResult != nil
 	retried := len(tracker.attempts) > 1
-	if !shouldRecordAutoRoute(judgment, !succeeded, retried) {
+	shadow := tracker.getShadowSummary()
+	hasPluggableEvent := shadow != nil || tracker.initialResult.FallbackFrom != "" || tracker.initialResult.ExperimentID != ""
+	if !shouldRecordAutoRoute(judgment, !succeeded, retried || hasPluggableEvent) {
 		return
 	}
 	resultForLog := *tracker.initialResult
@@ -280,13 +327,17 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 		// 没有重试且请求成功时，顶层 result 已完整表达这次选路，不再附带 attempts。
 		attempts = nil
 	}
-	entry := buildAutoRouteLog(c, &resultForLog, tracker.initialTrace, attempts, resolveErr, tracker.langfuseTraceURL)
+	entry := buildAutoRouteLogWithExtras(c, &resultForLog, tracker.initialTrace, attempts, resolveErr, tracker.langfuseTraceURL, tracker.strategyTrace, shadow)
 	entry.RequestParams = tracker.requestParams
 	writer.enqueue(entry)
 }
 
 // recordAutoRoute 按 route_log_mode 决定这次初次选路失败的 auto 请求要不要留选路日志。
 func recordAutoRoute(c *gin.Context, result *autorouter.Result, resolveErr error, langfuseTraceURL string) {
+	recordAutoRouteWithMeta(c, result, resolveErr, langfuseTraceURL, nil, nil)
+}
+
+func recordAutoRouteWithMeta(c *gin.Context, result *autorouter.Result, resolveErr error, langfuseTraceURL string, extraMeta map[string]string, strategyTrace json.RawMessage) {
 	writer := autoRouteLogs.Load()
 	if writer == nil || result == nil {
 		return
@@ -295,31 +346,42 @@ func recordAutoRoute(c *gin.Context, result *autorouter.Result, resolveErr error
 	if result.Trace != nil {
 		judgment = result.Trace.Judgment
 	}
-	if !shouldRecordAutoRoute(judgment, resolveErr != nil, false) {
+	if !shouldRecordAutoRoute(judgment, resolveErr != nil, result.FallbackFrom != "" || result.ExperimentID != "") {
 		return
 	}
-	writer.enqueue(newAutoRouteLog(c, result, resolveErr, langfuseTraceURL))
+	writer.enqueue(newAutoRouteLogWithMeta(c, result, resolveErr, langfuseTraceURL, extraMeta, strategyTrace))
 }
 
 // newAutoRouteLog 把一次选路的结果整理成日志行。可能被外部影响长度的列先按列宽截断，
 // 一行写不进会让整批 INSERT 失败。
 func newAutoRouteLog(c *gin.Context, result *autorouter.Result, resolveErr error, langfuseTraceURL string) *model.AutoRouteLog {
+	return newAutoRouteLogWithMeta(c, result, resolveErr, langfuseTraceURL, nil, nil)
+}
+
+func newAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, resolveErr error, langfuseTraceURL string, extraMeta map[string]string, strategyTrace json.RawMessage) *model.AutoRouteLog {
 	var trace *autorouter.Trace
 	if result != nil {
 		trace = result.Trace
 	}
-	entry := buildAutoRouteLog(c, result, trace, nil, resolveErr, langfuseTraceURL)
-	// 请求参数连同评测框架经 extra_body 并进来的字段一起存下，供按子串检索。
-	if storage, err := common.GetBodyStorage(c); err == nil {
-		if body, err := storage.Bytes(); err == nil {
-			protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
-			entry.RequestParams = autorouter.RequestParams(body, protocol, model.AutoRouteLogParamsMax)
-		}
+	entry := buildAutoRouteLogWithExtras(c, result, trace, nil, resolveErr, langfuseTraceURL, strategyTrace, nil)
+	var body []byte
+	if sess := getAutoRouteSession(c); sess != nil && len(sess.originalBody) > 0 {
+		body = sess.originalBody
+	} else if storage, err := common.GetBodyStorage(c); err == nil {
+		body, _ = storage.Bytes()
+	}
+	if len(body) > 0 || len(extraMeta) > 0 {
+		protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
+		entry.RequestParams = autorouter.RequestParamsWithMeta(body, protocol, extraMeta, model.AutoRouteLogParamsMax)
 	}
 	return entry
 }
 
 func buildAutoRouteLog(c *gin.Context, result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string) *model.AutoRouteLog {
+	return buildAutoRouteLogWithExtras(c, result, trace, attempts, resolveErr, langfuseTraceURL, nil, nil)
+}
+
+func buildAutoRouteLogWithExtras(c *gin.Context, result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) *model.AutoRouteLog {
 	judgment := ""
 	if trace != nil {
 		judgment = trace.Judgment
@@ -332,15 +394,19 @@ func buildAutoRouteLog(c *gin.Context, result *autorouter.Result, trace *autorou
 		UsingGroup: truncateStr(common.GetContextKeyString(c, constant.ContextKeyUsingGroup), 64),
 		Outcome:    model.AutoRouteOutcomeRouted,
 		Judgment:   judgment,
-		Source:     result.Source,
-		Preference: result.Preference,
-		Detail:     encodeAutoRouteDetailWithAttempts(result, trace, attempts, resolveErr, langfuseTraceURL),
+		Source:     truncateStr(result.Source, 16),
+		Preference: truncateStr(result.Preference, 16),
+		Detail:     encodeAutoRouteDetailFull(result, trace, attempts, resolveErr, langfuseTraceURL, strategyTrace, shadow),
 	}
-	if result.Decision != nil {
+	if result.Decision != nil && result.Decision.TaskType != "" {
 		entry.TaskType = truncateStr(result.Decision.TaskType, 64)
+	} else if result.Profile != "" {
+		entry.TaskType = truncateStr(result.Profile, 64)
 	}
 	if result.Jev != nil {
 		entry.JevLatencyMs = result.Jev.LatencyMs
+	} else if result.StrategyLatencyMs > 0 {
+		entry.JevLatencyMs = result.StrategyLatencyMs
 	}
 	if resolveErr != nil {
 		entry.Outcome = model.AutoRouteOutcomeFailed

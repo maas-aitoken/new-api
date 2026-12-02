@@ -141,11 +141,11 @@ func autoReasoningIntent(c *gin.Context) (reasoning.Intent, bool) {
 	if c == nil {
 		return reasoning.Intent{}, false
 	}
-	result := service.GetAutoRouterResult(c)
-	if result == nil || result.EffortAction != autorouter.EffortSet {
+	applied, ok := service.GetAutoAppliedEffort(c)
+	if !ok || applied.Action != autorouter.EffortSet {
 		return reasoning.Intent{}, false
 	}
-	effort, err := reasoning.ParseEffort(result.AppliedEffort)
+	effort, err := reasoning.ParseEffort(applied.Effort)
 	if err != nil || effort == "" {
 		return reasoning.Intent{}, false
 	}

@@ -274,10 +274,48 @@ func Distribute() func(c *gin.Context) {
 							// 两种口径的备忘都记上，后面的兜底和最终解析都不会再选它。
 							refusals[candidate], refusals[candidate+"|auto-reasoning"] = reason, reason
 						}}
+					groupRatioOf := func(candidate string) float64 {
+						billingGroup := usingGroup
+						if usingGroup == "auto" {
+							userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+							for _, group := range service.GetRequestAutoGroups(c, userGroup) {
+								if len(model.GetEnabledChannelIDsForGroupModel(group, candidate)) > 0 {
+									billingGroup = group
+									break
+								}
+							}
+						}
+						userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						if r, special := ratio_setting.GetGroupGroupRatio(userGroup, billingGroup); special {
+							return r
+						}
+						return ratio_setting.GetGroupRatio(billingGroup)
+					}
+					allModelsOf := func() []string {
+						groups := []string{usingGroup}
+						if usingGroup == "auto" {
+							groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+						}
+						seen := map[string]bool{}
+						var out []string
+						for _, group := range groups {
+							for _, name := range model.GetGroupEnabledModels(group) {
+								if seen[name] {
+									continue
+								}
+								seen[name] = true
+								out = append(out, name)
+							}
+						}
+						slices.Sort(out)
+						return out
+					}
 					candidates := service.AutoCandidates{
-						Serves:   serves,
-						Why:      func(candidate string) string { return refusal(candidate, true) },
-						Channels: func(candidate string) []int { return channels[candidate] },
+						Serves:     serves,
+						Why:        func(candidate string) string { return refusal(candidate, true) },
+						Channels:   channelsOf,
+						AllModels:  allModelsOf,
+						GroupRatio: groupRatioOf,
 						Price: func(candidate string) (float64, bool) {
 							quote := quoteOf(candidate)
 							return quote.PricePerMillion, quote.Kind == helper.RoutingPerToken
