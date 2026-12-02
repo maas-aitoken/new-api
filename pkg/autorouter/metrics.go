@@ -8,8 +8,8 @@ import (
 // MetricSample is a model's recent outcomes, aggregated across the gateway's
 // instances. Successes and Failures count only outcomes attributable to the model.
 type MetricSample struct {
-	Successes int64
-	Failures  int64
+	Successes int64 `json:"successes"`
+	Failures  int64 `json:"failures"`
 }
 
 // Metrics records the relay attempt outcomes of ranked models, auto-routed or

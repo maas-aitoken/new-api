@@ -273,42 +273,35 @@ func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
 	})
 
 	t.Run("a large candidate comparison keeps its evidence", func(t *testing.T) {
-		const rankedCount = 160
-		models := make([]string, rankedCount)
-		scores := make(map[string]float64, rankedCount)
+		const rankedCount = 200
+		band := make([]autorouter.Candidate, rankedCount)
 		for i := range rankedCount {
 			name := "model-" + strconv.Itoa(i)
-			models[i] = name
-			scores[name] = 0.99 - float64(i)/1000
+			score := 0.99 - float64(i)/1000
+			band[i] = autorouter.Candidate{
+				Model:          name,
+				Score:          score,
+				Price:          1,
+				CostMultiplier: 1,
+				Cost:           1,
+				Channels:       2,
+				CostSource:     autorouter.CostSourceExpected,
+				Capacity:       float64(i%10+1) / 10,
+				Success:        1,
+				Utility:        score,
+			}
 		}
-		policy := autorouter.Policy{
-			TaskModels:        map[string][]string{"data.business": models},
-			DefaultModels:     models,
-			TaskScores:        map[string]map[string]float64{"data.business": scores},
-			DifficultyEfforts: []string{"low", "medium", "high", "xhigh"},
-			DefaultEffort:     "medium",
-			Preference:        autorouter.PreferenceBalanced,
-			DimensionWeights:  autorouter.DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Temperature: 0.12},
-			Adaptive:          true,
-		}
+		route := autorouter.Route{Profile: "data.business", Model: band[0].Model, Effort: "medium"}
 		decision := &autorouter.Decision{TaskType: "data.business", Difficulty: 2}
-		require.NotZero(t, len(policy.TaskModels[decision.TaskType]))
-		available := func(string) bool { return true }
-		trace := &autorouter.Trace{}
-		route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, autorouter.Candidates{
-			Available: available, Overridable: available,
-			Price: func(string) (float64, bool) { return 1, true },
-			Costs: func(models []string, _ string, _ bool) (map[string]autorouter.Cost, *autorouter.PreviewOutcome) {
-				costs := make(map[string]autorouter.Cost, len(models))
-				for i, name := range models {
-					costs[name] = autorouter.Cost{Price: 1, Multiplier: 1, Channels: 2, Source: autorouter.CostSourceExpected, Capacity: float64(i%10+1) / 10, CapacityKnown: true}
-				}
-				return costs, nil
-			},
-		}, trace)
-		require.True(t, ok)
-		require.NotNil(t, pick)
-		require.Len(t, pick.Band, rankedCount)
+		pick := &autorouter.Pick{
+			Chosen:     band[0].Model,
+			Band:       band,
+			Dimensions: autorouter.DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Temperature: 0.12},
+		}
+		trace := &autorouter.Trace{
+			Judgment: autorouter.JudgmentRemote,
+			Ladder:   []autorouter.LadderStep{{Profile: "data.business", Models: rankedCount, Outcome: autorouter.OutcomeCompared, Model: band[0].Model}},
+		}
 		result := &autorouter.Result{Route: route, ResolvedModel: route.Model, Decision: decision, Pick: pick, Trace: trace}
 		full, err := common.Marshal(autoRouteDetail{Result: result, Trace: trace})
 		require.NoError(t, err)

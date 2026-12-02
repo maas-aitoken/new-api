@@ -1,7 +1,9 @@
 package autorouter
 
 import (
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -100,4 +102,53 @@ func TestPatchBody(t *testing.T) {
 			assert.True(t, gjson.ValidBytes(patched))
 		})
 	}
+}
+
+func TestResolveVariant(t *testing.T) {
+	tests := []struct {
+		name      string
+		effort    string
+		available []string
+		want      string
+		wantOK    bool
+	}{
+		{"exact variant", "high", []string{"m", "m-high"}, "m-high", true},
+		{"bare model is the provider default effort", "high", []string{"m", "m-low"}, "m", true},
+		{"nearest variant", "xhigh", []string{"m-high", "m-low"}, "m-high", true},
+		{"tie prefers stronger", "medium", []string{"m-low", "m-high"}, "m-high", true},
+		{"walks several rungs", "none", []string{"m-max"}, "m-max", true},
+		{"unknown effort searches from medium", "", []string{"m-low", "m-xhigh"}, "m-low", true},
+		{"unknown effort finds a model listed only as medium", "", []string{"m-medium"}, "m-medium", true},
+		{"unknown effort prefers medium over its neighbours", "", []string{"m-low", "m-medium", "m-high"}, "m-medium", true},
+		{"other models do not count", "high", []string{"other-high"}, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model, ok := ResolveVariant("m", tt.effort, func(name string) bool { return slices.Contains(tt.available, name) })
+			assert.Equal(t, tt.want, model)
+			assert.Equal(t, tt.wantOK, ok)
+		})
+	}
+}
+
+func TestAggregateCapacityUsesWeightedLimitsAndBottleneck(t *testing.T) {
+	capacity := AggregateCapacity([]CapacitySample{
+		{Share: 0.75, RPMLimit: 100, RPMUsed: 25, TPMLimit: 1000, TPMUsed: 100, ConcurrencyLimit: 10, ConcurrencyUsed: 2},
+		{Share: 0.25, RPMLimit: 20, RPMUsed: 10, TPMLimit: 200, TPMUsed: 100, ConcurrencyLimit: 4, ConcurrencyUsed: 4},
+	})
+	assert.InDelta(t, 6.0/8.5, capacity, 1e-9)
+
+	assert.Equal(t, 1.0, AggregateCapacity([]CapacitySample{{Share: 1, RPMUsed: 100}}))
+	assert.Equal(t, 0.0, AggregateCapacity([]CapacitySample{{Share: 1, Exhausted: true}}))
+}
+
+func TestMemoryMetricsWindow(t *testing.T) {
+	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	metrics := NewMemoryMetricsClock(5*time.Minute, func() time.Time { return now })
+	metrics.Finish("a", true)
+	now = now.Add(2 * time.Minute)
+	metrics.Finish("a", false)
+	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1}}, metrics.Snapshot([]string{"a", "b"}))
+	now = now.Add(5 * time.Minute)
+	assert.Empty(t, metrics.Snapshot([]string{"a"}))
 }
