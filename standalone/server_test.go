@@ -130,13 +130,18 @@ func TestHandlerServesHealthAuthAndRouteProtocol(t *testing.T) {
 	require.NoError(t, err)
 	defer health.Body.Close()
 	assert.Equal(t, http.StatusOK, health.StatusCode)
-	var healthBody struct {
-		OK             bool   `json:"ok"`
-		CatalogVersion string `json:"catalog_version"`
-	}
+	var healthBody HealthStatus
 	require.NoError(t, jsonx.Unmarshal(readAll(t, health.Body), &healthBody))
 	assert.True(t, healthBody.OK)
+	assert.True(t, healthBody.CatalogSynced)
 	assert.Equal(t, "catalog-test-v1", healthBody.CatalogVersion)
+	assert.Equal(t, 2, healthBody.ModelsCount)
+	assert.Empty(t, healthBody.LastSyncError)
+
+	ready, err := http.Get(srv.URL + "/readyz")
+	require.NoError(t, err)
+	defer ready.Body.Close()
+	assert.Equal(t, http.StatusOK, ready.StatusCode)
 
 	raw, err := jsonx.Marshal(newTestRequest())
 	require.NoError(t, err)
@@ -177,6 +182,30 @@ func TestRouteKeepsTheClientEffortWhenTheClassifierIsUnavailable(t *testing.T) {
 	require.NotEmpty(t, resp.Decisions)
 	assert.Equal(t, "coder-lite", resp.Decisions[0].Model)
 	assert.Equal(t, autorouter.EffortModeKeepClient, resp.Decisions[0].EffortMode, "没有 JEV 判断时不要改写客户端推理档位")
+}
+
+func TestReadinessReportsCatalogSyncFailuresHonestly(t *testing.T) {
+	catalogURL, _ := newCatalogAndJev(t)
+	badSvc := NewService(Config{
+		GatewayBaseURL: catalogURL,
+		CatalogToken:   "wrong-token",
+	})
+	err := badSvc.SyncCatalogOnce(context.Background())
+	require.Error(t, err)
+
+	srv := httptest.NewServer(badSvc.Handler())
+	t.Cleanup(srv.Close)
+
+	readyResp, err := http.Get(srv.URL + "/readyz")
+	require.NoError(t, err)
+	defer readyResp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, readyResp.StatusCode)
+	var status HealthStatus
+	require.NoError(t, jsonx.Unmarshal(readAll(t, readyResp.Body), &status))
+	assert.False(t, status.OK)
+	assert.False(t, status.CatalogSynced)
+	assert.Empty(t, status.CatalogVersion, "同步失败时绝不能伪造 bootstrap 版本号")
+	assert.Contains(t, status.LastSyncError, "HTTP 401")
 }
 
 func readAll(t *testing.T, body io.Reader) []byte {

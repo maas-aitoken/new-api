@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"maps"
 	"os"
+	"strings"
 
 	"autorouterd/autorouter"
 	"autorouterd/internal/jsonx"
@@ -82,6 +83,7 @@ func ShippedRanking() Ranking {
 
 // FileConfig 支持通过独立 JSON 配置文件管理 autorouterd 的 JEV、效用权重、思考档位与自定义榜单。
 type FileConfig struct {
+	Listen                 string                        `json:"listen,omitempty"`
 	GatewayBaseURL         string                        `json:"gateway_base_url,omitempty"`
 	CatalogToken           string                        `json:"catalog_token,omitempty"`
 	CatalogIntervalSeconds int                           `json:"catalog_interval_seconds,omitempty"`
@@ -113,6 +115,9 @@ func LoadConfigFile(path string, cfg *Config) error {
 	var fc FileConfig
 	if err := jsonx.Unmarshal(raw, &fc); err != nil {
 		return err
+	}
+	if strings.TrimSpace(fc.Listen) != "" {
+		cfg.ListenAddr = strings.TrimSpace(fc.Listen)
 	}
 	if fc.GatewayBaseURL != "" {
 		cfg.GatewayBaseURL = fc.GatewayBaseURL

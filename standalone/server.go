@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"net/http"
@@ -36,6 +37,7 @@ const (
 // 该服务不直连网关数据库或 Redis，仅通过定时拉取 GET /api/autorouter/catalog
 // 与对外暴露无状态 POST /v1/route（V2.1 协议）工作。
 type Config struct {
+	ListenAddr      string
 	GatewayBaseURL  string
 	CatalogToken    string
 	CatalogInterval time.Duration
@@ -62,6 +64,9 @@ type Config struct {
 }
 
 func (c *Config) normalize() {
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		c.ListenAddr = ":8310"
+	}
 	if c.CatalogInterval <= 0 {
 		c.CatalogInterval = defaultCatalogInterval
 	}
@@ -140,25 +145,33 @@ func (m standaloneMemo) toDecision() *autorouter.Decision {
 
 // Service 是遵循 V2.1 协议的独立内置选路服务实现。
 type Service struct {
-	cfg     Config
-	catalog atomic.Pointer[autorouter.CatalogSnapshot]
+	cfg           Config
+	catalog       atomic.Pointer[autorouter.CatalogSnapshot]
+	catalogSynced atomic.Bool
+	lastSyncAt    atomic.Int64
+	lastSyncErr   atomic.Pointer[string]
 
 	cacheMu       sync.Mutex
 	decisionCache map[string]cachedDecisionEntry
 }
 
+// HealthStatus 描述服务存活、Catalog 同步状态与最近一次同步诊断。
+type HealthStatus struct {
+	OK             bool   `json:"ok"`
+	CatalogSynced  bool   `json:"catalog_synced"`
+	CatalogVersion string `json:"catalog_version"`
+	ModelsCount    int    `json:"models_count"`
+	LastSyncAt     int64  `json:"last_sync_at,omitempty"`
+	LastSyncError  string `json:"last_sync_error,omitempty"`
+}
+
 // NewService 创建独立选路服务实例，内置打包的基准榜单作冷启动兜底。
 func NewService(cfg Config) *Service {
 	cfg.normalize()
-	svc := &Service{
+	return &Service{
 		cfg:           cfg,
 		decisionCache: make(map[string]cachedDecisionEntry),
 	}
-	svc.catalog.Store(&autorouter.CatalogSnapshot{
-		Version: "bootstrap",
-		Models:  map[string]autorouter.CatalogModel{},
-	})
-	return svc
 }
 
 // SyncCatalogOnce 从网关拉取最新聚合目录快照并原子更新内存视图。
@@ -167,31 +180,43 @@ func (s *Service) SyncCatalogOnce(ctx context.Context) error {
 	if base == "" {
 		return nil
 	}
+	recordSyncErr := func(err error) error {
+		msg := err.Error()
+		s.lastSyncErr.Store(&msg)
+		return err
+	}
 	targetURL := base + "/api/autorouter/catalog"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return err
+		return recordSyncErr(err)
 	}
 	if tok := strings.TrimSpace(s.cfg.CatalogToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := s.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return err
+		return recordSyncErr(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("catalog sync HTTP %d", resp.StatusCode)
+		return recordSyncErr(fmt.Errorf("catalog sync %s returned HTTP %d", targetURL, resp.StatusCode))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
-		return err
+		return recordSyncErr(err)
 	}
 	var snap autorouter.CatalogSnapshot
 	if err := jsonx.Unmarshal(body, &snap); err != nil {
-		return err
+		return recordSyncErr(err)
 	}
+	prevVer := catalogVersionOf(s.catalog.Load())
+	hadErr := s.lastSyncErr.Swap(nil) != nil
+	firstSync := !s.catalogSynced.Swap(true)
 	s.catalog.Store(&snap)
+	s.lastSyncAt.Store(time.Now().Unix())
+	if firstSync || prevVer != snap.Version || hadErr {
+		log.Printf("autorouterd: catalog synced (version=%s, models=%d)", snap.Version, len(snap.Models))
+	}
 	return nil
 }
 
@@ -200,7 +225,9 @@ func (s *Service) StartCatalogSync(ctx context.Context) {
 	if strings.TrimSpace(s.cfg.GatewayBaseURL) == "" {
 		return
 	}
-	_ = s.SyncCatalogOnce(ctx)
+	if err := s.SyncCatalogOnce(ctx); err != nil {
+		log.Printf("autorouterd: initial catalog sync failed: %v", err)
+	}
 	go func() {
 		ticker := time.NewTicker(s.cfg.CatalogInterval)
 		defer ticker.Stop()
@@ -210,24 +237,51 @@ func (s *Service) StartCatalogSync(ctx context.Context) {
 				return
 			case <-ticker.C:
 				syncCtx, cancel := context.WithTimeout(ctx, min(s.cfg.CatalogInterval, 10*time.Second))
-				_ = s.SyncCatalogOnce(syncCtx)
+				if err := s.SyncCatalogOnce(syncCtx); err != nil {
+					log.Printf("autorouterd: periodic catalog sync failed: %v", err)
+				}
 				cancel()
 			}
 		}
 	}()
 }
 
-// Handler 返回标准 HTTP 路由处理器（GET /healthz 与 POST /v1/route）。
+func (s *Service) healthSnapshot(ok bool) HealthStatus {
+	snap := s.catalog.Load()
+	out := HealthStatus{
+		OK:            ok,
+		CatalogSynced: s.catalogSynced.Load(),
+		LastSyncAt:    s.lastSyncAt.Load(),
+	}
+	if snap != nil {
+		out.CatalogVersion = snap.Version
+		out.ModelsCount = len(snap.Models)
+	}
+	if errPtr := s.lastSyncErr.Load(); errPtr != nil {
+		out.LastSyncError = *errPtr
+	}
+	return out
+}
+
+// Handler 返回标准 HTTP 路由处理器（GET /healthz、GET /readyz 与 POST /v1/route）。
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		snap := s.catalog.Load()
-		ver := ""
-		if snap != nil {
-			ver = snap.Version
-		}
+		raw, _ := jsonx.Marshal(s.healthSnapshot(true))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"catalog_version":"` + ver + `"}`))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		ready := strings.TrimSpace(s.cfg.GatewayBaseURL) == "" || s.catalogSynced.Load()
+		status := http.StatusOK
+		if !ready {
+			status = http.StatusServiceUnavailable
+		}
+		raw, _ := jsonx.Marshal(s.healthSnapshot(ready))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(raw)
 	})
 	mux.HandleFunc("/v1/route", s.handleRouteHTTP)
 	return mux
