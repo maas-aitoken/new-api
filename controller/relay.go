@@ -363,9 +363,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			ModelPrice:      priceData.ModelPrice,
 			UsePrice:        priceData.UsePrice,
 		})
-		autoRoute := service.GetAutoRouterResult(c)
-		autoModel := ""
-		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && autoRoute != nil {
+		// The auto router's success rate counts every attempt on a ranked model,
+		// whether auto chose it or the client named it.
+		autoModel := service.AutoRankedModel(relayInfo.OriginModelName)
+		if autoRoute := service.GetAutoRouterResult(c); common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && autoRoute != nil {
 			autoModel = autoRoute.Route.Model
 		}
 
