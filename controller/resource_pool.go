@@ -191,6 +191,25 @@ func SaveResourcePoolAlert(c *gin.Context) {
 	common.ApiSuccess(c, service.GetResourcePoolAlertConfig())
 }
 
+// MuteResourcePoolAlert switches the notifications of one account group of
+// one Claude channel off or on.
+func MuteResourcePoolAlert(c *gin.Context) {
+	var request struct {
+		SourceId int64  `json:"source_id"`
+		Group    string `json:"group"`
+		Muted    bool   `json:"muted"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		common.ApiErrorMsg(c, "invalid request body")
+		return
+	}
+	if err := service.SetResourcePoolAlertMute(request.SourceId, request.Group, request.Muted); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, service.GetResourcePoolAlertConfig())
+}
+
 // TestResourcePoolAlert sends a test message to the submitted webhook URL, or
 // to the stored one when the URL is empty.
 func TestResourcePoolAlert(c *gin.Context) {

@@ -741,10 +741,14 @@ func fillIselfApplicants(logs []*Log) {
 		common.SysError("failed to load iself log users: " + err.Error())
 	}
 	for _, log := range logs {
-		if owner, ok := owners[log.iselfApplicant()]; ok {
-			log.UserAvatar = owner.Avatar
-			log.UserDisplayName = owner.DisplayName
+		key := log.iselfApplicant()
+		if key == "" {
+			continue
 		}
+		// An unmatched applicant keeps no profile rather than the forwarding account's.
+		owner := owners[key]
+		log.UserAvatar = owner.Avatar
+		log.UserDisplayName = owner.DisplayName
 	}
 }
 
