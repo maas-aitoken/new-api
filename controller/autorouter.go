@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"net/http"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ func GetAutoRouterStatus(c *gin.Context) {
 			"artificial_analysis_api_key": connections.ArtificialAnalysisKey.Source,
 			"design_arena_api_key":        connections.DesignArenaKey.Source,
 			"openrouter_api_key":          connections.OpenRouterKey.Source,
+			"catalog_api_key":             setting.CatalogToken().Source,
 		},
 	}
 	latest, err := model.GetLatestSystemTasks([]string{model.SystemTaskTypeAutoRouterRank})
@@ -171,4 +173,16 @@ func UpdateAutoRouterRanking(c *gin.Context) {
 		"rescored": edit.Rescored,
 	})
 	common.ApiSuccess(c, nil)
+}
+
+// GetAutoRouterCatalog 导出无敏感密钥的 Auto 选路聚合目录（价格、倍率、生效能力、容量、性能与可选基准榜单）。
+func GetAutoRouterCatalog(c *gin.Context) {
+	includeRanking := c.Query("include_ranking") != "false" && c.Query("include_ranking") != "0"
+	snapshot, err := service.BuildAutoRouterCatalog(includeRanking)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	c.Header("ETag", `"`+snapshot.Version+`"`)
+	c.JSON(http.StatusOK, snapshot)
 }

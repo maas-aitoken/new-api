@@ -76,8 +76,9 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/usage/token/",
 	"GET /api/log/token",
 
-	// The scheduler catalog uses its dedicated machine token.
+	// The scheduler and autorouter catalogs use dedicated machine tokens.
 	"GET /api/scheduler/catalog",
+	"GET /api/autorouter/catalog",
 }
 
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside
