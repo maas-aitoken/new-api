@@ -319,6 +319,9 @@ func validateOptionValue(key string, value string) error {
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}
+	if key == accessTokenNavigationMigratedKey {
+		return errAccessTokenNavigationMigratedReadOnly
+	}
 	if key == costMultiplierKeyMigratedKey {
 		return errCostMultiplierKeyMigratedReadOnly
 	}
@@ -487,7 +490,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
-	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == costMultiplierKeyMigratedKey || key == modelNameRuleExactMigratedKey {
+	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == accessTokenNavigationMigratedKey || key == costMultiplierKeyMigratedKey || key == modelNameRuleExactMigratedKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()
