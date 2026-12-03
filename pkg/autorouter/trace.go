@@ -12,6 +12,7 @@ const (
 	ReasonGroupDisabled   = "group_disabled"   // the group has not enabled it
 	ReasonNoChannel       = "no_channel"       // no enabled channel serves it on this path
 	ReasonUnpriced        = "unpriced"         // no price is configured, so billing would fail
+	ReasonInvalidCost     = "invalid_cost"     // the estimated cost cannot be scored
 	ReasonCapability      = "capability"       // every channel's declared capabilities fall short of the request
 	ReasonPerCall         = "per_call"         // billed per call, which cannot be compared with per-token prices
 	ReasonClientReasoning = "client_reasoning" // the client's own reasoning settings rule it out
@@ -41,11 +42,6 @@ const (
 	DecisionInvalidTaskType = "invalid_task_type" // jev answered a task type it was not offered
 )
 
-// Why an adaptive request has no judged weight.
-const (
-	ModeNoAnswer = "no_answer" // no decision, or the decision carries no usable mode answer
-)
-
 // What one ranking tried.
 const (
 	OutcomeCompared       = "compared"        // picked by quality and price
@@ -67,30 +63,9 @@ type Trace struct {
 	Judgment     string        `json:"judgment"`
 	Unroutable   *Unroutable   `json:"unroutable,omitempty"`
 	Validity     *Validity     `json:"validity,omitempty"`
-	Mode         *ModeTrace    `json:"mode,omitempty"`
 	Continuation *Continuation `json:"continuation,omitempty"`
-	// PreviousPressure 是上一轮模型的池压力检查，只在有容量信号时记录：
-	// 超过膝点就不沿用，改为重新比较。延续与继承（jev 失败、只定档位）都记在这里。
-	PreviousPressure *PreviousPressure `json:"previous_pressure,omitempty"`
-	Effort           *EffortTrace      `json:"effort,omitempty"`
-	Ladder           []LadderStep      `json:"ladder,omitempty"`
-}
-
-// ModeTrace is how an adaptive request got its cost weight. It is set only for an
-// adaptive request, and the weight matters only to a request that ran a quality and
-// price comparison: one that kept the previous model never used it.
-type ModeTrace struct {
-	// Reason is empty when the weight was judged, ModeNoAnswer when it fell back to
-	// the balanced weight.
-	Reason string `json:"reason,omitempty"`
-	// Shares is each preference's share of the judged probability.
-	Shares map[string]float64 `json:"shares,omitempty"`
-	// Position is the expected position on the capability (0), balanced (1), cost (2) scale.
-	Position float64 `json:"position"`
-	// Weight is the cost weight this request used.
-	Weight float64 `json:"weight"`
-	// Tiers are the platform's weights at the time, which the weight is read from.
-	Tiers TierWeights `json:"tiers"`
+	Effort       *EffortTrace  `json:"effort,omitempty"`
+	Ladder       []LadderStep  `json:"ladder,omitempty"`
 }
 
 // RequestTrace holds what the instruction looked like, never its text.
@@ -128,15 +103,6 @@ type Validity struct {
 }
 
 // Continuation is the check whether the request carries on the previous task.
-// PreviousPressure 是沿用上一轮模型前的池压力检查。
-type PreviousPressure struct {
-	Model    string  `json:"model"`
-	Pressure float64 `json:"pressure"`
-	Knee     float64 `json:"knee"`
-	// Reused 为 false 表示压力超过膝点，本次没有沿用上一轮模型，改为重新比较。
-	Reused bool `json:"reused"`
-}
-
 type Continuation struct {
 	Previous   string  `json:"previous"`
 	TaskChange float64 `json:"task_change"`
@@ -144,6 +110,10 @@ type Continuation struct {
 	// Continued is false both when the task changed and when the previous model can
 	// no longer serve; the task change against the threshold tells which.
 	Continued bool `json:"continued"`
+	// PreviousFallback means the previous route came from no classification (jev
+	// failed, its answer was invalid, or the task type was unknown), so a classified
+	// request ranks again instead of continuing it.
+	PreviousFallback bool `json:"previous_fallback,omitempty"`
 }
 
 // EffortTrace is how difficulty became the reasoning effort. The effort a model

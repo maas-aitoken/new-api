@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/observability"
 	"github.com/QuantumNous/new-api/pkg/attemptlog"
+	"github.com/QuantumNous/new-api/pkg/autorouter"
 	channelcapacity "github.com/QuantumNous/new-api/pkg/channel_capacity"
 	channelmetrics "github.com/QuantumNous/new-api/pkg/channel_metrics"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -30,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -62,6 +64,24 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 		err = relay.TextHelper(c, info)
 	}
 	return err
+}
+
+// isTextGenerationRelay 表示这次请求会生成文字回答（Chat、Completions、Responses、Claude
+// Messages、Gemini generateContent），上游拒答时重试只作用于这些请求。
+func isTextGenerationRelay(c *gin.Context, relayFormat types.RelayFormat, info *relaycommon.RelayInfo) bool {
+	switch relayFormat {
+	case types.RelayFormatOpenAIRealtime:
+		return false
+	case types.RelayFormatClaude:
+		return true
+	case types.RelayFormatGemini:
+		return !strings.Contains(c.Request.URL.Path, "embed")
+	}
+	switch info.RelayMode {
+	case relayconstant.RelayModeChatCompletions, relayconstant.RelayModeCompletions, relayconstant.RelayModeResponses:
+		return true
+	}
+	return false
 }
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
@@ -124,6 +144,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 		}
 	}()
+	defer func() {
+		service.FinishAutoRouteRelay(c, newAPIError)
+	}()
 
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
 	if err != nil {
@@ -146,6 +169,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	var llmSpan trace.Span
 	if otelRuntime != nil {
 		traceCtx, llmSpan = otelRuntime.StartLLMRequest(traceCtx, relayInfo, request)
+		observability.RecordRequestIdentity(c, llmSpan)
 		c.Request = c.Request.WithContext(traceCtx)
 		// The raw client body keeps unknown fields that DTO round-trips would
 		// drop; the client-format strip in RecordClientRequest removes the
@@ -178,12 +202,31 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	// 上游拒答时重试：每次尝试写给客户端的数据先压着，拒答的尝试才能丢掉重来。
+	// 要装在心跳之前，处在最里层，写超时和心跳都包在它外面。「仅 auto」下锁定模型的
+	// 请求不装：拒答照原样透传，不重试。
+	var responseHold *helper.ResponseHold
+	if service.RefusalRetryApplies(c) && isTextGenerationRelay(c, relayFormat, relayInfo) {
+		responseHold = helper.InstallResponseHold(c, relayInfo)
+	}
+	// 开关打开但这个请求不参与拒答重试（「仅 auto」下的锁定模型请求）：拒答透传给
+	// 客户端后补一条错误日志，让拒答在使用日志的错误页里也能看到。
+	lockedRefusalPassthrough := operation_setting.UpstreamRefusalRetryEnabled && !service.RefusalRetryApplies(c)
+
 	generalSettings := operation_setting.GetGeneralSetting()
 	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
 		defer stopKeepAlive()
 	}
 
+	// 调用方在进入中继前就已离开时，不再做预扣、选路或上游调用。
+	if requestErr := c.Request.Context().Err(); requestErr != nil {
+		newAPIError = types.NewErrorWithStatusCode(requestErr, types.ErrorCodeClientCancelled, 499,
+			types.ErrOptionWithHideErrMsg("client request cancelled"),
+			types.ErrOptionWithSkipRetry(),
+			types.ErrOptionWithNoRecordErrorLog())
+		return
+	}
 	if newAPIError = relay.PrepareRequestBilling(c, relayInfo); newAPIError != nil {
 		return
 	}
@@ -214,12 +257,53 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	// retryParam is reset when an auto group runs out of channels, so the auto
+	// retry limit counts its own retries.
+	autoRetries := 0
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	for ; retryParam.GetRetry() <= common.RetryTimes || common.GetContextKeyBool(c, constant.ContextKeyAutoRouted); retryParam.IncreaseRetry() {
+		// 取消可能发生在预扣之后或两次尝试之间。已有错误保留给最终退款和日志；
+		// 尚无错误时补上取消错误，确保预扣按失败请求退回。
+		if requestErr := c.Request.Context().Err(); requestErr != nil {
+			if newAPIError == nil {
+				newAPIError = types.NewErrorWithStatusCode(requestErr, types.ErrorCodeClientCancelled, 499,
+					types.ErrOptionWithHideErrMsg("client request cancelled"),
+					types.ErrOptionWithSkipRetry(),
+					types.ErrOptionWithNoRecordErrorLog())
+			}
+			break
+		}
 		relayInfo.StreamStatus = nil
+		common.SetContextKey(c, constant.ContextKeyResponseStreamFailureWritten, false)
 		relayInfo.PerformanceBusinessRejection = false
+		// 拒答原因按尝试记：上一次被改判的拒答不能带进这次成功的消费日志。
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.RetryIndex = retryParam.GetRetry()
+		if retryParam.GetRetry() > 0 && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
+			nextModel, routeErr := middleware.NextAutoRetryModel(c)
+			if routeErr != nil {
+				newAPIError = routeErr
+				break
+			}
+			if nextModel == "" {
+				break
+			}
+			relayInfo.OriginModelName = nextModel
+			retryParam.ModelName = nextModel
+			common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, 0)
+			common.SetContextKey(c, constant.ContextKeyAutoGroupRetryIndex, 0)
+			request, requestErr := helper.GetAndValidateRequest(c, relayFormat)
+			if requestErr != nil {
+				newAPIError = types.NewError(requestErr, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+				break
+			}
+			relayInfo.Request = request
+			if billingErr := prepareAutoRetryBilling(c, relayInfo); billingErr != nil {
+				newAPIError = billingErr
+				break
+			}
+		}
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
@@ -279,6 +363,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			ModelPrice:      priceData.ModelPrice,
 			UsePrice:        priceData.UsePrice,
 		})
+		// The auto router's success rate counts every attempt on a ranked model,
+		// whether auto chose it or the client named it.
+		autoModel := service.AutoRankedModel(relayInfo.OriginModelName)
+		if autoRoute := service.GetAutoRouterResult(c); common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && autoRoute != nil {
+			autoModel = autoRoute.Route.Model
+		}
 
 		// The closure keeps the in-flight counter balanced even when the relay
 		// panics, because the deferred decrement still runs while unwinding.
@@ -293,6 +383,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			defer func() { c.Request = c.Request.WithContext(attemptParentCtx) }()
 			channelmetrics.IncInFlight(channel.Id)
 			defer channelmetrics.DecInFlight(channel.Id)
+			if responseHold != nil {
+				responseHold.Begin()
+				defer responseHold.Abandon()
+			}
 
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
@@ -304,7 +398,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			default:
 				newAPIError = relayHandler(c, relayInfo)
 			}
+			if responseHold != nil {
+				newAPIError = responseHold.Finish(c, newAPIError)
+			}
 		}()
+		if newAPIError != nil && newAPIError.GetErrorCode() == types.ErrorCodeUpstreamRefusal {
+			// 被改判的尝试已经照常结算；下一次尝试新开计费会话，最终失败时也不会退掉这次的费用。
+			service.CloseSettledAttemptBilling(relayInfo)
+		}
 		attemptStatus := http.StatusOK
 		if newAPIError != nil {
 			attemptStatus = newAPIError.StatusCode
@@ -336,19 +437,64 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerInputTokens),
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
-		attempt.Finish(c, finishInputFor(c, relayInfo, newAPIError))
+		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, newAPIError))
+		if autoModel != "" {
+			switch outcome {
+			case attemptlog.OutcomeClientCancelled, attemptlog.OutcomeInvalidRequest,
+				attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
+			default:
+				autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK)
+			}
+		}
 
 		if newAPIError == nil {
-			service.ResetChannelModelFailureConsecutive(channel.Id, relayInfo.OriginModelName)
+			service.RecordAutoRouteAttemptOutcome(c, nil)
+			if retryParam.GetRetry() > 0 {
+				service.RememberAutoRetrySuccess(c)
+			}
+			if outcome != attemptlog.OutcomeClientCancelled {
+				service.ResetChannelModelFailureConsecutive(channel.Id, relayInfo.OriginModelName)
+			}
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
+			// 「仅 auto」下锁定模型的请求拒答照原样透传（200、照常计费）；补一条错误日志留痕。
+			if lockedRefusalPassthrough && relayInfo.PerformanceBusinessRejection && constant.ErrorLogEnabled {
+				other := model.NewLogOther()
+				other.SetPublic("error_type", "upstream_refusal")
+				other.SetPublic("error_code", "upstream_refusal_passthrough")
+				other.SetPublic("status_code", http.StatusOK)
+				service.AppendRelayLogAdminInfo(c, relayInfo, other)
+				startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
+				if startTime.IsZero() {
+					startTime = time.Now()
+				}
+				model.RecordErrorLog(c, relayInfo.UserId, channel.Id, relayInfo.OriginModelName, c.GetString("token_name"),
+					"upstream refusal passed through without retry: "+common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason),
+					relayInfo.TokenId, int(time.Since(startTime).Seconds()), relayInfo.IsStream, relayInfo.UsingGroup, other)
+			}
 			return
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 
-		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		retryTimes := common.RetryTimes - retryParam.GetRetry()
+		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
+			// The ordinary budget applies to channels of one model. Auto retries
+			// instead continue until every eligible model has had one attempt or
+			// the auto retry limit is used up.
+			retryTimes = max(retryTimes, 1)
+		}
+		decision := service.DecideRelayRetry(c, newAPIError, retryTimes)
+		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && decision.Action == "retry" {
+			if autoRetries >= autorouter_setting.GetAutoRouterSetting().MaxRetries {
+				decision = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
+			} else {
+				autoRetries++
+				service.ExcludeAutoModel(c, relayInfo.OriginModelName)
+			}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
@@ -396,6 +542,10 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
+	// 适配器已把协议级失败事件写给客户端时只记状态，不再重复写错误帧。
+	if common.GetContextKeyBool(c, constant.ContextKeyResponseStreamFailureWritten) {
+		return
+	}
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
@@ -452,15 +602,6 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 		RelayFirstResponseTime: attemptlog.FirstTokenTimeOf(info, info.FirstResponseTime),
 		StreamChunks:           info.ReceivedResponseCount,
 		UpstreamModelName:      info.GetUpstreamModelName(),
-		CostMultiplier:         1,
-	}
-
-	// 费用倍率在选定渠道时（SetupContextForSelectedChannel，每次尝试都会经过）按用户请求
-	// 一侧的模型名算好放在上下文里。这里不按 UpstreamModelName 查：那是映射后的上游名，
-	// 流式响应还会把它改成上游回报的模型名（比如带日期的快照名），会查不到。
-	// 计费已按同一倍率扣过（service.ChannelBillingMultiplier），这里只把它记进 relay_attempts。
-	if multiplier, ok := common.GetContextKeyType[float64](c, constant.ContextKeyChannelCostMultiplier); ok && multiplier > 0 {
-		in.CostMultiplier = multiplier
 	}
 
 	if info.StreamStatus != nil {

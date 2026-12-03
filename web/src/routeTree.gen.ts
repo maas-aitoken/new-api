@@ -42,6 +42,7 @@ import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authe
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
+import { Route as AuthenticatedModelPricingIndexRouteImport } from './routes/_authenticated/model-pricing/index'
 import { Route as AuthenticatedModelSquareIndexRouteImport } from './routes/_authenticated/model-square/index'
 import { Route as AuthenticatedModelSquareModelIdRouteImport } from './routes/_authenticated/model-square/$modelId'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
@@ -58,6 +59,8 @@ import { Route as AuthenticatedTaskPluginsIndexRouteImport } from './routes/_aut
 import { Route as AuthenticatedUsageLogsIndexRouteImport } from './routes/_authenticated/usage-logs/index'
 import { Route as AuthenticatedUsageLogsSectionRouteImport } from './routes/_authenticated/usage-logs/$section'
 import { Route as AuthenticatedUsageLogsAuditRouteImport } from './routes/_authenticated/usage-logs/audit'
+import { Route as AuthenticatedUsageLogsCapabilityGateRouteImport } from './routes/_authenticated/usage-logs/capability-gate'
+import { Route as AuthenticatedUsageLogsRoutingRouteImport } from './routes/_authenticated/usage-logs/routing'
 import { Route as AuthenticatedUsersIndexRouteImport } from './routes/_authenticated/users/index'
 import { Route as AuthenticatedWalletIndexRouteImport } from './routes/_authenticated/wallet/index'
 import { Route as PricingModelIdIndexRouteImport } from './routes/pricing/$modelId/index'
@@ -252,6 +255,12 @@ const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
   path: '/keys/',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedModelPricingIndexRoute =
+  AuthenticatedModelPricingIndexRouteImport.update({
+    id: '/model-pricing/',
+    path: '/model-pricing/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedModelSquareIndexRoute =
   AuthenticatedModelSquareIndexRouteImport.update({
     id: '/',
@@ -346,6 +355,18 @@ const AuthenticatedUsageLogsAuditRoute =
   AuthenticatedUsageLogsAuditRouteImport.update({
     id: '/usage-logs/audit',
     path: '/usage-logs/audit',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedUsageLogsCapabilityGateRoute =
+  AuthenticatedUsageLogsCapabilityGateRouteImport.update({
+    id: '/usage-logs/capability-gate',
+    path: '/usage-logs/capability-gate',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedUsageLogsRoutingRoute =
+  AuthenticatedUsageLogsRoutingRouteImport.update({
+    id: '/usage-logs/routing',
+    path: '/usage-logs/routing',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedUsersIndexRoute = AuthenticatedUsersIndexRouteImport.update({
@@ -524,9 +545,12 @@ export interface FileRoutesByFullPath {
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
+  '/usage-logs/capability-gate': typeof AuthenticatedUsageLogsCapabilityGateRoute
+  '/usage-logs/routing': typeof AuthenticatedUsageLogsRoutingRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
+  '/model-pricing/': typeof AuthenticatedModelPricingIndexRoute
   '/model-square/': typeof AuthenticatedModelSquareIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -595,9 +619,12 @@ export interface FileRoutesByTo {
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
+  '/usage-logs/capability-gate': typeof AuthenticatedUsageLogsCapabilityGateRoute
+  '/usage-logs/routing': typeof AuthenticatedUsageLogsRoutingRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
+  '/model-pricing': typeof AuthenticatedModelPricingIndexRoute
   '/model-square': typeof AuthenticatedModelSquareIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
@@ -671,9 +698,12 @@ export interface FileRoutesById {
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
+  '/_authenticated/usage-logs/capability-gate': typeof AuthenticatedUsageLogsCapabilityGateRoute
+  '/_authenticated/usage-logs/routing': typeof AuthenticatedUsageLogsRoutingRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
+  '/_authenticated/model-pricing/': typeof AuthenticatedModelPricingIndexRoute
   '/_authenticated/model-square/': typeof AuthenticatedModelSquareIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -746,9 +776,12 @@ export interface FileRouteTypes {
     | '/models/$section'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
+    | '/usage-logs/capability-gate'
+    | '/usage-logs/routing'
     | '/channels/'
     | '/dashboard/'
     | '/keys/'
+    | '/model-pricing/'
     | '/model-square/'
     | '/models/'
     | '/playground/'
@@ -817,9 +850,12 @@ export interface FileRouteTypes {
     | '/models/$section'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
+    | '/usage-logs/capability-gate'
+    | '/usage-logs/routing'
     | '/channels'
     | '/dashboard'
     | '/keys'
+    | '/model-pricing'
     | '/model-square'
     | '/models'
     | '/playground'
@@ -892,9 +928,12 @@ export interface FileRouteTypes {
     | '/_authenticated/models/$section'
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
+    | '/_authenticated/usage-logs/capability-gate'
+    | '/_authenticated/usage-logs/routing'
     | '/_authenticated/channels/'
     | '/_authenticated/dashboard/'
     | '/_authenticated/keys/'
+    | '/_authenticated/model-pricing/'
     | '/_authenticated/model-square/'
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
@@ -1185,6 +1224,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedKeysIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/model-pricing/': {
+      id: '/_authenticated/model-pricing/'
+      path: '/model-pricing'
+      fullPath: '/model-pricing/'
+      preLoaderRoute: typeof AuthenticatedModelPricingIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/model-square/': {
       id: '/_authenticated/model-square/'
       path: '/'
@@ -1295,6 +1341,20 @@ declare module '@tanstack/react-router' {
       path: '/usage-logs/audit'
       fullPath: '/usage-logs/audit'
       preLoaderRoute: typeof AuthenticatedUsageLogsAuditRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/usage-logs/capability-gate': {
+      id: '/_authenticated/usage-logs/capability-gate'
+      path: '/usage-logs/capability-gate'
+      fullPath: '/usage-logs/capability-gate'
+      preLoaderRoute: typeof AuthenticatedUsageLogsCapabilityGateRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/usage-logs/routing': {
+      id: '/_authenticated/usage-logs/routing'
+      path: '/usage-logs/routing'
+      fullPath: '/usage-logs/routing'
+      preLoaderRoute: typeof AuthenticatedUsageLogsRoutingRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/users/': {
@@ -1600,9 +1660,12 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedModelsSectionRoute: typeof AuthenticatedModelsSectionRoute
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
+  AuthenticatedUsageLogsCapabilityGateRoute: typeof AuthenticatedUsageLogsCapabilityGateRoute
+  AuthenticatedUsageLogsRoutingRoute: typeof AuthenticatedUsageLogsRoutingRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
+  AuthenticatedModelPricingIndexRoute: typeof AuthenticatedModelPricingIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
   AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
@@ -1628,9 +1691,13 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedModelsSectionRoute: AuthenticatedModelsSectionRoute,
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
+  AuthenticatedUsageLogsCapabilityGateRoute:
+    AuthenticatedUsageLogsCapabilityGateRoute,
+  AuthenticatedUsageLogsRoutingRoute: AuthenticatedUsageLogsRoutingRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
+  AuthenticatedModelPricingIndexRoute: AuthenticatedModelPricingIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,
   AuthenticatedProfileIndexRoute: AuthenticatedProfileIndexRoute,

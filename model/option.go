@@ -190,6 +190,7 @@ func InitOptionMap() {
 	common.OptionMap["CheckSensitiveEnabled"] = strconv.FormatBool(setting.CheckSensitiveEnabled)
 	common.OptionMap["DemoSiteEnabled"] = strconv.FormatBool(operation_setting.DemoSiteEnabled)
 	common.OptionMap["SelfUseModeEnabled"] = strconv.FormatBool(operation_setting.SelfUseModeEnabled)
+	common.OptionMap["ChannelLockEnabledGroups"] = operation_setting.ChannelLockEnabledGroups
 	common.OptionMap["ModelRequestRateLimitEnabled"] = strconv.FormatBool(setting.ModelRequestRateLimitEnabled)
 	common.OptionMap["TokenRequestRateLimitEnabled"] = strconv.FormatBool(setting.TokenRequestRateLimitEnabled)
 	common.OptionMap["CheckSensitiveOnPromptEnabled"] = strconv.FormatBool(setting.CheckSensitiveOnPromptEnabled)
@@ -197,6 +198,9 @@ func InitOptionMap() {
 	common.OptionMap["SensitiveWords"] = setting.SensitiveWordsToString()
 	common.OptionMap["StreamCacheQueueLength"] = strconv.Itoa(setting.StreamCacheQueueLength)
 	common.OptionMap["AutomaticDisableKeywords"] = operation_setting.AutomaticDisableKeywordsToString()
+	common.OptionMap["UpstreamRefusalRetryEnabled"] = strconv.FormatBool(operation_setting.UpstreamRefusalRetryEnabled)
+	common.OptionMap["UpstreamRefusalRetryAutoOnly"] = strconv.FormatBool(operation_setting.UpstreamRefusalRetryAutoOnly)
+	common.OptionMap["UpstreamRefusalOpeningTexts"] = operation_setting.UpstreamRefusalOpeningTextsToString()
 	common.OptionMap["AutomaticDisableStatusCodes"] = operation_setting.AutomaticDisableStatusCodesToString()
 	common.OptionMap["AutomaticRetryStatusCodes"] = operation_setting.AutomaticRetryStatusCodesToString()
 	common.OptionMap["ExposeRatioEnabled"] = strconv.FormatBool(ratio_setting.IsExposeRatioEnabled())
@@ -315,8 +319,14 @@ func validateOptionValue(key string, value string) error {
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}
+	if key == accessTokenNavigationMigratedKey {
+		return errAccessTokenNavigationMigratedReadOnly
+	}
 	if key == costMultiplierKeyMigratedKey {
 		return errCostMultiplierKeyMigratedReadOnly
+	}
+	if key == modelNameRuleExactMigratedKey {
+		return errModelNameRuleExactMigratedReadOnly
 	}
 	if err := operation_setting.ValidateQuotaOption(key, value); err != nil {
 		return err
@@ -480,7 +490,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
-	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == costMultiplierKeyMigratedKey {
+	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == accessTokenNavigationMigratedKey || key == costMultiplierKeyMigratedKey || key == modelNameRuleExactMigratedKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()
@@ -512,7 +522,7 @@ func updateOptionMap(key string, value string) (err error) {
 			common.ImageDownloadPermission = intValue
 		}
 	}
-	if strings.HasSuffix(key, "Enabled") || key == "DefaultCollapseSidebar" || key == "DefaultUseAutoGroup" || key == "SMTPForceAuthLogin" || key == "SMTPInsecureSkipVerify" {
+	if strings.HasSuffix(key, "Enabled") || key == "DefaultCollapseSidebar" || key == "DefaultUseAutoGroup" || key == "SMTPForceAuthLogin" || key == "SMTPInsecureSkipVerify" || key == "UpstreamRefusalRetryAutoOnly" {
 		boolValue := value == "true"
 		switch key {
 		case "PasswordRegisterEnabled":
@@ -541,6 +551,10 @@ func updateOptionMap(key string, value string) (err error) {
 			common.AutomaticDisableChannelEnabled = boolValue
 		case "AutomaticEnableChannelEnabled":
 			common.AutomaticEnableChannelEnabled = boolValue
+		case "UpstreamRefusalRetryEnabled":
+			operation_setting.UpstreamRefusalRetryEnabled = boolValue
+		case "UpstreamRefusalRetryAutoOnly":
+			operation_setting.UpstreamRefusalRetryAutoOnly = boolValue
 		case "QuotaRemindEnabled":
 			common.QuotaRemindEnabled = boolValue
 		case "LogConsumeEnabled":
@@ -811,10 +825,14 @@ func updateOptionMap(key string, value string) (err error) {
 		common.ChannelDisableThreshold, _ = strconv.ParseFloat(value, 64)
 	case "QuotaPerUnit":
 		common.QuotaPerUnit, _ = strconv.ParseFloat(value, 64)
+	case "ChannelLockEnabledGroups":
+		operation_setting.ChannelLockEnabledGroups = value
 	case "SensitiveWords":
 		setting.SensitiveWordsFromString(value)
 	case "AutomaticDisableKeywords":
 		operation_setting.AutomaticDisableKeywordsFromString(value)
+	case "UpstreamRefusalOpeningTexts":
+		operation_setting.UpstreamRefusalOpeningTextsFromString(value)
 	case "AutomaticDisableStatusCodes":
 		err = operation_setting.AutomaticDisableStatusCodesFromString(value)
 	case "AutomaticRetryStatusCodes":

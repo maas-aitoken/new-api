@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useNavigate } from '@tanstack/react-router'
 import { Info } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -27,7 +28,6 @@ import {
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Skeleton } from '@/components/ui/skeleton'
 import {
   Sheet,
   SheetContent,
@@ -35,19 +35,22 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { Skeleton } from '@/components/ui/skeleton'
 import { formatTimestampToDate } from '@/lib/format'
 
-import { outcomeLabel, outcomeTone } from './labels'
 import { useRouteLog } from './hooks'
+import { outcomeLabel, outcomeTone } from './labels'
 import { RouteProcess } from './route-process'
 import { Facts, ToneBadge } from './route-process-parts'
-import type { RouteLog, RouteResult } from './types'
+import type { RouteLog, RouteLogScope, RouteResult } from './types'
 
 type RouteProcessDrawerProps = {
   /** The request to explain; the drawer is closed while it is empty. */
   requestId: string
   /** The summary the usage log keeps, shown when no detailed log was recorded. */
   summary?: RouteResult
+  /** 'self' 只查当前用户自己的留痕（/self 接口），默认走管理员接口。 */
+  scope?: RouteLogScope
   onClose: () => void
 }
 
@@ -74,7 +77,19 @@ function LogHeader(props: { log: RouteLog }) {
 
 function DrawerBody(props: RouteProcessDrawerProps) {
   const { t } = useTranslation()
-  const query = useRouteLog(props.requestId, true)
+  const navigate = useNavigate()
+  const query = useRouteLog(props.requestId, true, props.scope ?? 'all')
+  const openErrorLog =
+    props.requestId !== ''
+      ? () => {
+          props.onClose()
+          void navigate({
+            to: '/usage-logs/$section',
+            params: { section: 'common' },
+            search: { requestId: props.requestId },
+          })
+        }
+      : undefined
 
   if (query.isPending) {
     return (
@@ -99,7 +114,10 @@ function DrawerBody(props: RouteProcessDrawerProps) {
     return (
       <>
         <LogHeader log={query.data} />
-        <RouteProcess detail={query.data.detail ?? {}} />
+        <RouteProcess
+          detail={query.data.detail ?? {}}
+          onOpenErrorLog={openErrorLog}
+        />
       </>
     )
   }
@@ -114,7 +132,10 @@ function DrawerBody(props: RouteProcessDrawerProps) {
             )}
           </AlertDescription>
         </Alert>
-        <RouteProcess detail={{ result: props.summary }} />
+        <RouteProcess
+          detail={{ result: props.summary }}
+          onOpenErrorLog={openErrorLog}
+        />
       </>
     )
   }
@@ -136,7 +157,7 @@ export function RouteProcessDrawer(props: RouteProcessDrawerProps) {
 
   return (
     <Sheet open={open} onOpenChange={(next) => !next && props.onClose()}>
-      <SheetContent className={sideDrawerContentClassName('sm:max-w-2xl')}>
+      <SheetContent className={sideDrawerContentClassName('sm:max-w-4xl')}>
         <SheetHeader className={sideDrawerHeaderClassName()}>
           <SheetTitle>{t('Routing process')}</SheetTitle>
           <SheetDescription className='font-mono break-all'>

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"gorm.io/gorm"
 )
 
@@ -36,6 +37,30 @@ func quotaTierAbove(amount int64, than int64) bool {
 		return false
 	}
 	return amount == 0 || amount > than
+}
+
+// nextQuotaTier is the smallest enabled plan above amount (-1 = below every plan), the
+// lower id first on a tie; nil when there is none.
+func nextQuotaTier(plans []SubscriptionPlan, amount int64) *SubscriptionPlan {
+	var next *SubscriptionPlan
+	for i := range plans {
+		plan := &plans[i]
+		if !plan.Enabled || !quotaTierAbove(plan.TotalAmount, amount) {
+			continue
+		}
+		if next == nil || quotaTierAbove(next.TotalAmount, plan.TotalAmount) || (next.TotalAmount == plan.TotalAmount && plan.Id < next.Id) {
+			next = plan
+		}
+	}
+	return next
+}
+
+// QuotaTierRaise is a tier change; PreviousTotal is 0 when the user had no tier.
+type QuotaTierRaise struct {
+	Plan           SubscriptionPlan
+	PreviousTotal  int64
+	SubscriptionId int
+	AmountUsed     int64
 }
 
 // currentSubscription is the one plan changes apply to: the largest active tier.
@@ -93,16 +118,54 @@ func switchSubscriptionPlanTx(tx *gorm.DB, sub *UserSubscription, previous *Subs
 }
 
 // IncreaseUserSubscriptionQuota moves the user to the next larger enabled plan.
-// The largest active subscription switches plan in place so in-flight
-// settlements still find it; without one, the smallest plan is created.
 // It also returns the quota of the tier moved off, 0 when the user had none.
 func IncreaseUserSubscriptionQuota(userId int) (*SubscriptionPlan, int64, error) {
-	if userId <= 0 {
-		return nil, 0, errors.New("invalid userId")
+	raise, err := raiseUserSubscriptionQuota(userId, false)
+	if err != nil {
+		return nil, 0, err
 	}
-	var next SubscriptionPlan
-	var upgradedId int
-	var previousTotal int64
+	return &raise.Plan, raise.PreviousTotal, nil
+}
+
+// AutoIncreaseUserSubscriptionQuota raises a user whose active subscriptions are all used
+// up straight to the smallest enabled plan above the spend, or the largest plan when none
+// covers it. nil when nothing changes: quota left, a reset due, or already at the top.
+func AutoIncreaseUserSubscriptionQuota(userId int) (*QuotaTierRaise, error) {
+	if !operation_setting.IsQuotaTierEnabled() || userId <= 0 {
+		return nil, nil
+	}
+	// It runs after every subscription charge, so users with quota left skip the locks.
+	now := common.GetTimestamp()
+	var subs []UserSubscription
+	if err := activeUserSubscriptions(DB, userId, now).Find(&subs).Error; err != nil {
+		return nil, err
+	}
+	if !quotaTierUsedUp(subs, now) {
+		return nil, nil
+	}
+	return raiseUserSubscriptionQuota(userId, true)
+}
+
+// quotaTierUsedUp reports whether all of the user's active subscriptions are used up in
+// their current period. Quota due for a reset is available: the reset happens when the
+// next request is billed.
+func quotaTierUsedUp(subs []UserSubscription, now int64) bool {
+	for _, sub := range subs {
+		if sub.AmountTotal <= 0 || sub.AmountUsed < sub.AmountTotal || (sub.NextResetTime > 0 && sub.NextResetTime <= now) {
+			return false
+		}
+	}
+	return len(subs) > 0
+}
+
+// raiseUserSubscriptionQuota switches the largest active subscription to a larger plan
+// in place, so in-flight settlements still find it and the used amount carries over;
+// without one (manual only), the smallest plan is created.
+func raiseUserSubscriptionQuota(userId int, auto bool) (*QuotaTierRaise, error) {
+	if userId <= 0 {
+		return nil, errors.New("invalid userId")
+	}
+	var raise *QuotaTierRaise
 	groupChanged := false
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var userRow User
@@ -113,30 +176,42 @@ func IncreaseUserSubscriptionQuota(userId int) (*SubscriptionPlan, int64, error)
 		if err := tx.Find(&plans).Error; err != nil {
 			return err
 		}
+		now := GetDBTimestamp()
 		var subs []UserSubscription
-		if err := activeUserSubscriptions(lockForUpdate(tx), userId, GetDBTimestamp()).
+		if err := activeUserSubscriptions(lockForUpdate(tx), userId, now).
 			Order("id asc").
 			Find(&subs).Error; err != nil {
 			return err
 		}
 		current := currentSubscription(subs)
 
-		found := false
-		for _, plan := range plans {
-			if !plan.Enabled || (current != nil && !quotaTierAbove(plan.TotalAmount, current.AmountTotal)) {
-				continue
-			}
-			if !found || quotaTierAbove(next.TotalAmount, plan.TotalAmount) || (next.TotalAmount == plan.TotalAmount && plan.Id < next.Id) {
-				next = plan
-				found = true
-			}
+		// Checked again under the locks: a concurrent charge may have raised the user already.
+		if auto && !quotaTierUsedUp(subs, now) {
+			return nil
 		}
-		if !found {
+		floor := int64(-1)
+		if current != nil {
+			floor = current.AmountTotal
+		}
+		found := nextQuotaTier(plans, floor)
+		// Climb until the spend fits, so one change and one notice cover it.
+		for auto && found != nil && found.TotalAmount > 0 && found.TotalAmount <= current.AmountUsed {
+			higher := nextQuotaTier(plans, found.TotalAmount)
+			if higher == nil {
+				break
+			}
+			found = higher
+		}
+		if found == nil {
+			if auto {
+				return nil
+			}
 			if current != nil {
 				return common.NewMessage("Already at the highest quota tier")
 			}
 			return common.NewMessage("No subscription plan is available for a quota increase")
 		}
+		next := *found
 		next.NormalizeDefaults()
 
 		if current == nil {
@@ -146,12 +221,15 @@ func IncreaseUserSubscriptionQuota(userId int) (*SubscriptionPlan, int64, error)
 			}
 			groupChanged = sub.PrevUserGroup != ""
 			// The first increase only raises the limit; this period's spend carries over.
-			return carryOverPeriodUsageTx(tx, sub, &next)
+			if err := carryOverPeriodUsageTx(tx, sub, &next); err != nil {
+				return err
+			}
+			raise = &QuotaTierRaise{Plan: next, SubscriptionId: sub.Id, AmountUsed: sub.AmountUsed}
+			return nil
 		}
 
-		upgradedId = current.Id
 		// Read before the switch updates current in memory.
-		previousTotal = current.AmountTotal
+		raise = &QuotaTierRaise{Plan: next, PreviousTotal: current.AmountTotal, SubscriptionId: current.Id, AmountUsed: current.AmountUsed}
 		var previous *SubscriptionPlan
 		for i := range plans {
 			if plans[i].Id == current.PlanId {
@@ -162,16 +240,15 @@ func IncreaseUserSubscriptionQuota(userId int) (*SubscriptionPlan, int64, error)
 		groupChanged = changed
 		return err
 	})
-	if err != nil {
-		return nil, 0, err
+	if err != nil || raise == nil {
+		return nil, err
 	}
-	if upgradedId > 0 {
-		_, _ = getSubscriptionPlanInfoCache().DeleteMany([]string{subscriptionPlanInfoCacheKey(upgradedId)})
+	// Only a switched subscription can have its old plan cached.
+	if raise.PreviousTotal > 0 {
+		_, _ = getSubscriptionPlanInfoCache().DeleteMany([]string{subscriptionPlanInfoCacheKey(raise.SubscriptionId)})
 	}
 	if groupChanged {
 		refreshSubscriptionUserGroupCache(userId, common.LogText("subscription quota increase"))
 	}
-	// amount (0 = unlimited) is for the console notice.
-	RecordLog(userId, LogTypeSystem, common.NewMessage("Subscription quota increased, plan: {{plan}}", map[string]any{"plan": next.Title, "amount": next.TotalAmount}))
-	return &next, previousTotal, nil
+	return raise, nil
 }

@@ -201,6 +201,22 @@ func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.Ch
 	return nil
 }
 
+// markGeminiBlockedFinish 把候选因安全、版权等策略被截停（finishReason 为 SAFETY 等）记成上游拒答，
+// 流式和非流式都要在写给客户端之前调用：上游拒答时重试靠这个标记判断这次尝试要不要改判为失败。
+func markGeminiBlockedFinish(c *gin.Context, info *relaycommon.RelayInfo, geminiResponse *dto.GeminiChatResponse) {
+	for _, candidate := range geminiResponse.Candidates {
+		if candidate.FinishReason == nil {
+			continue
+		}
+		switch *candidate.FinishReason {
+		case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
+			info.PerformanceBusinessRejection = true
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_finish_reason="+*candidate.FinishReason)
+			return
+		}
+	}
+}
+
 func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
 	var usage = &dto.Usage{}
 	var imageCount int
@@ -211,6 +227,27 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	responseText := strings.Builder{}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		errorValue := ojson.Get(data, "error")
+		if errorValue.Exists() && errorValue.Type != ojson.Null {
+			message := errorValue.Get("message").Str
+			if message == "" {
+				message = "Gemini stream returned an upstream error"
+			}
+			errorCode := errorValue.Get("details.0.reason").Str
+			statusCode := int(errorValue.Get("code").Int())
+			if statusCode < 100 || statusCode > 599 {
+				statusCode = http.StatusBadGateway
+			}
+			info.StreamStatus.MarkFailed(errorCode, "upstream_error", statusCode)
+			streamErr = types.WithOpenAIError(types.OpenAIError{
+				Message: fmt.Sprintf("Gemini stream error (%s): %s", errorCode, message),
+				Type:    "upstream_error",
+				Code:    errorCode,
+			}, statusCode)
+			sr.Stop(streamErr)
+			return
+		}
+
 		var geminiResponse dto.GeminiChatResponse
 		if err := common.UnmarshalJsonStr(data, &geminiResponse); err != nil {
 			streamErr = fmt.Errorf("unmarshal Gemini stream response: %w", err)
@@ -220,16 +257,14 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 		if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
 			info.PerformanceBusinessRejection = true
+			info.StreamStatus.MarkCompleted()
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
 		}
 		info.ObserveResponseModel(ojson.Get(data, "modelVersion").Str)
+		markGeminiBlockedFinish(c, info, &geminiResponse)
 		for _, candidate := range geminiResponse.Candidates {
 			if candidate.FinishReason == nil || *candidate.FinishReason == "" || *candidate.FinishReason == "FINISH_REASON_UNSPECIFIED" {
 				continue
-			}
-			switch *candidate.FinishReason {
-			case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
-				info.PerformanceBusinessRejection = true
 			}
 			info.StreamStatus.MarkCompleted()
 		}
@@ -267,6 +302,11 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	if streamErr == nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF && info.StreamStatus.ResponseOutcome() == "" {
+		info.StreamStatus.MarkIncomplete("missing_terminal")
+		streamErr = errors.New("Gemini stream ended without a terminal event")
+		info.StreamStatus.RecordError(streamErr.Error())
+	}
 
 	if !hasBillableUsageMetadata {
 		if info.ReceivedResponseCount > 0 {
@@ -462,6 +502,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		return &usage, nil
 	}
+	markGeminiBlockedFinish(c, info, &geminiResponse)
 	fullTextResponse := responseGeminiChat2OpenAI(c, &geminiResponse)
 	fullTextResponse.Model = info.UpstreamModelName
 	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)

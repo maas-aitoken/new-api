@@ -80,6 +80,7 @@ export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
     channel: true,
     resource_pool: true,
     models: true,
+    model_pricing: true,
     redemption: true,
     user: true,
     setting: true,

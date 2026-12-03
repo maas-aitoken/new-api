@@ -3,19 +3,23 @@ package service
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/observability"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service/capability"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/gin-gonic/gin"
@@ -32,13 +36,12 @@ const (
 )
 
 // fakeJev answers by the current task: "hard" is a very difficult coding task,
-// "careful" and "frugal" the same task from a user who stresses capability or
-// cost, "ok" is unclassifiable, "still broken" is unclassifiable too but would
+// "ok" is unclassifiable, "still broken" is unclassifiable too but would
 // gain from a larger model, "split" spreads the task type over several leaves
 // so that the most probable one stays well below half, anything else is a
-// simple question. Every answer continues the previous task and leans balanced
-// unless the task says otherwise. It expects the key and model that
-// useAutoRouterSetting configures, and that every request asks the mode question.
+// simple question. Every answer continues the previous task unless the task
+// says otherwise. It expects the key and model that useAutoRouterSetting
+// configures, and that no request asks the retired mode question.
 func fakeJev(t *testing.T, calls *atomic.Int32, delay time.Duration) *httptest.Server {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -54,26 +57,18 @@ func fakeJev(t *testing.T, calls *atomic.Int32, delay time.Duration) *httptest.S
 		require.NoError(t, common.DecodeJson(r.Body, &payload))
 		assert.Equal(t, "Bearer "+testJevAPIKey, r.Header.Get("Authorization"))
 		assert.Equal(t, testJevModel, payload.Model)
-		asked := payload.Questions["mode"]
-		assert.Equal(t, "choice", asked.Type, "不论令牌用哪种偏好，每次都问 mode")
-		criteria, _ := asked.Criteria.(map[string]any)
-		assert.Len(t, criteria, len(autorouter.Preferences))
-		for _, preference := range autorouter.Preferences {
-			assert.Contains(t, criteria, preference)
-		}
-		taskType, difficulty, mode := "general.chat", "0", autorouter.PreferenceBalanced
-		probabilities, benefit := "", "0.1"
+		assert.NotContains(t, payload.Questions, "mode", "jev 不再判断 mode")
+		taskType, difficulty := "general.chat", "0"
+		probabilities, benefit, taskChange := "", "0.1", "0.1"
 		switch payload.State["current_task"] {
 		case "hard":
 			taskType, difficulty = "code.build", "3"
-		case "careful":
-			taskType, difficulty, mode = "code.build", "3", autorouter.PreferenceCapability
-		case "frugal":
-			taskType, difficulty, mode = "code.build", "3", autorouter.PreferenceCost
 		case "ok":
 			taskType = autorouter.TaskTypeUnknown
 		case "still broken":
 			taskType, benefit = autorouter.TaskTypeUnknown, "0.8"
+		case "new":
+			taskType, taskChange = "general.chat", "1.0"
 		case "split":
 			// 概率最高的叶子是 general.chat，但只有 0.4；code 下的两个叶子加起来 0.6。
 			difficulty = "3"
@@ -82,19 +77,10 @@ func fakeJev(t *testing.T, calls *atomic.Int32, delay time.Duration) *httptest.S
 		if probabilities == "" {
 			probabilities = `"` + taskType + `":0.9`
 		}
-		var modeShares []string
-		for _, preference := range autorouter.Preferences {
-			share := "0.05"
-			if preference == mode {
-				share = "0.9"
-			}
-			modeShares = append(modeShares, `"`+preference+`":`+share)
-		}
 		_, _ = w.Write([]byte(`{"answers":{
 			"task_type":{"type":"choice","choice":"` + taskType + `","probabilities":{` + probabilities + `}},
-			"mode":{"type":"choice","choice":"` + mode + `","probabilities":{` + strings.Join(modeShares, ",") + `}},
 			"difficulty":{"type":"score","probabilities":{"` + difficulty + `":0.8}},
-			"task_change":{"type":"noul","noul":0.1},
+			"task_change":{"type":"noul","noul":` + taskChange + `},
 			"larger_model_benefit":{"type":"noul","noul":` + benefit + `}}}`))
 	}))
 	t.Cleanup(server.Close)
@@ -118,6 +104,11 @@ func useAutoRouterSetting(t *testing.T, endpoint string, timeoutMs int) {
 	setting.RankSources = map[string]string{"taxonomy_version": autorouter.TaxonomyVersion}
 	setting.DifficultyEfforts = []string{"low", "medium", "high", "xhigh"}
 	setting.DefaultEffort = "medium"
+	setting.PreferenceWeights = autorouter.PreferenceWeights{
+		autorouter.PreferenceCapability: {Quality: 1, Cost: 0},
+		autorouter.PreferenceBalanced:   {Quality: 0.93, Cost: 0.07},
+		autorouter.PreferenceCost:       {Quality: 0.7, Cost: 0.3},
+	}
 }
 
 func newAutoRouterContext(tokenID int, body string) *gin.Context {
@@ -192,7 +183,7 @@ func TestResolveAutoModelFollowsPreviousRoute(t *testing.T) {
 	continued, err := ResolveAutoModel(newAutoRouterContext(9201, `{"messages":[
 		{"role":"user","content":"hard"},{"role":"assistant","content":"done"},{"role":"user","content":"rename it"}]}`), allModelsAvailable)
 	require.NoError(t, err)
-	assert.Equal(t, "coder-xhigh", continued.ResolvedModel, "a continuation keeps the model and never lowers the effort")
+	assert.Equal(t, "coder-low", continued.ResolvedModel, "a continuation keeps the model and lowers the effort when the current task is easier and larger-model benefit is low")
 	assert.Equal(t, autorouter.SourceJev, continued.Source)
 	assert.Equal(t, "general.chat", continued.Decision.TaskType)
 	assert.True(t, continued.EffortOverride)
@@ -205,6 +196,69 @@ func TestResolveAutoModelFollowsPreviousRoute(t *testing.T) {
 	assert.Equal(t, "coder-max", retried.ResolvedModel)
 	assert.Equal(t, autorouter.SourceJev, retried.Source)
 	assert.True(t, retried.EffortOverride, "档位由这次判断定下，覆盖客户端的推理字段")
+}
+
+// 只有上一轮的模型出自正确分类时，本轮的分类才延续它。上一轮 jev 失败、判断不合法或任务类型是
+// unknown 时那个模型是兜底来的，本轮分类出任务类型就按本轮的榜单选；本轮仍没有分类时照旧沿用。
+func TestResolveAutoModelContinuesOnlyAClassifiedPreviousRoute(t *testing.T) {
+	var calls atomic.Int32
+	jev := fakeJev(t, &calls, 0).URL
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(failing.Close)
+	useAutoRouterSetting(t, jev, 1000)
+	setting := autorouter_setting.GetAutoRouterSetting()
+	setting.ContinuationTaskChange = 0.5
+	turn := func(previous, current string) string {
+		return `{"messages":[{"role":"user","content":"` + previous + `"},{"role":"assistant","content":"done"},{"role":"user","content":"` + current + `"}]}`
+	}
+
+	t.Run("a classified request after an unknown one ranks again", func(t *testing.T) {
+		first, err := ResolveAutoModel(newAutoRouterContext(9261, `{"messages":[{"role":"user","content":"ok"}]}`), allModelsAvailable)
+		require.NoError(t, err)
+		require.Equal(t, "general-medium", first.ResolvedModel)
+
+		next, err := ResolveAutoModel(newAutoRouterContext(9261, turn("ok", "rename it")), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, autorouter.Route{Profile: "general.chat", Model: "chat", Effort: "low"}, next.Route, "task_change 低也不延续兜底来的 general")
+		assert.Equal(t, autorouter.SourceJev, next.Source)
+		require.NotNil(t, next.Trace.Continuation)
+		assert.True(t, next.Trace.Continuation.PreviousFallback)
+		assert.False(t, next.Trace.Continuation.Continued)
+
+		again, err := ResolveAutoModel(newAutoRouterContext(9261, turn("ok", "ok")), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, "general-medium", again.ResolvedModel, "本轮仍是 unknown 时照旧沿用上一轮的兜底模型")
+		assert.Equal(t, autorouter.SourceInherit, again.Source)
+	})
+
+	t.Run("a classified request after a jev failure ranks again", func(t *testing.T) {
+		t.Setenv("JEV_ENDPOINT", failing.URL)
+		first, err := ResolveAutoModel(newAutoRouterContext(9262, `{"messages":[{"role":"user","content":"hard"}]}`), allModelsAvailable)
+		t.Setenv("JEV_ENDPOINT", jev)
+		require.NoError(t, err)
+		require.Equal(t, "general-medium", first.ResolvedModel)
+
+		next, err := ResolveAutoModel(newAutoRouterContext(9262, turn("hard", "rename it")), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, "chat-low", next.ResolvedModel)
+		assert.True(t, next.Trace.Continuation.PreviousFallback)
+	})
+
+	t.Run("a model an unknown request kept from a classified one can still be continued", func(t *testing.T) {
+		_, err := ResolveAutoModel(newAutoRouterContext(9263, `{"messages":[{"role":"user","content":"hard"}]}`), allModelsAvailable)
+		require.NoError(t, err)
+		unknown, err := ResolveAutoModel(newAutoRouterContext(9263, turn("hard", "ok")), allModelsAvailable)
+		require.NoError(t, err)
+		require.Equal(t, "coder-xhigh", unknown.ResolvedModel)
+
+		next, err := ResolveAutoModel(newAutoRouterContext(9263, turn("ok", "rename it")), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, "coder-low", next.ResolvedModel, "coder 出自 hard 的正确分类，unknown 一轮只是沿用它；本轮变简单且收益低时保留模型并降档")
+		require.NotNil(t, next.Trace.Continuation)
+		assert.True(t, next.Trace.Continuation.Continued)
+	})
 }
 
 // 概率最高的叶子哪怕只有 0.4，也按它的榜单选模型，code 下两个叶子加起来更高也不改走大类。
@@ -281,22 +335,182 @@ func TestResolveAutoModelOnlyPicksAvailableModels(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestResolveAutoModelRecomputesRouteFromCachedDecision(t *testing.T) {
+func TestResolveAutoModelKeepsTurnRouteUntilItIsUnavailable(t *testing.T) {
 	var calls atomic.Int32
 	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
 	body := `{"messages":[{"role":"user","content":"hard"}]}`
 
-	// 第一次只有兜底模型可用（比如这次请求带图，别的模型能力不满足）。
 	first, err := ResolveAutoModel(newAutoRouterContext(9411, body), candidatesFrom(func(model string) bool { return model == "general" }))
 	require.NoError(t, err)
 	assert.Equal(t, "general", first.ResolvedModel)
 
-	// 同一条指令的下一次请求所有模型都可用：不能被上一次的选择钉住，也不必再调 jev。
 	second, err := ResolveAutoModel(newAutoRouterContext(9411, body), allModelsAvailable)
 	require.NoError(t, err)
-	assert.Equal(t, "coder-xhigh", second.ResolvedModel)
+	assert.Equal(t, "general-xhigh", second.ResolvedModel, "更多模型可用时，本轮仍用已选定的模型，只按可用变体落到对应档位")
 	assert.Equal(t, autorouter.SourceCache, second.Source)
+
+	third, err := ResolveAutoModel(newAutoRouterContext(9411, body), candidatesFrom(func(model string) bool { return !strings.HasPrefix(model, "general") }))
+	require.NoError(t, err)
+	assert.Equal(t, "coder-xhigh", third.ResolvedModel, "已选定的模型不可用时，按缓存的判断重新选")
+	assert.Equal(t, autorouter.SourceCache, third.Source)
 	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestResolveAutoModelReusesRouteWithinCurrentTurn(t *testing.T) {
+	var calls atomic.Int32
+	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+	setting := autorouter_setting.GetAutoRouterSetting()
+	setting.TaskModels = map[string][]string{
+		"code.build":   {"coder"},
+		"general.chat": {"chat", "general"},
+	}
+	setting.TaskScores = map[string]map[string]float64{
+		"code.build":   {"coder": 1},
+		"general.chat": {"chat": 0.9, "general": 0.95},
+	}
+	prices := map[string]float64{"chat": 10, "general": 1, "coder": 1}
+	candidates := func(allowed func(string) bool) AutoCandidates {
+		return AutoCandidates{
+			Serves:   func(name string, _ bool) bool { return allowed(name) },
+			Channels: func(string) []int { return nil },
+			Price: func(name string) (float64, bool) {
+				price, ok := prices[name]
+				return price, ok
+			},
+		}
+	}
+
+	_, err := ResolveAutoModel(newAutoRouterContext(9414, `{"messages":[{"role":"user","content":"hard"}]}`), candidates(func(name string) bool {
+		return name == "coder"
+	}))
+	require.NoError(t, err)
+
+	newTurn := `{"metadata":{"user_id":{"session_id":"sess-a"}},"messages":[
+		{"role":"user","content":"hard"},
+		{"role":"assistant","content":"done"},
+		{"role":"user","content":"new"}
+	]}`
+	first, err := ResolveAutoModel(newAutoRouterContext(9414, newTurn), candidates(func(name string) bool {
+		return name == "chat"
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, "chat", first.ResolvedModel)
+
+	second, err := ResolveAutoModel(newAutoRouterContext(9414, newTurn), candidates(func(name string) bool {
+		return name == "chat" || name == "general" || name == "coder"
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, "chat", second.ResolvedModel)
+	assert.Equal(t, autorouter.SourceCache, second.Source)
+	assert.Equal(t, int32(2), calls.Load())
+
+	otherSession, err := ResolveAutoModel(newAutoRouterContext(9414, strings.Replace(newTurn, "sess-a", "sess-b", 1)), candidates(func(name string) bool {
+		return name == "chat" || name == "general" || name == "coder"
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, "general", otherSession.ResolvedModel, "另一个会话使用独立的路由缓存")
+	assert.Equal(t, int32(2), calls.Load(), "同一句话的判断仍可跨会话复用")
+}
+
+func TestResolveAutoModelKeepsSessionEffortOverrideAfterTurnReuse(t *testing.T) {
+	var calls atomic.Int32
+	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+	session := "sess-effort"
+	hard := `{"client_metadata":{"session_id":"` + session + `"},"messages":[{"role":"user","content":"hard"}]}`
+	_, err := ResolveAutoModel(newAutoRouterContext(9415, hard), allModelsAvailable)
+	require.NoError(t, err)
+
+	serves := AutoCandidates{
+		Serves: func(name string, ignoreClientReasoning bool) bool {
+			if ignoreClientReasoning {
+				return name == "general"
+			}
+			return name == "coder" || name == "coder-xhigh"
+		},
+		Channels: func(string) []int { return nil },
+	}
+	unknown := `{"client_metadata":{"session_id":"` + session + `"},"messages":[
+		{"role":"user","content":"hard"},
+		{"role":"assistant","content":"done"},
+		{"role":"user","content":"ok"}
+	]}`
+	_, err = ResolveAutoModel(newAutoRouterContext(9415, unknown), serves)
+	require.NoError(t, err)
+	_, err = ResolveAutoModel(newAutoRouterContext(9415, unknown), serves)
+	require.NoError(t, err)
+
+	subAgent, err := ResolveAutoModel(newAutoRouterContext(9415, encryptedSubAgentBody(session)), serves)
+	require.NoError(t, err)
+	assert.Equal(t, "coder-xhigh", subAgent.ResolvedModel)
+	assert.False(t, subAgent.EffortOverride)
+}
+
+func TestResolveAutoRetryUpdatesSessionRoute(t *testing.T) {
+	var calls atomic.Int32
+	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+	setting := autorouter_setting.GetAutoRouterSetting()
+	setting.DefaultModels = []string{"general"}
+	session := "sess-retry"
+	c := newAutoRouterContext(9416, `{"client_metadata":{"session_id":"`+session+`"},"messages":[{"role":"user","content":"hard"}]}`)
+	_, err := ResolveAutoModel(c, allModelsAvailable)
+	require.NoError(t, err)
+	assert.Equal(t, "coder-xhigh", GetAutoRouterResult(c).ResolvedModel)
+
+	ExcludeAutoModel(c, "coder")
+	retry, ok := ResolveAutoRetryModel(c, allModelsAvailable)
+	require.True(t, ok)
+	assert.Equal(t, "general-xhigh", retry.ResolvedModel)
+	RememberAutoRetrySuccess(c)
+
+	subAgent, err := ResolveAutoModel(newAutoRouterContext(9416, encryptedSubAgentBody(session)), allModelsAvailable)
+	require.NoError(t, err)
+	assert.Equal(t, "general-xhigh", subAgent.ResolvedModel, "无文本子 agent 应继承重试后的会话路由")
+}
+
+func TestResolveAutoRetryUpdatesInheritedSessionRoute(t *testing.T) {
+	var calls atomic.Int32
+	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+	session := "sess-inherited-retry"
+	_, err := ResolveAutoModel(newAutoRouterContext(9417, `{"client_metadata":{"session_id":"`+session+`"},"messages":[{"role":"user","content":"hard"}]}`), allModelsAvailable)
+	require.NoError(t, err)
+
+	retryContext := newAutoRouterContext(9417, encryptedSubAgentBody(session))
+	inherited, err := ResolveAutoModel(retryContext, allModelsAvailable)
+	require.NoError(t, err)
+	assert.Equal(t, "coder-xhigh", inherited.ResolvedModel)
+	ExcludeAutoModel(retryContext, "coder")
+	retry, ok := ResolveAutoRetryModel(retryContext, allModelsAvailable)
+	require.True(t, ok)
+	assert.Equal(t, "general-medium", retry.ResolvedModel)
+	RememberAutoRetrySuccess(retryContext)
+
+	next, err := ResolveAutoModel(newAutoRouterContext(9417, encryptedSubAgentBody(session)), allModelsAvailable)
+	require.NoError(t, err)
+	assert.Equal(t, "general-medium", next.ResolvedModel, "后续无文本子 agent 应继承重试后的会话路由")
+}
+
+func TestResolveAutoRetryDoesNotOverwriteSessionRouteForAgent(t *testing.T) {
+	var calls atomic.Int32
+	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+	session := "sess-agent-retry"
+	_, err := ResolveAutoModel(newAutoRouterContext(9418, `{"client_metadata":{"session_id":"`+session+`"},"messages":[{"role":"user","content":"hard"}]}`), allModelsAvailable)
+	require.NoError(t, err)
+
+	agent := `{"client_metadata":{"session_id":"` + session + `"},"messages":[
+		{"role":"user","content":"hard"},
+		{"role":"assistant","content":"done"},
+		{"role":"user","content":"Message Type: NEW_TASK\nTask name: /root/child\nSender: /root\nPayload: hard"}
+	]}`
+	retryContext := newAutoRouterContext(9418, agent)
+	_, err = ResolveAutoModel(retryContext, allModelsAvailable)
+	require.NoError(t, err)
+	ExcludeAutoModel(retryContext, "coder")
+	_, ok := ResolveAutoRetryModel(retryContext, allModelsAvailable)
+	require.True(t, ok)
+
+	next, err := ResolveAutoModel(newAutoRouterContext(9418, encryptedSubAgentBody(session)), allModelsAvailable)
+	require.NoError(t, err)
+	assert.Equal(t, "coder-xhigh", next.ResolvedModel, "带明文任务的子 agent 重试不能覆盖人类轮次的会话路由")
 }
 
 func TestResolveAutoModelSkipsJevWhenNothingIsRoutable(t *testing.T) {
@@ -310,7 +524,7 @@ func TestResolveAutoModelSkipsJevWhenNothingIsRoutable(t *testing.T) {
 	assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyAutoRouted), "a request that resolved to no model is not marked")
 }
 
-// 候选的用户价格从 AutoCandidates.Price 进来，按榜单选模型时在榜单分接近的模型里选更便宜的。
+// 候选的用户价格从 AutoCandidates.Price 进来，与榜单分归一化后加权比较。
 func TestResolveAutoModelPicksByQualityAndPrice(t *testing.T) {
 	var calls atomic.Int32
 	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
@@ -325,7 +539,7 @@ func TestResolveAutoModelPicksByQualityAndPrice(t *testing.T) {
 	}
 	body := `{"messages":[{"role":"user","content":"hard"}]}`
 
-	t.Run("the cheaper model wins when the scores are close", func(t *testing.T) {
+	t.Run("the cost weight gives a cheaper model a higher cost score", func(t *testing.T) {
 		result, err := ResolveAutoModel(newAutoRouterContext(9801, body), candidates(func(model string) (float64, bool) {
 			price, ok := prices[model]
 			return price, ok
@@ -335,6 +549,7 @@ func TestResolveAutoModelPicksByQualityAndPrice(t *testing.T) {
 		require.NotNil(t, result.Pick)
 		assert.Equal(t, "sonnet-m", result.Pick.Chosen)
 		assert.Len(t, result.Pick.Band, 2)
+		assert.Less(t, result.Pick.Band[0].CostPenalty, result.Pick.Band[1].CostPenalty)
 		assert.Equal(t, autorouter.PreferenceBalanced, result.Preference, "没设偏好的 key 走平台默认，出厂是均衡")
 	})
 
@@ -343,10 +558,10 @@ func TestResolveAutoModelPicksByQualityAndPrice(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyTokenAutoPreference, autorouter.PreferenceCapability)
 		result, err := ResolveAutoModel(c, candidates(func(model string) (float64, bool) { return prices[model], true }))
 		require.NoError(t, err)
-		assert.Equal(t, "opus-m-xhigh", result.ResolvedModel)
+		assert.Equal(t, "sonnet-m-xhigh", result.ResolvedModel)
 		assert.Equal(t, autorouter.PreferenceCapability, result.Preference)
 		require.NotNil(t, result.Pick)
-		assert.Len(t, result.Pick.Band, 1)
+		assert.Len(t, result.Pick.Band, 2)
 	})
 
 	t.Run("a key without a preference follows a changed platform default", func(t *testing.T) {
@@ -355,7 +570,7 @@ func TestResolveAutoModelPicksByQualityAndPrice(t *testing.T) {
 		t.Cleanup(func() { setting.DefaultPreference = previous })
 		result, err := ResolveAutoModel(newAutoRouterContext(9805, body), candidates(func(model string) (float64, bool) { return prices[model], true }))
 		require.NoError(t, err)
-		assert.Equal(t, "opus-m-xhigh", result.ResolvedModel)
+		assert.Equal(t, "sonnet-m-xhigh", result.ResolvedModel)
 		assert.Equal(t, autorouter.PreferenceCapability, result.Preference)
 	})
 
@@ -372,78 +587,6 @@ func TestResolveAutoModelPicksByQualityAndPrice(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "opus-m-xhigh", result.ResolvedModel)
 		assert.Nil(t, result.Pick)
-	})
-}
-
-// 自适应偏好：令牌不定档位，每次请求按 jev 的 mode 判断从三档权重里读出本次的成本权重。
-func TestResolveAutoModelAdaptivePreferenceReadsTheWeightFromTheModeAnswer(t *testing.T) {
-	var calls atomic.Int32
-	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
-	setting := autorouter_setting.GetAutoRouterSetting()
-	setting.TaskModels = map[string][]string{"code.build": {"opus-m", "sonnet-m", "haiku-m"}}
-	setting.TaskScores = map[string]map[string]float64{"code.build": {"opus-m": 0.97, "sonnet-m": 0.95, "haiku-m": 0.89}}
-	prices := map[string]float64{"opus-m": 20, "sonnet-m": 8, "haiku-m": 2}
-	candidates := candidatesFrom(func(string) bool { return true })
-	candidates.Price = func(model string) (float64, bool) {
-		price, ok := prices[model]
-		return price, ok
-	}
-	resolve := func(t *testing.T, tokenID int, preference, instruction string) *autorouter.Result {
-		c := newAutoRouterContext(tokenID, `{"messages":[{"role":"user","content":"`+instruction+`"}]}`)
-		if preference != "" {
-			common.SetContextKey(c, constant.ContextKeyTokenAutoPreference, preference)
-		}
-		result, err := ResolveAutoModel(c, candidates)
-		require.NoError(t, err)
-		return result
-	}
-
-	t.Run("the stronger the user stresses capability, the higher the model it picks", func(t *testing.T) {
-		for i, tt := range []struct {
-			instruction string
-			wantModel   string
-			wantWeight  float64
-		}{
-			{"careful", "opus-m-xhigh", 0.0105},
-			{"hard", "sonnet-m-xhigh", 0.07},
-			{"frugal", "haiku-m-xhigh", 0.2655},
-		} {
-			result := resolve(t, 9631+i, autorouter.PreferenceAdaptive, tt.instruction)
-			assert.Equal(t, tt.wantModel, result.ResolvedModel, tt.instruction)
-			assert.Equal(t, autorouter.PreferenceAdaptive, result.Preference)
-			require.NotNil(t, result.Pick, tt.instruction)
-			assert.InDelta(t, tt.wantWeight, result.Pick.Weight, 1e-9, tt.instruction)
-			require.NotNil(t, result.Trace.Mode, tt.instruction)
-			assert.InDelta(t, tt.wantWeight, result.Trace.Mode.Weight, 1e-9, tt.instruction)
-			assert.Empty(t, result.Trace.Mode.Reason)
-		}
-	})
-	t.Run("a fixed preference still asks the mode question but ignores the answer", func(t *testing.T) {
-		result := resolve(t, 9634, autorouter.PreferenceCapability, "frugal")
-		assert.Equal(t, "opus-m-xhigh", result.ResolvedModel)
-		assert.Nil(t, result.Trace.Mode)
-	})
-	t.Run("the weight is read again from the tiers when the judgment comes from the cache", func(t *testing.T) {
-		before := calls.Load()
-		first := resolve(t, 9635, autorouter.PreferenceAdaptive, "frugal")
-		assert.Equal(t, "haiku-m-xhigh", first.ResolvedModel)
-		assert.Equal(t, before+1, calls.Load())
-
-		saved := setting.CostWeights
-		setting.CostWeights = map[string]float64{"capability": 0, "balanced": 0.03, "cost": 0.05}
-		t.Cleanup(func() { setting.CostWeights = saved })
-		second := resolve(t, 9635, autorouter.PreferenceAdaptive, "frugal")
-		assert.Equal(t, before+1, calls.Load(), "命中判断缓存，不再调 jev")
-		assert.Equal(t, autorouter.SourceCache, second.Source)
-		assert.Equal(t, "sonnet-m-xhigh", second.ResolvedModel, "平台改了三档权重，同一个判断读出的权重跟着变")
-		assert.Equal(t, autorouter.TierWeights{Capability: 0, Balanced: 0.03, Cost: 0.05}, second.Trace.Mode.Tiers)
-	})
-	t.Run("a request that is never judged takes the balanced weight", func(t *testing.T) {
-		result := resolve(t, 9636, autorouter.PreferenceAdaptive, "[SUGGESTION MODE: next prompt]")
-		assert.Equal(t, autorouter.JudgmentAuxiliary, result.Trace.Judgment)
-		require.NotNil(t, result.Trace.Mode)
-		assert.Equal(t, autorouter.ModeNoAnswer, result.Trace.Mode.Reason)
-		assert.Equal(t, 0.07, result.Trace.Mode.Weight)
 	})
 }
 
@@ -660,7 +803,7 @@ func TestResolveAutoModelTrace(t *testing.T) {
 		second, err := ResolveAutoModel(newAutoRouterContext(9901, body), allModelsAvailable)
 		require.NoError(t, err)
 		assert.Equal(t, autorouter.JudgmentCache, second.Trace.Judgment)
-		assert.Equal(t, trace.Ladder, second.Trace.Ladder, "同一个判断、同样的可用集合，走出同样的榜单")
+		assert.Equal(t, []autorouter.LadderStep{{Profile: "code.build", Outcome: autorouter.OutcomeInherited, Model: "coder"}}, second.Trace.Ladder, "同一轮的后续请求沿用本轮已选的路由")
 	})
 
 	t.Run("a jev failure, then the failure marker", func(t *testing.T) {
@@ -868,8 +1011,10 @@ func TestResolveAutoModelRouteLogModes(t *testing.T) {
 			hard := `{"messages":[{"role":"user","content":"hard"}]}`
 
 			for _, body := range []string{hard, hard, `{"messages":[{"role":"user","content":"[SUGGESTION MODE: next prompt]"}]}`} {
-				_, err := ResolveAutoModel(newAutoRouterContext(tokenID, body), allModelsAvailable)
+				ctx := newAutoRouterContext(tokenID, body)
+				_, err := ResolveAutoModel(ctx, allModelsAvailable)
 				require.NoError(t, err)
+				FinalizeAutoRouteLog(ctx)
 			}
 			_, err := ResolveAutoModel(newAutoRouterContext(tokenID, hard), candidatesFrom(func(string) bool { return false }))
 			require.Error(t, err)
@@ -892,8 +1037,10 @@ func TestResolveAutoModelRouteLogModes(t *testing.T) {
 		collect := captureAutoRouteLogs(t)
 
 		for range 2 {
-			_, err := ResolveAutoModel(newAutoRouterContext(9959, `{"messages":[{"role":"user","content":"hard"}]}`), allModelsAvailable)
+			ctx := newAutoRouterContext(9959, `{"messages":[{"role":"user","content":"hard"}]}`)
+			_, err := ResolveAutoModel(ctx, allModelsAvailable)
 			require.NoError(t, err)
+			FinalizeAutoRouteLog(ctx)
 		}
 
 		var got []string
@@ -915,8 +1062,10 @@ func TestAutoRouteLogRowCarriesTheRequestAndTheOutcome(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyUsingGroup, "vip")
 		return c
 	}
-	_, err := ResolveAutoModel(newContext(9960, "req-routed", `{"experiment_id":"tau3_bench_2026_11_12_18_10","messages":[{"role":"user","content":"hard"}]}`), allModelsAvailable)
+	routedCtx := newContext(9960, "req-routed", `{"experiment_id":"tau3_bench_2026_11_12_18_10","messages":[{"role":"user","content":"hard"}]}`)
+	_, err := ResolveAutoModel(routedCtx, allModelsAvailable)
 	require.NoError(t, err)
+	FinalizeAutoRouteLog(routedCtx)
 	_, err = ResolveAutoModel(newContext(9960, "req-failed", `{"messages":[{"role":"user","content":"hard"}]}`), candidatesFrom(func(string) bool { return false }))
 	require.Error(t, err)
 
@@ -936,6 +1085,7 @@ func TestAutoRouteLogRowCarriesTheRequestAndTheOutcome(t *testing.T) {
 	assert.Equal(t, "coder-xhigh", detail["result"].(map[string]any)["resolved_model"])
 	assert.Equal(t, autorouter.JudgmentLive, detail["trace"].(map[string]any)["judgment"])
 	assert.NotContains(t, detail, "error")
+	assert.NotContains(t, detail, "attempts", "没有重试时不重复记录请求尝试")
 
 	assert.Equal(t, model.AutoRouteOutcomeFailed, failed.Outcome)
 	assert.Equal(t, "req-failed", failed.RequestId)
@@ -965,19 +1115,38 @@ func TestNewAutoRouteLogDerivesEffortLatencyAndColumnWidths(t *testing.T) {
 	}
 	c := newAutoRouterContext(9961, "{}")
 	for _, tt := range tests {
-		assert.Equal(t, tt.want, newAutoRouteLog(c, &tt.result, nil).Effort, tt.name)
+		assert.Equal(t, tt.want, newAutoRouteLog(c, &tt.result, nil, "").Effort, tt.name)
 	}
 
 	calledJev := route("coder", "coder")
 	calledJev.Jev = &autorouter.JevCall{LatencyMs: 37}
-	assert.Equal(t, int64(37), newAutoRouteLog(c, &calledJev, nil).JevLatencyMs)
-	assert.Zero(t, newAutoRouteLog(c, &inBody, nil).JevLatencyMs, "没调 jev 的请求没有延迟")
+	assert.Equal(t, int64(37), newAutoRouteLog(c, &calledJev, nil, "").JevLatencyMs)
+	assert.Zero(t, newAutoRouteLog(c, &inBody, nil, "").JevLatencyMs, "没调 jev 的请求没有延迟")
 
 	long := route(strings.Repeat("长", 300), "x")
 	long.Decision = &autorouter.Decision{TaskType: strings.Repeat("t", 100)}
-	entry := newAutoRouteLog(c, &long, nil)
+	entry := newAutoRouteLog(c, &long, nil, "")
 	assert.Len(t, []rune(entry.Model), 255, "超出列宽的值要截断，否则整批 INSERT 会失败")
 	assert.Len(t, entry.TaskType, 64)
+}
+
+func TestAutoRouteLogKeepsOriginalRequestParametersAfterRelayRewrite(t *testing.T) {
+	var calls atomic.Int32
+	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+	autorouter_setting.GetAutoRouterSetting().RouteLogMode = autorouter_setting.RouteLogAll
+	collect := captureAutoRouteLogs(t)
+	c := newAutoRouterContext(9963, `{"model":"auto","experiment_id":"tau3_bench_1","messages":[{"role":"user","content":"hard"}]}`)
+
+	_, err := ResolveAutoModel(c, allModelsAvailable)
+	require.NoError(t, err)
+	rewritten, err := common.CreateBodyStorage([]byte(`{"model":"coder-xhigh","experiment_id":"tau3_bench_1","messages":[{"role":"user","content":"hard"}]}`))
+	require.NoError(t, err)
+	c.Set(common.KeyBodyStorage, rewritten)
+	FinalizeAutoRouteLog(c)
+
+	logs := collect()
+	require.Len(t, logs, 1)
+	assert.JSONEq(t, `{"model":"auto","experiment_id":"tau3_bench_1"}`, logs[0].RequestParams)
 }
 
 // 请求参数是去掉对话内容后的整个请求体，评测框架经 extra_body 并进来的任意字段都在里面；
@@ -990,68 +1159,271 @@ func TestNewAutoRouteLogKeepsTheRequestParametersButNotTheConversation(t *testin
 		return c
 	}
 
-	chat := newAutoRouteLog(newContext("/v1/chat/completions", `{"model":"auto","experiment_id":"tau3_bench_1","run":{"team":"search"},"messages":[{"role":"user","content":"secret prompt"}]}`), result, nil)
+	chat := newAutoRouteLog(newContext("/v1/chat/completions", `{"model":"auto","experiment_id":"tau3_bench_1","run":{"team":"search"},"messages":[{"role":"user","content":"secret prompt"}]}`), result, nil, "")
 	assert.JSONEq(t, `{"model":"auto","experiment_id":"tau3_bench_1","run":{"team":"search"}}`, chat.RequestParams)
 
-	claude := newAutoRouteLog(newContext("/v1/messages", `{"system":"secret","messages":[],"max_tokens":8}`), result, nil)
+	claude := newAutoRouteLog(newContext("/v1/messages", `{"system":"secret","messages":[],"max_tokens":8}`), result, nil, "")
 	assert.Equal(t, `{"max_tokens":8}`, claude.RequestParams)
 
-	unknown := newAutoRouteLog(newContext("/v1/embeddings", `{"model":"auto"}`), result, nil)
+	unknown := newAutoRouteLog(newContext("/v1/embeddings", `{"model":"auto"}`), result, nil, "")
 	assert.Empty(t, unknown.RequestParams)
 
-	oversized := newAutoRouteLog(newContext("/v1/chat/completions", `{"keep":1,"big":"`+strings.Repeat("x", model.AutoRouteLogParamsMax)+`"}`), result, nil)
+	oversized := newAutoRouteLog(newContext("/v1/chat/completions", `{"keep":1,"big":"`+strings.Repeat("x", model.AutoRouteLogParamsMax)+`"}`), result, nil, "")
 	assert.Equal(t, `{"keep":1}`, oversized.RequestParams, "a field that does not fit is left out whole")
 }
 
-// 详情超过上限时依次去掉最占地方的部分：比较候选带、整个路由结果，最后只剩一个空对象。
-func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
-	band := make([]autorouter.Candidate, 2000)
-	probabilities := make(map[string]float64, 4000)
-	ladder := make([]autorouter.LadderStep, 1500)
-	for i := range band {
-		band[i] = autorouter.Candidate{Model: "model-" + strconv.Itoa(i), Score: 0.9, Price: 1}
-	}
-	for i := range 4000 {
-		probabilities["task-"+strconv.Itoa(i)] = 0.5
-	}
-	for i := range ladder {
-		ladder[i] = autorouter.LadderStep{Profile: "general", Outcome: autorouter.OutcomeNone}
-	}
-	build := func(pick *autorouter.Pick, decision *autorouter.Decision, steps []autorouter.LadderStep) *autorouter.Result {
-		return &autorouter.Result{
-			Route: autorouter.Route{Model: "coder"}, Pick: pick, Decision: decision,
-			Trace: &autorouter.Trace{Judgment: autorouter.JudgmentLive, Ladder: steps},
-		}
-	}
-	tests := []struct {
-		name       string
-		result     *autorouter.Result
-		wantResult bool
-		wantPick   bool
-		wantTrace  bool
-	}{
-		{"fits as is", build(&autorouter.Pick{Chosen: "coder", Band: band[:3]}, nil, nil), true, true, true},
-		{"the comparison band goes first", build(&autorouter.Pick{Chosen: "coder", Band: band}, nil, nil), true, false, true},
-		{"then the route result", build(nil, &autorouter.Decision{TaskTypeProbabilities: probabilities}, nil), false, false, true},
-		{"nothing fits", build(nil, nil, ladder), false, false, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			encoded := encodeAutoRouteDetail(tt.result, errors.New("no model"))
+type autoRouteCollectionTruncationView struct {
+	Total              int      `json:"total"`
+	Kept               int      `json:"kept"`
+	OmittedProbability *float64 `json:"omitted_probability,omitempty"`
+}
 
-			assert.LessOrEqual(t, len(encoded), model.AutoRouteLogDetailMax)
-			var detail map[string]any
-			require.NoError(t, common.UnmarshalJsonStr(encoded, &detail))
-			assert.Equal(t, tt.wantResult, detail["result"] != nil, "result")
-			assert.Equal(t, tt.wantTrace, detail["trace"] != nil, "trace")
-			if tt.wantResult {
-				assert.Equal(t, tt.wantPick, detail["result"].(map[string]any)["pick"] != nil, "pick")
+type autoRouteDetailView struct {
+	Result    *autorouter.Result `json:"result"`
+	Trace     *autorouter.Trace  `json:"trace"`
+	Error     string             `json:"error"`
+	Truncated *struct {
+		Collections map[string]autoRouteCollectionTruncationView `json:"collections"`
+		Fields      []string                                     `json:"fields"`
+		Strings     []string                                     `json:"strings"`
+		Reason      string                                       `json:"reason"`
+	} `json:"truncated"`
+}
+
+// 详情超限只压缩日志副本：保留可核查的比较证据和省略说明，不能改变真实选路结果。
+func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
+	t.Run("a small detail stays complete", func(t *testing.T) {
+		result := &autorouter.Result{
+			Route: autorouter.Route{Model: "coder"},
+			Pick: &autorouter.Pick{Chosen: "coder", Band: []autorouter.Candidate{
+				{Model: "coder", Score: 0.9, Price: 1, Utility: 0.9, Probability: 1},
+			}},
+			Trace: &autorouter.Trace{Judgment: autorouter.JudgmentLive},
+		}
+
+		encoded := encodeAutoRouteDetail(result, nil, "")
+		var got autoRouteDetailView
+		require.NoError(t, common.UnmarshalJsonStr(encoded, &got))
+		assert.Nil(t, got.Truncated)
+		require.NotNil(t, got.Result)
+		require.NotNil(t, got.Result.Pick)
+		assert.Len(t, got.Result.Pick.Band, 1)
+	})
+
+	t.Run("the shipped candidate comparison keeps its evidence", func(t *testing.T) {
+		policy := autorouter_setting.GetAutoRouterSetting().Policy(autorouter.PreferenceBalanced)
+		decision := &autorouter.Decision{TaskType: "data.business", Difficulty: 2}
+		shippedCount := len(policy.TaskModels[decision.TaskType])
+		require.NotZero(t, shippedCount)
+		available := func(string) bool { return true }
+		trace := &autorouter.Trace{}
+		route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, autorouter.Candidates{
+			Available: available, Overridable: available,
+			Price: func(string) (float64, bool) { return 1, true },
+			Costs: func(models []string, _ string, _ bool) (map[string]autorouter.Cost, *autorouter.PreviewOutcome) {
+				costs := make(map[string]autorouter.Cost, len(models))
+				for i, name := range models {
+					costs[name] = autorouter.Cost{Price: 1, Multiplier: 1, Channels: 2, Source: autorouter.CostSourceExpected, Capacity: float64(i%10+1) / 10, CapacityKnown: true}
+				}
+				return costs, nil
+			},
+		}, trace)
+		require.True(t, ok)
+		require.NotNil(t, pick)
+		require.Len(t, pick.Band, shippedCount)
+		result := &autorouter.Result{Route: route, ResolvedModel: route.Model, Decision: decision, Pick: pick, Trace: trace}
+		full, err := common.Marshal(autoRouteDetail{Result: result, Trace: trace})
+		require.NoError(t, err)
+		require.Greater(t, len(full), model.AutoRouteLogDetailMax)
+		beforeResult, err := common.Marshal(result)
+		require.NoError(t, err)
+		beforeTrace, err := common.Marshal(trace)
+		require.NoError(t, err)
+		originalBand := append([]autorouter.Candidate(nil), pick.Band...)
+
+		encoded := encodeAutoRouteDetail(result, nil, "")
+		assert.LessOrEqual(t, len(encoded), model.AutoRouteLogDetailMax)
+		var got autoRouteDetailView
+		require.NoError(t, common.UnmarshalJsonStr(encoded, &got))
+		require.NotNil(t, got.Result)
+		require.NotNil(t, got.Result.Pick, "超限时不能把整个比较过程删掉")
+		require.NotNil(t, got.Trace)
+		require.NotNil(t, got.Truncated)
+		assert.NotContains(t, encoded, `"requests":`, "新容量日志不再携带历史请求数")
+		kept := got.Result.Pick.Band
+		assert.Greater(t, len(kept), 16, "只在确有字节压力时省略，不能粗暴砍到固定小样本")
+		assert.Less(t, len(kept), len(originalBand))
+
+		keptModels := make(map[string]bool, len(kept))
+		originalIndexes := make(map[string]int, len(originalBand))
+		for i, candidate := range originalBand {
+			originalIndexes[candidate.Model] = i
+		}
+		previous := -1
+		for _, candidate := range kept {
+			keptModels[candidate.Model] = true
+			index, found := originalIndexes[candidate.Model]
+			require.True(t, found)
+			assert.Equal(t, originalBand[index].Capacity, candidate.Capacity, "压缩必须保留渠道容量得分")
+			assert.Greater(t, index, previous, "保留下来的候选必须维持原榜单顺序")
+			previous = index
+		}
+		highestUtility, lowestCost, firstCostMetadata := 0, 0, -1
+		for i, candidate := range originalBand {
+			if candidate.Utility > originalBand[highestUtility].Utility {
+				highestUtility = i
 			}
-			if tt.wantTrace {
-				assert.Equal(t, "no model", detail["error"])
+			cost := candidate.Price
+			if candidate.CostMultiplier > 0 {
+				cost = candidate.Cost
 			}
-		})
-	}
+			lowest := originalBand[lowestCost].Price
+			if originalBand[lowestCost].CostMultiplier > 0 {
+				lowest = originalBand[lowestCost].Cost
+			}
+			if cost < lowest {
+				lowestCost = i
+			}
+			if firstCostMetadata < 0 && candidate.CostMultiplier > 0 {
+				firstCostMetadata = i
+			}
+		}
+		assert.True(t, keptModels[pick.Chosen], "中选模型必须保留")
+		assert.True(t, keptModels[originalBand[0].Model])
+		assert.True(t, keptModels[originalBand[highestUtility].Model])
+		assert.True(t, keptModels[originalBand[lowestCost].Model])
+		assert.True(t, keptModels[originalBand[firstCostMetadata].Model])
+
+		truncation, found := got.Truncated.Collections["result.pick.band"]
+		require.True(t, found)
+		assert.Equal(t, len(originalBand), truncation.Total)
+		assert.Equal(t, len(kept), truncation.Kept)
+		assert.Nil(t, truncation.OmittedProbability)
+		afterResult, err := common.Marshal(result)
+		require.NoError(t, err)
+		afterTrace, err := common.Marshal(trace)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(beforeResult), string(afterResult), "日志压缩不能修改真实选路结果")
+		assert.JSONEq(t, string(beforeTrace), string(afterTrace), "日志压缩不能修改真实留痕")
+	})
+
+	t.Run("huge collections and strings degrade with a readable core", func(t *testing.T) {
+		band := make([]autorouter.Candidate, 2000)
+		probabilities := make(map[string]float64, 4000)
+		ladder := make([]autorouter.LadderStep, 1500)
+		for i := range band {
+			band[i] = autorouter.Candidate{Model: "model-" + strconv.Itoa(i), Score: 0.9, Price: 1, Cost: 1, CostMultiplier: 1, Utility: float64(i), Probability: 0.0005}
+		}
+		band[len(band)-1].Utility = -1
+		for i := range 4000 {
+			probabilities["task-"+strconv.Itoa(i)] = 0.5
+		}
+		for i := range ladder {
+			ladder[i] = autorouter.LadderStep{Profile: "general", Outcome: autorouter.OutcomeNone}
+		}
+		ladder[750] = autorouter.LadderStep{Profile: "code.build", Outcome: autorouter.OutcomeCompared, Model: "model-1999"}
+		result := &autorouter.Result{
+			Route:    autorouter.Route{Model: "model-1999"},
+			Pick:     &autorouter.Pick{Chosen: "model-1999", Band: band},
+			Decision: &autorouter.Decision{TaskType: "task-3999", TaskTypeProbabilities: probabilities},
+			Trace:    &autorouter.Trace{Judgment: autorouter.JudgmentLive, Ladder: ladder},
+		}
+		longError := strings.Repeat("长", 30000)
+
+		encoded := encodeAutoRouteDetail(result, errors.New(longError), "")
+		assert.LessOrEqual(t, len(encoded), model.AutoRouteLogDetailMax)
+		assert.True(t, utf8.ValidString(encoded))
+		var got autoRouteDetailView
+		require.NoError(t, common.UnmarshalJsonStr(encoded, &got))
+		require.NotNil(t, got.Result)
+		require.NotNil(t, got.Trace)
+		require.NotNil(t, got.Result.Pick)
+		require.NotNil(t, got.Truncated)
+		assert.NotEmpty(t, got.Result.Pick.Band)
+		assert.Equal(t, "model-1999", got.Result.Pick.Band[len(got.Result.Pick.Band)-1].Model, "最低效用且位于末尾的中选模型也不能丢")
+		assert.Contains(t, got.Result.Decision.TaskTypeProbabilities, "task-3999", "实际选中的任务类型优先于概率表裁剪")
+		assert.NotEmpty(t, got.Trace.Ladder)
+		assert.Less(t, len(got.Error), len(longError))
+		assert.Contains(t, got.Truncated.Strings, "error")
+		assert.NotEqual(t, "{}", encoded)
+	})
+
+	t.Run("a marshal failure is explicit and does not invent a route error", func(t *testing.T) {
+		result := &autorouter.Result{
+			Route: autorouter.Route{Model: "coder"},
+			Pick:  &autorouter.Pick{Chosen: "coder", Band: []autorouter.Candidate{{Model: "coder", Utility: math.NaN()}}},
+			Trace: &autorouter.Trace{Judgment: autorouter.JudgmentLive},
+		}
+
+		encoded := encodeAutoRouteDetail(result, nil, "")
+		var got autoRouteDetailView
+		require.NoError(t, common.UnmarshalJsonStr(encoded, &got))
+		require.NotNil(t, got.Result)
+		require.NotNil(t, got.Trace)
+		require.NotNil(t, got.Truncated)
+		assert.Equal(t, "encoding_error", got.Truncated.Reason)
+		assert.Equal(t, []string{"result.pick"}, got.Truncated.Fields, "只报告实际存在且被裁掉的字段")
+		assert.Empty(t, got.Error)
+		assert.NotEqual(t, "{}", encoded)
+	})
+
+	t.Run("the final fallback reports only actual omissions", func(t *testing.T) {
+		detail := autoRouteDetail{
+			Error: strings.Repeat("x", 600),
+			Result: &autorouter.Result{Route: autorouter.Route{
+				Model: strings.Repeat("m", 300),
+			}},
+			Trace: &autorouter.Trace{
+				Judgment:     strings.Repeat("j", 100),
+				Unroutable:   &autorouter.Unroutable{},
+				Validity:     &autorouter.Validity{},
+				Continuation: &autorouter.Continuation{},
+				Effort:       &autorouter.EffortTrace{},
+			},
+			Truncated: &autoRouteTruncation{},
+		}
+
+		minimal := minimalAutoRouteDetail(detail)
+		assert.ElementsMatch(t, []string{
+			"trace.unroutable", "trace.validity", "trace.continuation", "trace.effort",
+		}, minimal.Truncated.Fields)
+		assert.NotContains(t, minimal.Truncated.Fields, "trace.ladder")
+		assert.Contains(t, minimal.Truncated.Strings, "error")
+		assert.Contains(t, minimal.Truncated.Strings, "result.model")
+		assert.Contains(t, minimal.Truncated.Strings, "trace.judgment")
+	})
+
+	t.Run("the final fallback preserves the terminal attempt when attempts exceed cap", func(t *testing.T) {
+		attempts := make([]AutoRouteAttempt, 20)
+		for i := range attempts {
+			attempts[i] = AutoRouteAttempt{
+				RetryIndex:    i,
+				Route:         autorouter.Route{Model: "failed-model-" + strconv.Itoa(i)},
+				ResolvedModel: "failed-model-" + strconv.Itoa(i),
+				Status:        AutoRouteAttemptFailed,
+			}
+		}
+		attempts[19] = AutoRouteAttempt{
+			RetryIndex:    19,
+			Route:         autorouter.Route{Model: "winner-model"},
+			ResolvedModel: "winner-model",
+			Status:        AutoRouteAttemptSucceeded,
+		}
+		detail := autoRouteDetail{
+			Result:    &autorouter.Result{Route: autorouter.Route{Model: "winner-model"}, ResolvedModel: "winner-model"},
+			Attempts:  attempts,
+			Truncated: &autoRouteTruncation{},
+		}
+
+		minimal := minimalAutoRouteDetail(detail)
+		require.Len(t, minimal.Attempts, 16)
+		assert.Equal(t, 0, minimal.Attempts[0].RetryIndex)
+		last := minimal.Attempts[len(minimal.Attempts)-1]
+		assert.Equal(t, 19, last.RetryIndex)
+		assert.Equal(t, "winner-model", last.Route.Model)
+		assert.Equal(t, AutoRouteAttemptSucceeded, last.Status)
+		assert.Equal(t, autoRouteCollectionTruncation{Total: 20, Kept: 16}, minimal.Truncated.Collections["attempts"])
+	})
 }
 
 func TestAutoRouterListedOnlyWhenResolvable(t *testing.T) {
@@ -1064,4 +1436,419 @@ func TestAutoRouterListedOnlyWhenResolvable(t *testing.T) {
 
 	autorouter_setting.GetAutoRouterSetting().Enabled = false
 	assert.False(t, AutoRouterListed([]string{"chat"}))
+}
+
+// 重试按榜单条目排除失败的模型：名字自带 -max 这类后缀的模型和它的档位变体
+// 靠名字区分不开，条目没有这个歧义。
+func TestResolveAutoRetryModelExcludesFailedRankingEntries(t *testing.T) {
+	tests := []struct {
+		name    string
+		entries []string
+		serves  []string
+		want    []string
+	}{
+		{"a model named like an effort is tried once", []string{"qwen3.7-max"}, []string{"qwen3.7-max", "qwen3.7-max-xhigh"}, []string{"qwen3.7-max-xhigh"}},
+		{"a failed model does not exclude the model named after it", []string{"foo", "foo-max"}, []string{"foo", "foo-max"}, []string{"foo", "foo-max"}},
+		{"the model named after another is tried first", []string{"foo-max", "foo"}, []string{"foo", "foo-max"}, []string{"foo-max", "foo"}},
+		{"effort variants of one model are excluded together", []string{"coder", "other"}, []string{"coder-low", "coder-xhigh", "other"}, []string{"coder-xhigh", "other"}},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+			setting := autorouter_setting.GetAutoRouterSetting()
+			setting.TaskModels = map[string][]string{"code.build": tt.entries}
+			setting.DefaultModels = tt.entries
+			candidates := candidatesFrom(func(name string) bool { return slices.Contains(tt.serves, name) })
+			// 路由缓存按令牌和指令文字取键且跨用例共享，每个子用例用自己的令牌，才不会读到别的榜单缓存的路由。
+			c := newAutoRouterContext(9931+i, `{"messages":[{"role":"user","content":"hard"}]}`)
+			common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
+
+			first, err := ResolveAutoModel(c, candidates)
+			require.NoError(t, err)
+			attempts := []string{first.ResolvedModel}
+			// 榜单条目有限，每次重试排除一个，所以走完所有条目后一定停下；上限只防止测试自己挂死。
+			for range len(tt.entries) + 1 {
+				ExcludeAutoModel(c, attempts[len(attempts)-1])
+				next, found := ResolveAutoRetryModel(c, candidates)
+				if !found {
+					break
+				}
+				attempts = append(attempts, next.ResolvedModel)
+			}
+			assert.Equal(t, tt.want, attempts)
+		})
+	}
+}
+
+func TestAutoRouteLogRecordsModelRetriesAndFinalOutcome(t *testing.T) {
+	t.Run("retry switches to a backup model and records failed and succeeded attempts", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		setting := autorouter_setting.GetAutoRouterSetting()
+		setting.TaskModels = map[string][]string{"code.build": {"deepseek-v4.1-flash-1017", "glm-5.3-flash"}}
+		setting.TaskScores = map[string]map[string]float64{"code.build": {"deepseek-v4.1-flash-1017": 0.96, "glm-5.3-flash": 0.92}}
+		candidates := candidatesFrom(func(name string) bool {
+			return name == "deepseek-v4.1-flash-1017" || name == "glm-5.3-flash"
+		})
+		candidates.Price = func(string) (float64, bool) { return 1, true }
+
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9971, `{"messages":[{"role":"user","content":"hard"}]}`)
+		c.Set(common.RequestIdKey, "req-retry-ok")
+
+		first, err := ResolveAutoModel(c, candidates)
+		require.NoError(t, err)
+		assert.Equal(t, "deepseek-v4.1-flash-1017", first.ResolvedModel)
+
+		RecordAutoRouteAttemptOutcome(c, types.NewErrorWithStatusCode(errors.New("upstream 502 bad gateway"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway))
+		ExcludeAutoModel(c, first.ResolvedModel)
+		second, found := ResolveAutoRetryModel(c, candidates)
+		require.True(t, found)
+		assert.Equal(t, "glm-5.3-flash", second.ResolvedModel)
+
+		RecordAutoRouteAttemptOutcome(c, nil)
+		FinishAutoRouteRelay(c, nil)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1, "一次 auto 请求只追加写一条选路日志")
+		entry := logs[0]
+		assert.Equal(t, model.AutoRouteOutcomeRouted, entry.Outcome)
+		assert.Equal(t, "glm-5.3-flash", entry.Model, "列表模型列只保留最终成功的模型")
+
+		var detail struct {
+			Result   *autorouter.Result `json:"result"`
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(entry.Detail, &detail))
+		require.Len(t, detail.Attempts, 2)
+		assert.Equal(t, "deepseek-v4.1-flash-1017", detail.Attempts[0].Route.Model)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[0].Status)
+		assert.Equal(t, "glm-5.3-flash", detail.Attempts[1].Route.Model)
+		assert.Equal(t, AutoRouteAttemptSucceeded, detail.Attempts[1].Status)
+		require.NotNil(t, detail.Result)
+		assert.Equal(t, "glm-5.3-flash", detail.Result.ResolvedModel)
+	})
+
+	t.Run("multiple retries across fallback profiles record every ladder and pick", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		setting := autorouter_setting.GetAutoRouterSetting()
+		setting.TaskModels = map[string][]string{
+			"code.build": {"model-a"},
+			"code":       {"model-b"},
+		}
+		setting.DefaultModels = []string{"model-c"}
+		candidates := candidatesFrom(func(name string) bool {
+			return name == "model-a" || name == "model-b" || name == "model-c"
+		})
+		candidates.Price = func(string) (float64, bool) { return 1, true }
+
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9972, `{"messages":[{"role":"user","content":"hard"}]}`)
+
+		first, err := ResolveAutoModel(c, candidates)
+		require.NoError(t, err)
+		assert.Equal(t, "model-a", first.Model)
+		RecordAutoRouteAttemptOutcome(c, types.NewErrorWithStatusCode(errors.New("a failed"), types.ErrorCodeDoRequestFailed, http.StatusServiceUnavailable))
+		ExcludeAutoModel(c, first.ResolvedModel)
+
+		second, found := ResolveAutoRetryModel(c, candidates)
+		require.True(t, found)
+		assert.Equal(t, "model-b", second.Model)
+		RecordAutoRouteAttemptOutcome(c, types.NewErrorWithStatusCode(errors.New("b rate limited"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests))
+		ExcludeAutoModel(c, second.ResolvedModel)
+
+		third, found := ResolveAutoRetryModel(c, candidates)
+		require.True(t, found)
+		assert.Equal(t, "model-c", third.Model)
+		RecordAutoRouteAttemptOutcome(c, nil)
+		FinishAutoRouteRelay(c, nil)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		assert.Equal(t, "model-c", logs[0].Model)
+		assert.Equal(t, model.AutoRouteOutcomeRouted, logs[0].Outcome)
+
+		var detail struct {
+			Result   *autorouter.Result `json:"result"`
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 3)
+		assert.Equal(t, "code.build", detail.Attempts[0].Route.Profile)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[0].Status)
+		assert.Equal(t, "code", detail.Attempts[1].Route.Profile)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[1].Status)
+		assert.NotEmpty(t, detail.Attempts[1].Ladder, "重选应保留回退榜单阶梯")
+		assert.Equal(t, autorouter.DefaultProfile, detail.Attempts[2].Ladder[len(detail.Attempts[2].Ladder)-1].Profile)
+		assert.Empty(t, detail.Attempts[2].Route.Profile, "回退到 DefaultModels 时 Route.Profile 遵循 SelectRoute 契约为空")
+		assert.Equal(t, AutoRouteAttemptSucceeded, detail.Attempts[2].Status)
+		assert.NotEmpty(t, detail.Attempts[2].Ladder)
+		require.NotNil(t, detail.Result)
+		require.NotNil(t, detail.Result.Decision, "重试成功后的 Result 仍保留初始分类元数据")
+		assert.Equal(t, "code.build", detail.Result.Decision.TaskType)
+	})
+
+	t.Run("all attempts failing leaves model and effort empty and marks outcome failed", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		setting := autorouter_setting.GetAutoRouterSetting()
+		setting.TaskModels = map[string][]string{"code.build": {"coder", "backup"}}
+		setting.DefaultModels = nil
+
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9973, `{"messages":[{"role":"user","content":"hard"}]}`)
+
+		first, err := ResolveAutoModel(c, allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, "coder-xhigh", first.ResolvedModel)
+		RecordAutoRouteAttemptOutcome(c, types.NewErrorWithStatusCode(errors.New("coder 500"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError))
+		ExcludeAutoModel(c, first.ResolvedModel)
+
+		second, found := ResolveAutoRetryModel(c, allModelsAvailable)
+		require.True(t, found)
+		assert.Equal(t, "backup-xhigh", second.ResolvedModel)
+		lastErr := types.NewErrorWithStatusCode(errors.New("backup 503"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable)
+		RecordAutoRouteAttemptOutcome(c, lastErr)
+		ExcludeAutoModel(c, second.ResolvedModel)
+
+		_, found = ResolveAutoRetryModel(c, allModelsAvailable)
+		assert.False(t, found)
+		FinishAutoRouteRelay(c, lastErr)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		assert.Equal(t, model.AutoRouteOutcomeFailed, logs[0].Outcome)
+		assert.Empty(t, logs[0].Model, "全部尝试失败时列表模型列应为空")
+		assert.Empty(t, logs[0].Effort)
+
+		var detail struct {
+			Error    string             `json:"error"`
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 2)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[0].Status)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[1].Status)
+		assert.Contains(t, detail.Error, "backup 503")
+	})
+
+	t.Run("inherited initial route without pick records retry ladder and pick and logs in decisions mode", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		setting := autorouter_setting.GetAutoRouterSetting()
+		setting.RouteLogMode = autorouter_setting.RouteLogDecisions
+		setting.DefaultModels = []string{"coder", "backup-default"}
+		setting.TaskScores = map[string]map[string]float64{
+			autorouter.DefaultProfile: {
+				"coder":          0.9,
+				"backup-default": 0.85,
+			},
+		}
+		session := "sess-inherit-log"
+
+		seed := newAutoRouterContext(9974, `{"client_metadata":{"session_id":"`+session+`"},"messages":[{"role":"user","content":"hard"}]}`)
+		_, err := ResolveAutoModel(seed, allModelsAvailable)
+		require.NoError(t, err)
+		RecordAutoRouteAttemptOutcome(seed, nil)
+		FinalizeAutoRouteLog(seed)
+
+		collect := captureAutoRouteLogs(t)
+		sub := newAutoRouterContext(9974, encryptedSubAgentBody(session))
+		inherited, err := ResolveAutoModel(sub, allModelsAvailable)
+		require.NoError(t, err)
+		assert.Nil(t, inherited.Pick, "直接继承会话路由时初选没有比价表")
+
+		RecordAutoRouteAttemptOutcome(sub, types.NewErrorWithStatusCode(errors.New("coder overloaded"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests))
+		ExcludeAutoModel(sub, inherited.ResolvedModel)
+		candidates := allModelsAvailable
+		candidates.Price = func(string) (float64, bool) { return 1, true }
+		retried, found := ResolveAutoRetryModel(sub, candidates)
+		require.True(t, found)
+		require.NotNil(t, retried.Pick, "重选应产生新的比价表")
+
+		RecordAutoRouteAttemptOutcome(sub, nil)
+		FinishAutoRouteRelay(sub, nil)
+		FinalizeAutoRouteLog(sub)
+
+		logs := collect()
+		require.Len(t, logs, 1, "decisions 模式下发生重试也应留痕")
+		assert.Equal(t, retried.Model, logs[0].Model)
+		var detail struct {
+			Trace    *autorouter.Trace  `json:"trace"`
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 2)
+		require.NotNil(t, detail.Trace)
+		require.Len(t, detail.Trace.Ladder, 1)
+		assert.Equal(t, autorouter.OutcomeInherited, detail.Trace.Ladder[0].Outcome)
+		assert.Equal(t, logs[0].Model, detail.Attempts[1].Route.Model)
+		assert.NotEmpty(t, detail.Attempts[1].Ladder)
+	})
+
+	t.Run("abort before relay finalizes pending attempt as failed once", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9975, `{"messages":[{"role":"user","content":"hard"}]}`)
+
+		_, err := ResolveAutoModel(c, allModelsAvailable)
+		require.NoError(t, err)
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		FinalizeAutoRouteLog(c)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1, "重复收尾必须幂等")
+		assert.Equal(t, model.AutoRouteOutcomeFailed, logs[0].Outcome)
+		assert.Empty(t, logs[0].Model)
+		var detail struct {
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 1)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[0].Status)
+	})
+
+	t.Run("abort before relay masks upstream addresses in gin context errors", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9976, `{"messages":[{"role":"user","content":"hard"}]}`)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://internal-upstream.corp.local")
+
+		_, err := ResolveAutoModel(c, allModelsAvailable)
+		require.NoError(t, err)
+		_ = c.Error(errors.New("dial https://internal-upstream.corp.local/v1/chat/completions failed"))
+		c.AbortWithStatus(http.StatusBadGateway)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		assert.Equal(t, model.AutoRouteOutcomeFailed, logs[0].Outcome)
+		assert.NotContains(t, logs[0].Detail, "internal-upstream.corp.local")
+	})
+
+	t.Run("panic unwinding finalize records pending attempt as failed", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9977, `{"messages":[{"role":"user","content":"hard"}]}`)
+
+		_, err := ResolveAutoModel(c, allModelsAvailable)
+		require.NoError(t, err)
+		assert.PanicsWithValue(t, "distributor boom", func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					FailAutoRouteLogOnPanic(c)
+					panic(recovered)
+				}
+				FinalizeAutoRouteLog(c)
+			}()
+			panic("distributor boom")
+		})
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		assert.Equal(t, model.AutoRouteOutcomeFailed, logs[0].Outcome)
+		assert.Empty(t, logs[0].Model)
+		var detail struct {
+			Error    string             `json:"error"`
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 1)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[0].Status)
+		assert.NotEmpty(t, detail.Error)
+	})
+
+	t.Run("panic inside relay after initial route marks attempt failed instead of succeeded", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9978, `{"messages":[{"role":"user","content":"hard"}]}`)
+
+		_, err := ResolveAutoModel(c, allModelsAvailable)
+		require.NoError(t, err)
+		FinishAutoRouteRelay(c, nil)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		assert.Equal(t, model.AutoRouteOutcomeFailed, logs[0].Outcome)
+		assert.Empty(t, logs[0].Model)
+	})
+
+	t.Run("size truncation preserves all attempts and their statuses", func(t *testing.T) {
+		makeBigBand := func(chosen string) *autorouter.Pick {
+			band := make([]autorouter.Candidate, 400)
+			for i := range band {
+				band[i] = autorouter.Candidate{Model: "candidate-" + strconv.Itoa(i), Score: 0.9, Price: 1, Utility: float64(i)}
+			}
+			band[len(band)-1] = autorouter.Candidate{Model: chosen, Score: 0.95, Price: 1, Utility: 999}
+			return &autorouter.Pick{Chosen: chosen, Band: band}
+		}
+		attempts := []AutoRouteAttempt{
+			{
+				RetryIndex:    0,
+				Route:         autorouter.Route{Profile: "code.build", Model: "deepseek-v4.1-flash-1017"},
+				ResolvedModel: "deepseek-v4.1-flash-1017",
+				Status:        AutoRouteAttemptFailed,
+			},
+			{
+				RetryIndex:    1,
+				Route:         autorouter.Route{Profile: "code.build", Model: "glm-5.3-flash"},
+				ResolvedModel: "glm-5.3-flash",
+				Status:        AutoRouteAttemptSucceeded,
+			},
+		}
+		result := &autorouter.Result{
+			Route:         autorouter.Route{Profile: "code.build", Model: "glm-5.3-flash"},
+			ResolvedModel: "glm-5.3-flash",
+			Pick:          makeBigBand("glm-5.3-flash"),
+			Trace:         &autorouter.Trace{Judgment: autorouter.JudgmentLive},
+		}
+
+		encoded := encodeAutoRouteDetailWithAttempts(result, result.Trace, attempts, nil, "")
+		assert.LessOrEqual(t, len(encoded), model.AutoRouteLogDetailMax)
+		var got struct {
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(encoded, &got))
+		require.Len(t, got.Attempts, 2)
+		assert.Equal(t, "deepseek-v4.1-flash-1017", got.Attempts[0].Route.Model)
+		assert.Equal(t, AutoRouteAttemptFailed, got.Attempts[0].Status)
+		assert.Equal(t, "glm-5.3-flash", got.Attempts[1].Route.Model)
+		assert.Equal(t, AutoRouteAttemptSucceeded, got.Attempts[1].Status)
+	})
+}
+
+func TestAutoRankedModelCountsDirectRequestsOfRankedModels(t *testing.T) {
+	useAutoRouterSetting(t, "http://jev.invalid", 1000)
+	autorouter_setting.GetAutoRouterSetting().TaskModels["general.chat"] = []string{"chat", "gpt-5.1-codex-max"}
+
+	tests := []struct {
+		name string
+		want string
+	}{
+		{"coder", "coder"},
+		{"general", "general"},
+		{"coder-high", "coder"},
+		{"chat-none", "chat"},
+		{"gpt-5.1-codex-max", "gpt-5.1-codex-max"},
+		{"coder-turbo", ""},
+		{"unranked", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, AutoRankedModel(tt.name), tt.name)
+	}
+
+	autorouter_setting.GetAutoRouterSetting().Enabled = false
+	assert.Empty(t, AutoRankedModel("coder"))
 }

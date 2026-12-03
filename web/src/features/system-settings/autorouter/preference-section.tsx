@@ -25,7 +25,8 @@ import { toast } from 'sonner'
 import * as z from 'zod'
 
 import { Form } from '@/components/ui/form'
-import { SELECTABLE_AUTO_PREFERENCES } from '@/features/keys/lib'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { AUTO_PREFERENCES } from '@/features/keys/lib'
 
 import {
   SettingsForm,
@@ -37,22 +38,38 @@ import { useResetForm } from '../hooks/use-reset-form'
 import { NumberSettingField, SelectSettingField } from './fields'
 import { useSaveAutoRouterOptions } from './hooks'
 import {
-  DEFAULT_COST_WEIGHTS,
+  DEFAULT_PREFERENCE_WEIGHTS,
   changedOptions,
   fractionBetween,
-  parseCostWeights,
-  serializeCostWeights,
+  parsePreferenceWeights,
+  serializePreferenceWeights,
   type AutoPreference,
+  type RoutingWeights,
 } from './settings'
 import type { AutoRouterSettings } from './types'
 
 function createSchema(t: TFunction) {
   return z.object({
-    default_preference: z.enum(SELECTABLE_AUTO_PREFERENCES),
+    default_preference: z.enum(AUTO_PREFERENCES),
     weights: z.object({
-      capability: fractionBetween(t),
-      balanced: fractionBetween(t),
-      cost: fractionBetween(t),
+      capability: z.object({
+        quality: fractionBetween(t),
+        cost: fractionBetween(t),
+        capacity: fractionBetween(t),
+        success: fractionBetween(t),
+      }),
+      balanced: z.object({
+        quality: fractionBetween(t),
+        cost: fractionBetween(t),
+        capacity: fractionBetween(t),
+        success: fractionBetween(t),
+      }),
+      cost: z.object({
+        quality: fractionBetween(t),
+        cost: fractionBetween(t),
+        capacity: fractionBetween(t),
+        success: fractionBetween(t),
+      }),
     }),
   })
 }
@@ -63,7 +80,42 @@ type PreferenceSectionProps = {
   settings: AutoRouterSettings
 }
 
-/** What the router does when a key sets no preference, and how much each preference trades ranking for price. */
+const DIMENSIONS: ReadonlyArray<{
+  name: keyof RoutingWeights
+  label: string
+  helpText: string
+}> = [
+  {
+    name: 'quality',
+    label: 'Capability weight',
+    helpText: 'The weight given to model capability and answer quality.',
+  },
+  {
+    name: 'cost',
+    label: 'Cost weight',
+    helpText:
+      'The weight given to model cost; higher values favor cheaper models.',
+  },
+  {
+    name: 'capacity',
+    label: 'Capacity weight',
+    helpText:
+      'The weight given to available capacity; higher values favor less-loaded models.',
+  },
+  {
+    name: 'success',
+    label: 'Success weight',
+    helpText: 'The weight given to recent request success rate.',
+  },
+]
+
+/** Task difficulty sets the balanced preference's capability and cost weights. */
+const DIFFICULTY_SET_DIMENSIONS: ReadonlySet<keyof RoutingWeights> = new Set([
+  'quality',
+  'cost',
+])
+
+/** The default key preference and the model scoring policy of each fixed preference. */
 export function PreferenceSection(props: PreferenceSectionProps) {
   const { t } = useTranslation()
   const { save, saving } = useSaveAutoRouterOptions()
@@ -72,11 +124,10 @@ export function PreferenceSection(props: PreferenceSectionProps) {
     const stored = props.settings['autorouter_setting.default_preference']
     return {
       default_preference:
-        SELECTABLE_AUTO_PREFERENCES.find(
-          (preference) => preference === stored
-        ) ?? 'balanced',
-      weights: parseCostWeights(
-        props.settings['autorouter_setting.cost_weights']
+        AUTO_PREFERENCES.find((preference) => preference === stored) ??
+        'balanced',
+      weights: parsePreferenceWeights(
+        props.settings['autorouter_setting.preference_weights']
       ),
     }
   }, [props.settings])
@@ -86,55 +137,33 @@ export function PreferenceSection(props: PreferenceSectionProps) {
   })
   useResetForm(form, defaults)
 
-  // The three preferences that carry a cost weight, which the weights below edit.
   const tiers: Array<{
     value: AutoPreference
     label: string
-    description: string
   }> = [
     {
       value: 'capability',
       label: t('Capability first'),
-      description: t(
-        'Always picks the best-ranked model for the task, whatever it costs.'
-      ),
     },
     {
       value: 'balanced',
       label: t('Balanced'),
-      description: t(
-        'Gives up a little ranking for a clearly lower price when the models are close.'
-      ),
     },
     {
       value: 'cost',
       label: t('Cost first'),
-      description: t(
-        'Prefers much cheaper models and accepts a weaker one to save money.'
-      ),
     },
   ]
-  const options = [
-    ...tiers,
-    {
-      value: 'adaptive',
-      label: t('Decide per request'),
-      description: t(
-        'Judges each request on whether it stresses result quality or cost, then reads the cost weight for that request from the three weights below.'
-      ),
-    },
-  ]
-  const selected = form.watch('default_preference')
 
   const onSubmit = async (values: PreferenceValues) => {
     const updates = changedOptions(
       {
         default_preference: defaults.default_preference,
-        cost_weights: serializeCostWeights(defaults.weights),
+        preference_weights: serializePreferenceWeights(defaults.weights),
       },
       {
         default_preference: values.default_preference,
-        cost_weights: serializeCostWeights(values.weights),
+        preference_weights: serializePreferenceWeights(values.weights),
       }
     )
     if (updates.length === 0) {
@@ -157,37 +186,53 @@ export function PreferenceSection(props: PreferenceSectionProps) {
             control={form.control}
             name='default_preference'
             label={t('Default preference for keys without one')}
-            description={
-              options.find((option) => option.value === selected)?.description
-            }
-            options={options}
+            options={tiers}
           />
 
-          <div data-settings-form-span='full' className='space-y-1'>
-            <h4 className='text-sm font-semibold'>{t('Cost weight')}</h4>
-            <p className='text-muted-foreground text-xs'>
-              {t(
-                'The most ranking score (0 to 1) a model may give up to be cheaper. It also sets how far below the best score a model can still be picked. 0 always picks the best-ranked model.'
-              )}
-            </p>
-          </div>
-
-          <SettingsFormGrid>
+          <Tabs defaultValue='balanced' data-settings-form-span='full'>
+            <TabsList className='w-full'>
+              {tiers.map((tier) => (
+                <TabsTrigger key={tier.value} value={tier.value}>
+                  {tier.label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
             {tiers.map((tier) => (
-              <NumberSettingField
-                key={tier.value}
-                control={form.control}
-                name={`weights.${tier.value}`}
-                label={tier.label}
-                description={t('Built-in value: {{value}}', {
-                  value: DEFAULT_COST_WEIGHTS[tier.value],
-                })}
-                min={0}
-                max={1}
-                step={0.01}
-              />
+              <TabsContent key={tier.value} value={tier.value}>
+                {tier.value === 'balanced' && (
+                  <p className='text-muted-foreground mb-3 text-sm'>
+                    {t(
+                      'Task difficulty sets the capability and cost weights: easy tasks are weighed like cost first, hard tasks like capability first.'
+                    )}
+                  </p>
+                )}
+                <SettingsFormGrid>
+                  {DIMENSIONS.filter(
+                    (dimension) =>
+                      tier.value !== 'balanced' ||
+                      !DIFFICULTY_SET_DIMENSIONS.has(dimension.name)
+                  ).map((dimension) => (
+                    <NumberSettingField
+                      key={dimension.name}
+                      control={form.control}
+                      name={`weights.${tier.value}.${dimension.name}`}
+                      label={t(dimension.label)}
+                      helpText={t(dimension.helpText)}
+                      description={t('Built-in value: {{value}}', {
+                        value:
+                          DEFAULT_PREFERENCE_WEIGHTS[tier.value][
+                            dimension.name
+                          ],
+                      })}
+                      min={0}
+                      max={1}
+                      step={0.01}
+                    />
+                  ))}
+                </SettingsFormGrid>
+              </TabsContent>
             ))}
-          </SettingsFormGrid>
+          </Tabs>
         </SettingsForm>
       </Form>
     </SettingsSection>

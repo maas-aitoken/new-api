@@ -26,11 +26,13 @@ const (
 	MsgDistributorInvalidRequest                 = "distributor.invalid_request"
 	MsgDistributorInvalidChannelId               = "distributor.invalid_channel_id"
 	MsgDistributorChannelDisabled                = "distributor.channel_disabled"
+	MsgDistributorLockedChannelUnavailable       = "distributor.locked_channel_unavailable"
 	MsgDistributorTokenNoModelAccess             = "distributor.token_no_model_access"
 	MsgDistributorTokenModelForbidden            = "distributor.token_model_forbidden"
 	MsgDistributorTokenAutoForbidden             = "distributor.token_auto_forbidden"
 	MsgDistributorSmartKeyGeminiUnsupported      = "distributor.smart_key_gemini_unsupported"
 	MsgDistributorSmartKeyCompletionsUnsupported = "distributor.smart_key_completions_unsupported"
+	MsgDistributorHybridAutoUnsupportedFormat    = "distributor.hybrid_auto_unsupported_format"
 	MsgDistributorModelNameRequired              = "distributor.model_name_required"
 	MsgDistributorInvalidPlayground              = "distributor.invalid_playground_request"
 	MsgDistributorGroupAccessDenied              = "distributor.group_access_denied"
@@ -39,21 +41,22 @@ const (
 	MsgDistributorNoAvailableChannelTaskPlugin   = "distributor.no_available_channel_task_plugin"
 	MsgDistributorInvalidParseModel              = "distributor.invalid_request_parse_model"
 
-	MsgQuotaUserInsufficient               = "quota.user_insufficient"
-	MsgQuotaPreConsumeInsufficient         = "quota.pre_consume_insufficient"
-	MsgQuotaSubscriptionInsufficient       = "quota.subscription_insufficient"
-	MsgQuotaTierExhausted                  = "quota.tier_exhausted"
-	MsgRelayModelPriceNotConfigured        = "relay.model_price_not_configured"
-	MsgRelayModelPriceNotConfiguredAdmin   = "relay.model_price_not_configured_admin"
-	MsgRelayTaskUsagePriceUnsupported      = "relay.task_usage_price_unsupported"
-	MsgRelaySharedTaskPriceNeedsOverride   = "relay.shared_task_price_needs_override"
-	MsgRelayTaskChannelDisabled            = "relay.task_channel_disabled"
-	MsgRelayGroupSaturated                 = "relay.group_saturated"
-	MsgRelayGroupUpstreamSaturated         = "relay.group_upstream_saturated"
-	MsgRelayRetryGetChannelFailed          = "relay.retry_get_channel_failed"
-	MsgRelayRetryNoAvailableChannel        = "relay.retry_no_available_channel"
-	MsgRelayAccessTokenUnsupported         = "relay.access_token_unsupported"
-	MsgRelaySmartKeyResponsesWSUnsupported = "relay.smart_key_responses_websocket_unsupported"
+	MsgQuotaUserInsufficient                 = "quota.user_insufficient"
+	MsgQuotaPreConsumeInsufficient           = "quota.pre_consume_insufficient"
+	MsgQuotaSubscriptionInsufficient         = "quota.subscription_insufficient"
+	MsgRelayModelPriceNotConfigured          = "relay.model_price_not_configured"
+	MsgRelayModelPriceNotConfiguredAdmin     = "relay.model_price_not_configured_admin"
+	MsgRelayTaskUsagePriceUnsupported        = "relay.task_usage_price_unsupported"
+	MsgRelaySharedTaskPriceNeedsOverride     = "relay.shared_task_price_needs_override"
+	MsgRelayTaskChannelDisabled              = "relay.task_channel_disabled"
+	MsgRelayGroupSaturated                   = "relay.group_saturated"
+	MsgRelayGroupUpstreamSaturated           = "relay.group_upstream_saturated"
+	MsgRelayRetryGetChannelFailed            = "relay.retry_get_channel_failed"
+	MsgRelayRetryNoAvailableChannel          = "relay.retry_no_available_channel"
+	MsgRelayAccessTokenUnsupported           = "relay.access_token_unsupported"
+	MsgRelaySmartKeyResponsesWSUnsupported   = "relay.smart_key_responses_websocket_unsupported"
+	MsgRelayHybridAutoResponsesWSUnsupported = "relay.hybrid_auto_responses_websocket_unsupported"
+	MsgRelayUpstreamRefused                  = "relay.upstream_refused"
 )
 
 // Emails and the name of the token created at registration, in the
@@ -108,8 +111,33 @@ const (
 const (
 	MsgNotifyQuotaIncreased      = "notify.quota_increased"
 	MsgNotifyQuotaIncreasedFirst = "notify.quota_increased_first"
+	MsgNotifyQuotaAutoIncreased  = "notify.quota_auto_increased"
+	MsgNotifyQuotaAutoLeader     = "notify.quota_auto_increased_leader" // the same raise as told to the TL
 	MsgNotifyQuotaUnlimited      = "notify.quota_unlimited"
 	MsgNotifyQuotaUsageAlert     = "notify.quota_usage_alert"
+)
+
+// Resource pool water level notices sent to the WeCom group bot, in
+// DEFAULT_LANGUAGE
+const (
+	MsgResourcePoolAlertHeader       = "resource_pool.alert_header"
+	MsgResourcePoolAlertExceeded     = "resource_pool.alert_exceeded"
+	MsgResourcePoolAlertRecovered    = "resource_pool.alert_recovered"
+	MsgResourcePoolAlertTargetGroup  = "resource_pool.alert_target_group"
+	MsgResourcePoolAlertTargetWindow = "resource_pool.alert_target_window"
+	// Claude channel groups are judged by remaining credits.
+	MsgResourcePoolAlertRemainingExceeded  = "resource_pool.alert_remaining_exceeded"
+	MsgResourcePoolAlertRemainingRecovered = "resource_pool.alert_remaining_recovered"
+	MsgResourcePoolAlertTest               = "resource_pool.alert_test"
+)
+
+// Channel quota usage notices sent to the WeCom group bot, in
+// DEFAULT_LANGUAGE
+const (
+	MsgChannelQuotaAlertHeader = "channel_quota.alert_header"
+	MsgChannelQuotaAlertHourly = "channel_quota.alert_hourly"
+	MsgChannelQuotaAlertDaily  = "channel_quota.alert_daily"
+	MsgChannelQuotaAlertTest   = "channel_quota.alert_test"
 )
 
 // Channel notices sent to administrators who receive them and to model update

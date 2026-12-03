@@ -73,7 +73,7 @@ func GetChannelHealthBuckets(channelIds []int, startTs int64) (map[int][]Channel
 	}
 
 	var rows []channelHealthRow
-	err = LOG_DB.Table("logs").
+	err = logReadTableDB().
 		Select("channel_id, type, "+bucketExpr+", count(*) AS total").
 		Where("created_at >= ?", startTs).
 		Where("type IN ?", []int{LogTypeConsume, LogTypeError}).
@@ -191,7 +191,7 @@ func queryModelHealth(startTs, endTs int64) ([]ModelHealth, error) {
 		BucketIndex int
 		Total       int64
 	}
-	err = LOG_DB.Table("logs").
+	err = logReadTableDB().
 		Select("model_name, type, "+bucketExpr+", count(*) AS total").
 		Where("created_at >= ? AND created_at < ?", startTs, endTs).
 		Where("type IN ?", []int{LogTypeConsume, LogTypeError}).

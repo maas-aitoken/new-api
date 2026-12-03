@@ -25,6 +25,7 @@ import { ChannelModelCircuitBreakerSection } from './channel-model-circuit-break
 import { GeminiSettingsCard } from './gemini-settings-card'
 import { GlobalSettingsCard } from './global-settings-card'
 import { GrokSettingsCard } from './grok-settings-card'
+import { TvWatchPuritySection } from './tvwatch/tvwatch-purity-section'
 
 function formatJsonForEditor(value: string, fallback: string) {
   const raw = (value ?? '').toString().trim()
@@ -119,9 +120,15 @@ const MODELS_SECTIONS = [
             'params,tools.parallel',
           record_passed:
             settings['capability_gate_setting.record_passed'] ?? true,
+          auto_enforce: settings['capability_gate_setting.auto_enforce'] ?? false,
         }}
       />
     ),
+  },
+  {
+    id: 'tvwatch-purity',
+    titleKey: 'TV-Watch Purity Check',
+    build: () => <TvWatchPuritySection />,
   },
   {
     id: 'gemini',

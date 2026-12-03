@@ -19,14 +19,19 @@ func applyExplicitLogTextFilter(tx *gorm.DB, column string, value string) (*gorm
 	if value == "" {
 		return tx, nil
 	}
-	if strings.Contains(value, "%") {
-		condition, pattern, err := buildLogLikeCondition(column, value)
-		if err != nil {
-			return nil, err
-		}
-		return tx.Where(condition, pattern), nil
+	condition, arg, err := logTextCondition(column, value)
+	if err != nil {
+		return nil, err
 	}
-	return tx.Where(column+" = ?", value), nil
+	return tx.Where(condition, arg), nil
+}
+
+// logTextCondition matches value exactly, or as a LIKE pattern when it has '%'.
+func logTextCondition(column string, value string) (string, string, error) {
+	if strings.Contains(value, "%") {
+		return buildLogLikeCondition(column, value)
+	}
+	return column + " = ?", value, nil
 }
 
 func buildLogLikeCondition(column string, value string) (string, string, error) {
@@ -106,7 +111,7 @@ func ensureLogRequestId(log *Log) {
 
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
-	return LOG_DB.Create(log).Error
+	return logWriteDB().Create(log).Error
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -197,6 +202,7 @@ func FillLogUsers(logs []*Log) {
 			log.UserDisplayName = user.DisplayName
 		}
 	}
+	fillIselfApplicants(logs)
 }
 
 // FormatRootLogs normalizes legacy metadata into the current scoped shape
@@ -212,7 +218,7 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	err = logReadQueryDB(LOG_DB).Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -350,7 +356,7 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other *LogOther) {
 	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
-	username := c.GetString("username")
+	username, iselfEmail := iselfLogNames(c.GetString("username"), common.GetContextKeyString(c, constant.ContextKeyIselfEmail))
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	otherStr := other.JSONString()
@@ -387,7 +393,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
-		IselfEmail:        common.GetContextKeyString(c, constant.ContextKeyIselfEmail),
+		IselfEmail:        iselfEmail,
 	}
 	err := createLog(log)
 	if err != nil {
@@ -418,12 +424,15 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		return
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	// quota_data keeps the forwarding account of an iSelf request.
 	username := c.GetString("username")
+	logUsername, iselfEmail := iselfLogNames(username, common.GetContextKeyString(c, constant.ContextKeyIselfEmail))
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	content := other.setContent(params.Content)
+	listQuotaDelta := other.recordListQuotaDelta(params.Quota)
 	otherStr := other.JSONString()
 	// 判断是否需要记录 IP
 	needRecordIp := false
@@ -434,7 +443,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	}
 	log := &Log{
 		UserId:           userId,
-		Username:         username,
+		Username:         logUsername,
 		CreatedAt:        createdAt,
 		Type:             LogTypeConsume,
 		Content:          content,
@@ -459,7 +468,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
-		IselfEmail:        common.GetContextKeyString(c, constant.ContextKeyIselfEmail),
+		IselfEmail:        iselfEmail,
 	}
 	err := createLog(log)
 	if err != nil {
@@ -481,6 +490,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			Username:            username,
 			ModelName:           params.ModelName,
 			Quota:               params.Quota,
+			ListQuotaDelta:      listQuotaDelta,
 			CreatedAt:           createdAt,
 			TokenUsed:           tokenUsed,
 			UseGroup:            params.Group,
@@ -566,6 +576,10 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 	createdAt := common.GetTimestamp()
 	other := params.Other
+	listQuotaDelta := 0
+	if params.LogType == LogTypeConsume {
+		listQuotaDelta = other.recordListQuotaDelta(params.Quota)
+	}
 	log := &Log{
 		UserId:    params.UserId,
 		Username:  username,
@@ -590,15 +604,16 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 			nodeName = common.NodeName
 		}
 		LogQuotaData(QuotaDataLogParams{
-			UserID:    params.UserId,
-			Username:  username,
-			ModelName: params.ModelName,
-			Quota:     params.Quota,
-			CreatedAt: createdAt,
-			UseGroup:  params.Group,
-			TokenID:   params.TokenId,
-			ChannelID: params.ChannelId,
-			NodeName:  nodeName,
+			UserID:         params.UserId,
+			Username:       username,
+			ModelName:      params.ModelName,
+			Quota:          params.Quota,
+			ListQuotaDelta: listQuotaDelta,
+			CreatedAt:      createdAt,
+			UseGroup:       params.Group,
+			TokenID:        params.TokenId,
+			ChannelID:      params.ChannelId,
+			NodeName:       nodeName,
 		})
 	}
 }
@@ -622,6 +637,8 @@ type LogFilter struct {
 	// AutoRouted keeps only requests that asked for the "auto" model (true) or
 	// only those that did not (false); nil keeps both.
 	AutoRouted *bool
+	// Iself keeps, in a user's own logs, only the iSelf requests made for the user.
+	Iself bool
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -632,8 +649,12 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
 		return nil, err
 	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", f.Username); err != nil {
-		return nil, err
+	if f.Username != "" {
+		condition, args, err := logUserCondition(f.Username)
+		if err != nil {
+			return nil, err
+		}
+		tx = tx.Where(condition, args...)
 	}
 	if f.TokenName != "" {
 		tx = tx.Where("logs.token_name = ?", f.TokenName)
@@ -656,8 +677,9 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.Group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
 	}
-	if f.ISelfEmail != "" {
-		tx = tx.Where("logs.iself_email = ?", f.ISelfEmail)
+	if value := strings.TrimSpace(f.ISelfEmail); value != "" {
+		condition, args := logIselfCondition(value)
+		tx = tx.Where(condition, args...)
 	}
 	tx = applyStreamErrorFilter(tx, "logs.other", f.StreamError)
 	tx = applyRetryFilter(tx, "logs.other", f.Retry)
@@ -679,7 +701,7 @@ func applyAutoRoutedFilter(tx *gorm.DB, column string, autoRouted *bool) *gorm.D
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
+	tx, err := filter.apply(logReadQueryDB(LOG_DB))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -803,7 +825,11 @@ func applyRetryFilter(tx *gorm.DB, column string, enabled bool) *gorm.DB {
 }
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
+	scope, args, err := userLogCondition(userId, filter.Iself)
+	if err != nil {
+		return nil, 0, err
+	}
+	tx, err := filter.apply(logReadQueryDB(LOG_DB).Where(scope, args...))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -823,6 +849,12 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	}
 
 	formatUserLogs(logs, startIdx)
+	for _, log := range logs {
+		// Hide the forwarding account's IP on iSelf logs made for the user.
+		if log.UserId != userId {
+			log.Ip = ""
+		}
+	}
 	return logs, total, err
 }
 
@@ -830,7 +862,7 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 // administrator with role sees it. Rows are read one at a time, so an export
 // never holds the whole result in memory.
 func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx))
+	tx, err := filter.apply(logReadQueryDB(LOG_DB.WithContext(ctx)))
 	if err != nil {
 		return err
 	}
@@ -855,10 +887,14 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 	})
 }
 
-// StreamUserLogs is StreamAllLogs for one user's own logs, shaped like the
+// StreamUserLogs is StreamAllLogs for the logs a user sees, shaped like the
 // user log list.
 func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx).Where("logs.user_id = ?", userId))
+	scope, args, err := userLogCondition(userId, filter.Iself)
+	if err != nil {
+		return err
+	}
+	tx, err := filter.apply(logReadQueryDB(LOG_DB.WithContext(ctx)).Where(scope, args...))
 	if err != nil {
 		return err
 	}
@@ -868,6 +904,9 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 		log.Id = count
 		log.ChannelName = ""
 		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
+		if log.UserId != userId {
+			log.Ip = ""
+		}
 		return fn(log)
 	})
 }
@@ -894,25 +933,30 @@ func streamLogs(tx *gorm.DB, order string, fn func(*Log) error) error {
 }
 
 type Stat struct {
-	Quota     int     `json:"quota"`
+	Quota int `json:"quota"`
+	// ListQuota is Quota before the channel model multiplier.
+	ListQuota int64   `json:"list_quota"`
 	Rpm       int     `json:"rpm"`
 	Tpm       int     `json:"tpm"`
-	Total     int64   `json:"total_count"`
-	Fast      int64   `json:"fast_count"`
+	Total     int64   `json:"total_count" gorm:"column:total_count"`
+	Fast      int64   `json:"fast_count" gorm:"column:fast_count"`
 	FastRatio float64 `json:"fast_ratio"`
 }
 
-func buildConsumeLogStatQuery(startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool) (*gorm.DB, error) {
-	tx := LOG_DB.Table("logs").Where("type = ?", LogTypeConsume)
-	var err error
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
-		return nil, err
+func buildConsumeLogStatQuery(startTimestamp int64, endTimestamp int64, modelName string, scope string, scopeArgs []any, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool, requestId string) (*gorm.DB, error) {
+	tx := logReadTableDB().Where("type = ?", LogTypeConsume)
+	if scope != "" {
+		tx = tx.Where(scope, scopeArgs...)
 	}
+	var err error
 	if tx, err = applyExplicitLogTextFilter(tx, "model_name", modelName); err != nil {
 		return nil, err
 	}
 	if tokenName != "" {
 		tx = tx.Where("token_name = ?", tokenName)
+	}
+	if requestId != "" {
+		tx = tx.Where("request_id = ?", requestId)
 	}
 	if startTimestamp != 0 {
 		tx = tx.Where("created_at >= ?", startTimestamp)
@@ -932,18 +976,38 @@ func buildConsumeLogStatQuery(startTimestamp int64, endTimestamp int64, modelNam
 	return tx, nil
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool) (stat Stat, err error) {
+// SumUsedQuota sums consume logs. username selects the logs listed under that
+// name; userID > 0 selects the logs that user sees, only its iSelf ones when iselfOnly.
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, userID int, iselfOnly bool, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool, requestId string) (stat Stat, err error) {
+	var scope string
+	var scopeArgs []any
+	if userID > 0 {
+		scope, scopeArgs, err = userLogCondition(userID, iselfOnly)
+	} else if username != "" {
+		scope, scopeArgs, err = logUserCondition(username)
+	}
+	if err != nil {
+		return stat, err
+	}
 	newStatQuery := func() (*gorm.DB, error) {
 		// Build a fresh statement for every aggregate. GORM sessions can still
 		// share statement clauses after chained Select/Where calls, which causes
 		// one aggregate query to overwrite another.
-		return buildConsumeLogStatQuery(startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, streamError, retry, autoRouted)
+		return buildConsumeLogStatQuery(startTimestamp, endTimestamp, modelName, scope, scopeArgs, tokenName, channel, group, streamError, retry, autoRouted, requestId)
 	}
 	tx, err := newStatQuery()
 	if err != nil {
 		return stat, err
 	}
-	tx = tx.Select("COALESCE(sum(quota), 0) quota")
+	// A log database that cannot read logs.other reports the charged amount as the list price.
+	// Qualified, or ClickHouse reads quota in list_quota as the quota alias.
+	listQuota := "logs.quota"
+	if _, _, _, listQuotaDelta, ok := logOtherUsageExprs("logs.other"); ok {
+		listQuota = "logs.quota + " + listQuotaDelta
+	}
+	// The totals in one scan.
+	tx = tx.Select("COALESCE(sum(logs.quota), 0) quota, COALESCE(sum("+listQuota+"), 0) list_quota, "+
+		"count(*) total_count, COALESCE(sum(CASE WHEN logs.fast_mode = ? THEN 1 ELSE 0 END), 0) fast_count", true)
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery, err := newStatQuery()
@@ -951,15 +1015,6 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		return stat, err
 	}
 	rpmTpmQuery = rpmTpmQuery.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
-	countQuery, err := newStatQuery()
-	if err != nil {
-		return stat, err
-	}
-	fastQuery, err := newStatQuery()
-	if err != nil {
-		return stat, err
-	}
-	fastQuery = fastQuery.Where("fast_mode = ?", true)
 
 	// 只统计最近60秒的rpm和tpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
@@ -979,14 +1034,6 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	}
 	stat.Rpm = rpmTpmStat.Rpm
 	stat.Tpm = rpmTpmStat.Tpm
-	if err := countQuery.Count(&stat.Total).Error; err != nil {
-		common.SysError("failed to query consume log count: " + err.Error())
-		return stat, common.NewMessage("Failed to query statistics")
-	}
-	if err := fastQuery.Count(&stat.Fast).Error; err != nil {
-		common.SysError("failed to query fast consume log count: " + err.Error())
-		return stat, common.NewMessage("Failed to query statistics")
-	}
 	if stat.Total > 0 {
 		stat.FastRatio = float64(stat.Fast) / float64(stat.Total)
 	}
@@ -995,7 +1042,7 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 }
 
 func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0)")
+	tx := logReadTableDB().Select("COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0)")
 	if username != "" {
 		tx = tx.Where("username = ?", username)
 	}
@@ -1016,6 +1063,9 @@ func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelNa
 }
 
 func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
+	if clickHouseRWSplitEnabled() {
+		return 0, nil
+	}
 	var total int64
 	if err := LOG_DB.WithContext(ctx).Model(&Log{}).Where("created_at < ?", targetTimestamp).Count(&total).Error; err != nil {
 		return 0, err
@@ -1029,6 +1079,9 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 	}
 	if nil != ctx.Err() {
 		return 0, ctx.Err()
+	}
+	if clickHouseRWSplitEnabled() {
+		return 0, nil
 	}
 
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {

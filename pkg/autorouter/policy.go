@@ -32,28 +32,24 @@ type Policy struct {
 	// counts as the raise. It applies even when the task type is unknown.
 	UpgradeBenefit float64
 	// ContinuationTaskChange is the task_change below which the request
-	// continues the previous task: the model stays, so the prompt cache
-	// survives, and the effort may go up but never down.
+	// continues the previous task: the model stays, and the effort follows
+	// the current difficulty when larger-model benefit is explicitly low.
 	ContinuationTaskChange float64
 	// TaskScores maps a task type to the quality score of its models. A decision
-	// that routes by a ranking picks among its scored models by quality and price; models
-	// without a score are only a fallback in TaskModels order. The scores under
-	// DefaultProfile rank DefaultModels the same way.
+	// that routes by a ranking scores every scored, servable model by quality, cost,
+	// capacity and success; models without a score are only a fallback in TaskModels order.
 	TaskScores map[string]map[string]float64
-	// Preference names the choice this request's key made between capability and
-	// price, and CostWeight is the most quality score that choice lets a model give
-	// up for being cheaper. It bounds how far the pick can fall below the best
-	// score; zero means the best-scored model always wins.
+	// Preference names the capability/cost balance chosen by this request's key.
 	Preference string
-	CostWeight float64
-	// Tiers are the platform's weights of the three fixed preferences. An adaptive
-	// request replaces CostWeight with a weight read from them by its mode answer.
-	Tiers TierWeights
-	// CapacityPricing 表示容量溢价是否开启，CapacityKnee 是不溢价的膝点。
-	// 沿用上一轮模型时也会看上一轮会落到的池子：压力超过膝点就不再沿用，
-	// 改为重新比较——延续保住提示缓存，但不该把请求留在一个已经在涨价的池子里。
-	CapacityPricing bool
-	CapacityKnee    float64
+	// DimensionWeights holds the preference's configured strengths; pickModels
+	// normalizes the four dimensions and leaves Temperature independent.
+	DimensionWeights DimensionWeights
+	// Adaptive 表示质量和成本权重由任务难度决定（均衡偏好），DimensionWeights 只提供容量和成功率。
+	Adaptive bool
+
+	// need 和 needFromDifficulty 是 SelectRoute 为这次请求算出的能力需求，只在 Adaptive 时有意义。
+	need               float64
+	needFromDifficulty bool
 }
 
 // DefaultProfile is the ranking DefaultModels follow when no task-specific
@@ -107,6 +103,14 @@ func validateDecision(decision *Decision) (profiles []string, validity Validity)
 	return validity.Profiles, validity
 }
 
+// Classified reports whether the decision is valid and names a task type, so the
+// route it leads to comes from a ranking instead of a fallback. Only the route of a
+// classified instruction can be continued by the next one.
+func (d *Decision) Classified() bool {
+	profiles, _ := validateDecision(d)
+	return profiles != nil
+}
+
 // SelectRoute maps a jev decision to a route. decision is nil when jev failed;
 // previous is the route of the previous instruction, nil when unknown.
 // inherited reports that the decision was not used and the route came from
@@ -133,46 +137,26 @@ func SelectRoute(decision *Decision, previous *Route, policy Policy, candidates 
 	if trace == nil {
 		trace = &Trace{}
 	}
-	if policy.Preference == PreferenceAdaptive {
-		// mode 问题与任务类型无关：任务类型只决定走哪个榜单，unknown 或没有合法判断时成本倾向照样可用。
-		var probabilities map[string]float64
-		if decision != nil {
-			probabilities = decision.ModeProbabilities
-		}
-		mode := policy.Tiers.Blend(probabilities)
-		policy.CostWeight = mode.Weight
-		trace.Mode = &mode
-	}
 	available, overridable := candidates.Available, candidates.Overridable
-	// previousPressure 读出上一轮模型的池压力；没有容量信号时 known 为 false，照旧沿用。
-	// 只有确认沿用了或者因压力放弃沿用才记留痕，上一轮的模型已经不能服务时不读计数。
-	previousPressure := func(previous *Route, available func(string) bool, ignoreClientReasoning bool) (pressure float64, busy bool, known bool) {
-		if !policy.CapacityPricing || candidates.CapacityPressure == nil {
-			return 0, false, false
-		}
-		pressure, known = candidates.CapacityPressure(previous.Model, previous.Effort, ignoreClientReasoning)
-		return pressure, known && pressure > policy.CapacityKnee, known
-	}
-	recordPressure := func(previous *Route, pressure float64, reused bool) {
-		trace.PreviousPressure = &PreviousPressure{Model: previous.Model, Pressure: pressure, Knee: policy.CapacityKnee, Reused: reused}
-	}
 	profiles, validity := validateDecision(decision)
 	trace.Validity = &validity
+	if policy.Adaptive {
+		policy.need, policy.needFromDifficulty = NeutralNeed, false
+		if validity.Error == "" {
+			if need, ok := DifficultyNeed(decision); ok {
+				policy.need, policy.needFromDifficulty = need, true
+			}
+		}
+		policy.DimensionWeights = AdaptiveWeights(policy.need, policy.DimensionWeights)
+	}
 	upgrade := decision != nil && decision.LargerModelBenefit != nil && *decision.LargerModelBenefit >= policy.UpgradeBenefit
 	// 任务类型是 unknown 时没有榜单可选，但大模型收益够高说明这条消息本身需要更强的推理
 	// （多是对上一轮结果不满、要求重做），档位仍由这次判断来定。
 	effortOnly := validity.Error == "" && decision.TaskType == TaskTypeUnknown && upgrade
 	if profiles == nil && !effortOnly {
 		if previous != nil && ModelAvailable(previous.Model, available) {
-			pressure, busy, known := previousPressure(previous, available, false)
-			if !busy {
-				if known {
-					recordPressure(previous, pressure, true)
-				}
-				trace.Ladder = append(trace.Ladder, LadderStep{Profile: previous.Profile, Outcome: OutcomeInherited, Model: previous.Model})
-				return *previous, true, true, nil
-			}
-			recordPressure(previous, pressure, false)
+			trace.Ladder = append(trace.Ladder, LadderStep{Profile: previous.Profile, Outcome: OutcomeInherited, Model: previous.Model})
+			return *previous, true, true, nil
 		}
 		model, picked, found := policy.choose(DefaultProfile, policy.DefaultModels, available, false, policy.DefaultEffort, candidates, trace)
 		return Route{Model: model, Effort: policy.DefaultEffort}, true, found, picked
@@ -191,30 +175,21 @@ func SelectRoute(decision *Decision, previous *Route, policy Policy, candidates 
 		case effortOnly:
 			keep = ModelAvailable(previous.Model, overridable)
 			if keep {
-				pressure, busy, known := previousPressure(previous, overridable, true)
-				keep = !busy
-				if known {
-					recordPressure(previous, pressure, keep)
-				}
-			}
-			if keep {
 				trace.Ladder = append(trace.Ladder, LadderStep{Profile: previous.Profile, Outcome: OutcomeInherited, Model: previous.Model})
 			}
 		case decision.TaskChange != nil:
 			keep = *decision.TaskChange < policy.ContinuationTaskChange && ModelAvailable(previous.Model, overridable)
-			if keep {
-				pressure, busy, known := previousPressure(previous, overridable, true)
-				keep = !busy
-				if known {
-					recordPressure(previous, pressure, keep)
-				}
-			}
 			trace.Continuation = &Continuation{Previous: previous.Model, TaskChange: *decision.TaskChange, Threshold: policy.ContinuationTaskChange, Continued: keep}
 		}
 	}
 	if keep && slices.Index(effortLadder, previous.Effort) > slices.Index(effortLadder, effort) {
-		effort = previous.Effort
-		trace.Effort.Floored = true
+		// 同一任务变简单且 JEV 明确判断更强模型收益不高时，允许采用本轮难度给出的较低档位。
+		// 没有收益判断时继续保守地沿用上一轮档位。
+		canLower := decision.LargerModelBenefit != nil && *decision.LargerModelBenefit < policy.UpgradeBenefit
+		if !canLower {
+			effort = previous.Effort
+			trace.Effort.Floored = true
+		}
 	}
 	// 提升按上一轮算：沿用上一轮的模型时要比上一轮的档位高一档，难度给的档位已经到了就不再加；
 	// 没有沿用时比难度给的档位高一档。
@@ -242,8 +217,9 @@ func SelectRoute(decision *Decision, previous *Route, policy Policy, candidates 
 }
 
 // choose picks a model from one ranking's list. With scores and prices it
-// compares quality and price under the policy's preference; otherwise, or when no
-// scored model is servable, it takes the first available model in list order.
+// compares every servable candidate with the deterministic utility formula;
+// otherwise, or when no scored model is servable, it takes the first available
+// model in list order.
 // picked is set only for the comparison. Every call adds a step to trace.
 // ignoreClientReasoning 表示 available 撇开了客户端的推理字段（档位由判断定下时走 overridable），
 // effort 是这一步的期望档位，两者一起交给 Candidates.Costs，让主机按同一口径找出服务请求的模型名和渠道。
@@ -259,9 +235,13 @@ func (p Policy) choose(profile string, models []string, available func(string) b
 				return candidates.Costs(names, effort, ignoreClientReasoning)
 			}
 		}
-		pick, ok := pickByQualityCost(models, scores, p.CostWeight, servable, candidates.Price, costs, candidates.Why)
+		pick, ok := pickModels(models, scores, p.DimensionWeights, servable, candidates.Price, costs, candidates.Metrics, candidates.Why)
 		step.Skipped, step.SkippedMore = pick.skipped, pick.skippedMore
 		if ok {
+			if p.Adaptive {
+				need := p.need
+				pick.Need, pick.NeedFromDifficulty = &need, p.needFromDifficulty
+			}
 			picked, model, found = &pick, pick.Chosen, true
 			step.Outcome = OutcomeCompared
 		}
@@ -363,7 +343,7 @@ type Result struct {
 	// 任务类型是二级类，或任务类型是 unknown 但大模型收益达到提档阈值。其余情况（任务类型
 	// 是 unknown、没有合法判断、辅助请求）为 false，不碰客户端字段。
 	EffortOverride bool `json:"effort_override,omitempty"`
-	// Pick 是模型按质量和价格在多个候选里选出时的比较过程；沿用上一轮模型、
+	// Pick 是模型按质量、成本、容量和成功率在多个候选里选出时的比较过程；沿用上一轮模型、
 	// 兜底和按榜单顺序取第一个时为 nil。
 	Pick *Pick `json:"pick,omitempty"`
 	// AppliedEffort 和 EffortAction 是按模型的推理声明收敛后真正写进请求体的结果。

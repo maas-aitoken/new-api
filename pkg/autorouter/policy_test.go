@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,7 +62,7 @@ func TestSelectRoute(t *testing.T) {
 		{"the most probable task type routes however low its probability", spread(map[string]float64{"general.chat": 0.3, "code.build": 0.25, "code.ops": 0.25, "unknown": 0.2}), nil, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
 		{"the most probable unknown inherits even when a class sums higher", spread(map[string]float64{"unknown": 0.4, "code.build": 0.3, "code.ops": 0.3}), coderHigh, nil, *coderHigh, true, true},
 		{"unknown without previous uses defaults", spread(map[string]float64{"unknown": 0.9, "code.build": 0.1}), nil, nil, Route{Model: "general", Effort: "medium"}, true, true},
-		{"continuation keeps model and effort", decide("general.chat", 1, 0.1, 0.1), coderHigh, nil, *coderHigh, false, true},
+		{"continuation lowers model effort when the current task is easier and a larger model has little benefit", decide("general.chat", 1, 0.1, 0.1), coderHigh, nil, Route{Profile: "code.build", Model: "coder", Effort: "low"}, false, true},
 		{"continuation may raise effort", decide("code.ops", 4, 0.1, 0.1), coderHigh, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
 		{"larger model benefit raises a continuation above the previous effort", decide("general.chat", 1, 0.1, 0.7), coderHigh, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
 		{"repeated dissatisfaction keeps raising above the previous effort", decide("general.chat", 1, 0.1, 0.7), &Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, nil, Route{Profile: "code.build", Model: "coder", Effort: "max"}, false, true},
@@ -131,6 +132,14 @@ func TestSelectRouteJudgesOverridingAndFallbackCandidatesSeparately(t *testing.T
 	assert.Equal(t, Route{Model: "general", Effort: "high"}, route, "没有上一轮时按 overridable 取默认模型")
 }
 
+func pickForTest(models []string, scores map[string]float64, weight float64, available func(string) bool, price func(string) (float64, bool), costs func([]string) (map[string]Cost, *PreviewOutcome), why ...func(string) string) (Pick, bool) {
+	var reason func(string) string
+	if len(why) > 0 {
+		reason = why[0]
+	}
+	return pickModels(models, scores, DimensionWeights{Quality: 1 - weight, Cost: weight, Temperature: 1}, available, price, costs, nil, reason)
+}
+
 // pickEntry 描述质量/成本选择里的一个候选。
 type pickEntry struct {
 	name     string
@@ -158,87 +167,167 @@ func runPick(entries []pickEntry, weight float64) (Pick, bool, []string) {
 			scores[entry.name] = entry.score
 		}
 	}
-	pick, ok := pickByQualityCost(models, scores, weight,
+	pick, ok := pickForTest(models, scores, weight,
 		func(name string) bool { probed = append(probed, name); return !byName[name].down },
 		func(name string) (float64, bool) { return byName[name].price, !byName[name].unpriced }, nil, nil)
 	return pick, ok, probed
 }
 
-func TestPickByQualityCost(t *testing.T) {
-	// 榜单分和 OpenRouter 混合价取自旧分类内嵌排名里的 debugging / coding 两个任务（2026-10-22 版），数值留作固定用例。
-	debugging := []pickEntry{{name: "opus", score: 0.986, price: 8}, {name: "fable", score: 0.969, price: 20},
-		{name: "sonnet", score: 0.948, price: 4}, {name: "astra", score: 0.946, price: 20}}
-	coding := []pickEntry{{name: "opus", score: 0.989, price: 8}, {name: "fable", score: 0.950, price: 20},
-		{name: "astra", score: 0.944, price: 20}, {name: "sonnet", score: 0.928, price: 4}}
-	tests := []struct {
-		name    string
-		entries []pickEntry
-		weight  float64
-		want    string
-		wantOK  bool
-	}{
-		{"weight zero: the best score wins whatever it costs", pickLadder, 0, "top", true},
-		{"a moderate weight trades a little score for a much lower price", pickLadder, 0.07, "mid", true},
-		{"a large weight reaches further down the ladder", pickLadder, 0.3, "cheap", true},
-		{"a cheaper model within the weight wins", debugging, 0.1, "sonnet", true},
-		{"a clear leader stays", coding, 0.07, "opus", true},
-		{"the same leader holds at a larger weight", coding, 0.1, "opus", true},
-		{"with only the two left the leader pays the full price penalty", []pickEntry{coding[0], coding[3]}, 0.07, "sonnet", true},
-		{"equal scores: the cheaper one wins even at weight zero",
-			[]pickEntry{{name: "a", score: 0.95, price: 10}, {name: "b", score: 0.95, price: 2}}, 0, "b", true},
-		{"a score gap beyond the weight is not traded for price",
-			[]pickEntry{{name: "a", score: 0.95, price: 10}, {name: "b", score: 0.90, price: 2}}, 0.03, "a", true},
-		{"an unavailable top: the best servable model becomes the reference",
-			[]pickEntry{{name: "a", score: 0.99, price: 10, down: true}, {name: "b", score: 0.95, price: 8}, {name: "c", score: 0.90, price: 2}}, 0.07, "c", true},
-		{"unpriced models are skipped like unavailable ones",
-			[]pickEntry{{name: "a", score: 0.99, price: 10, unpriced: true}, {name: "b", score: 0.95, price: 8}, {name: "c", score: 0.90, price: 2}}, 0.07, "c", true},
-		{"models without a score do not take part",
-			[]pickEntry{{name: "x", price: 0.1, unscored: true}, {name: "a", score: 0.95, price: 8}, {name: "b", score: 0.94, price: 4}}, 0.07, "b", true},
-		{"a free model gets no bonus beyond the cheapest priced one",
-			[]pickEntry{{name: "a", score: 0.95, price: 8}, {name: "b", score: 0.94, price: 4}, {name: "c", score: 0.93, price: 0}}, 0.07, "b", true},
-		{"a free model wins a tie on the cheapest price by being cheaper",
-			[]pickEntry{{name: "a", score: 0.95, price: 8}, {name: "b", score: 0.94, price: 4}, {name: "c", score: 0.94, price: 0}}, 0.07, "c", true},
-		{"all free: no price signal, the best score wins",
-			[]pickEntry{{name: "a", score: 0.95}, {name: "b", score: 0.94}}, 0.07, "a", true},
-		{"nothing servable", []pickEntry{{name: "a", score: 0.9, price: 1, down: true}}, 0.07, "", false},
+func TestPickModelsScoresAllDimensionsAndSamples(t *testing.T) {
+	models := []string{"busy", "idle"}
+	scores := map[string]float64{"busy": 0.9, "idle": 0.9}
+	metrics := func([]string) map[string]MetricSample {
+		return map[string]MetricSample{"busy": {Failures: 100}, "idle": {Successes: 100}}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			pick, ok, _ := runPick(tt.entries, tt.weight)
-			assert.Equal(t, tt.wantOK, ok)
-			assert.Equal(t, tt.want, pick.Chosen)
+	costs := func([]string) (map[string]Cost, *PreviewOutcome) {
+		return map[string]Cost{
+			"busy": {Price: 1, Capacity: 0.2, CapacityKnown: true},
+			"idle": {Price: 1, Capacity: 0.8, CapacityKnown: true},
+		}, nil
+	}
+	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Temperature: 0.1}
+	pick, ok := pickModels(models, scores, weights, func(string) bool { return true },
+		func(string) (float64, bool) { return 1, true }, costs, metrics, nil)
+	require.True(t, ok)
+	require.Len(t, pick.Band, 2)
+	assert.Equal(t, "idle", pick.Chosen)
+	idle, busy := pick.Band[0], pick.Band[1]
+	assert.InDelta(t, 0.8, idle.Capacity, 1e-9)
+	assert.InDelta(t, 0.2, busy.Capacity, 1e-9)
+	assert.Equal(t, 1.0, idle.Success)
+	assert.InDelta(t, 4.0/104, busy.Success, 1e-9)
+	assert.Equal(t, int64(100), busy.Samples)
+	assert.InDelta(t, 0.8439784598, idle.Utility, 1e-9)
+	assert.InDelta(t, 0.5108412610, busy.Utility, 1e-9)
+}
+
+func TestAggregateCapacityUsesWeightedLimitsAndBottleneck(t *testing.T) {
+	capacity := AggregateCapacity([]CapacitySample{
+		{Share: 0.75, RPMLimit: 100, RPMUsed: 25, TPMLimit: 1000, TPMUsed: 100, ConcurrencyLimit: 10, ConcurrencyUsed: 2},
+		{Share: 0.25, RPMLimit: 20, RPMUsed: 10, TPMLimit: 200, TPMUsed: 100, ConcurrencyLimit: 4, ConcurrencyUsed: 4},
+	})
+	assert.InDelta(t, 6.0/8.5, capacity, 1e-9)
+
+	assert.Equal(t, 1.0, AggregateCapacity([]CapacitySample{{Share: 1, RPMUsed: 100}}))
+	assert.Equal(t, 0.0, AggregateCapacity([]CapacitySample{{Share: 1, Exhausted: true}}))
+}
+
+func TestPickModelsNormalizesFourDimensionWeights(t *testing.T) {
+	models := []string{"same-b", "same-a"}
+	scores := map[string]float64{"same-a": 0.8, "same-b": 0.8}
+	available := func(string) bool { return true }
+	price := func(string) (float64, bool) { return 1, true }
+	pick, ok := pickModels(models, scores, DimensionWeights{Quality: 0.8, Cost: 0.2, Temperature: 0.25}, available, price, nil, nil, nil)
+	require.True(t, ok)
+	assert.Equal(t, DimensionWeights{Quality: 0.8, Cost: 0.2}, pick.Dimensions)
+	assert.Equal(t, "same-a", pick.Chosen)
+
+	slices.Reverse(models)
+	scaled, ok := pickModels(models, scores, DimensionWeights{Quality: 8, Cost: 2, Temperature: 1}, available, price, nil, nil, nil)
+	require.True(t, ok)
+	assert.Equal(t, pick, scaled)
+}
+
+func TestPickModelsUsesCandidateIndependentCostPenalty(t *testing.T) {
+	models := []string{"premium", "mid"}
+	scores := map[string]float64{"premium": 1, "mid": 0.9828, "budget": 0.70}
+	prices := map[string]float64{"premium": 8, "mid": 4, "budget": 0.1}
+	available := func(string) bool { return true }
+	price := func(model string) (float64, bool) { return prices[model], true }
+
+	for _, tc := range []struct {
+		name    string
+		weights DimensionWeights
+		want    string
+	}{
+		{"capability", DimensionWeights{Quality: 0.6, Capacity: 0.2, Success: 0.2}, "mid"},
+		{"balanced", DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2}, "mid"},
+		{"cost", DimensionWeights{Quality: 0.2, Cost: 0.4, Capacity: 0.2, Success: 0.2}, "budget"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pick, ok := pickModels(models, scores, tc.weights, available, price, nil, nil, nil)
+			require.True(t, ok)
+			assert.Equal(t, "mid", pick.Chosen)
+
+			expanded, ok := pickModels(append(slices.Clone(models), "budget"), scores, tc.weights, available, price, nil, nil, nil)
+			require.True(t, ok)
+			require.Len(t, expanded.Band, 3)
+			assert.Equal(t, tc.want, expanded.Chosen)
+			for _, scored := range pick.Band {
+				assert.Contains(t, expanded.Band, scored)
+			}
 		})
 	}
 }
 
-func TestPickByQualityCostBandAndProbing(t *testing.T) {
-	// 权重 0.3 时四个模型都在候选带里；价格按带内对数位置打折，
-	// 最便宜的（0.2 美元）折 0，最贵的（20 美元）折满权重，其余按 ln(价格/0.2)/ln(100) 插值。
-	pick, ok, _ := runPick(pickLadder, 0.3)
+func TestPickModelsNormalizesCost(t *testing.T) {
+	models := []string{"free", "cheap", "mid", "dear"}
+	scores := map[string]float64{"free": 0.9, "cheap": 0.9, "mid": 0.9, "dear": 0.9}
+	prices := map[string]float64{"free": 0, "cheap": 1, "mid": 10, "dear": 100}
+	pick, ok := pickModels(models, scores, DimensionWeights{Cost: 1}, func(string) bool { return true }, func(model string) (float64, bool) { return prices[model], true }, nil, nil, nil)
 	require.True(t, ok)
 	require.Len(t, pick.Band, 4)
-	assert.Equal(t, 0.3, pick.Weight)
-	assert.Equal(t, "cheap", pick.Chosen)
-	wantDiscount := map[string]float64{"top": 0.3, "mid": 0.3 * math.Log(40) / math.Log(100), "cheap": 0.15, "weak": 0}
-	for _, candidate := range pick.Band {
-		assert.InDelta(t, wantDiscount[candidate.Model], candidate.Discount, 1e-9, candidate.Model)
-		assert.InDelta(t, candidate.Score-candidate.Discount, candidate.Utility, 1e-9, candidate.Model)
+	assert.Equal(t, "free", pick.Chosen)
+	assert.Zero(t, pick.Band[0].CostPenalty)
+	for i, candidate := range pick.Band {
+		assert.Equal(t, 1.0, candidate.Capacity)
+		assert.Equal(t, 1.0, candidate.Success)
+		if i > 0 {
+			assert.Greater(t, candidate.CostPenalty, pick.Band[i-1].CostPenalty)
+		}
 	}
-
-	// 权重收窄后候选带只剩分数接近最高分的模型。
-	pick, ok, _ = runPick(pickLadder, 0.07)
-	require.True(t, ok)
-	require.Len(t, pick.Band, 2)
-	assert.Equal(t, []string{"top", "mid"}, []string{pick.Band[0].Model, pick.Band[1].Model})
-
-	// 掉出候选带的模型不再探测可用性（没有内存缓存时每次探测都是一次查询）。
-	_, _, probed := runPick([]pickEntry{{name: "a", score: 0.99, price: 5}, {name: "b", score: 0.97, price: 3},
-		{name: "c", score: 0.50, price: 1}, {name: "d", score: 0.40, price: 1}}, 0.07)
-	assert.Equal(t, []string{"a", "b"}, probed)
 }
 
-// 比较的价格是"用户价 × 首次会落到的渠道的费用倍率"（平台成本）：倍率不同能翻转选择，
-// 全都一样时与只比用户价相同；带定下来之后一次取齐，带外的模型不问。
+func TestPickModelsSkipsOverflowingComparisonCosts(t *testing.T) {
+	models := []string{"normal", "overflowed-cost", "overflowed-penalty"}
+	scores := map[string]float64{"normal": 0.8, "overflowed-cost": 1, "overflowed-penalty": 1}
+	costs := func([]string) (map[string]Cost, *PreviewOutcome) {
+		return map[string]Cost{
+			"overflowed-cost":    {Price: 2, Multiplier: math.MaxFloat64},
+			"overflowed-penalty": {Price: 2, Multiplier: 1e200},
+		}, nil
+	}
+	pick, ok := pickForTest(models, scores, 0.2, func(string) bool { return true },
+		func(string) (float64, bool) { return 1, true }, costs)
+	require.True(t, ok)
+	assert.Equal(t, "normal", pick.Chosen)
+	require.Len(t, pick.Band, 1)
+	assert.Equal(t, "normal", pick.Band[0].Model)
+}
+
+func TestPickModelsKeepsQualityRelevantAboveDefaultCostWeight(t *testing.T) {
+	models := []string{"cheap", "strong"}
+	scores := map[string]float64{"cheap": 0.7, "strong": 0.95}
+	prices := map[string]float64{"cheap": 0.2, "strong": 0.21}
+	weights := DimensionWeights{Quality: 0.2, Cost: 0.6, Capacity: 0.1, Success: 0.1}
+	pick, ok := pickModels(models, scores, weights, func(string) bool { return true },
+		func(model string) (float64, bool) { return prices[model], true }, nil, nil, nil)
+	require.True(t, ok)
+	assert.Equal(t, "strong", pick.Chosen)
+}
+
+func TestPickModelsRejectsUnavailableAndUnscoredModels(t *testing.T) {
+	pick, ok, _ := runPick([]pickEntry{{name: "top", score: 0.99, price: 10, down: true},
+		{name: "per-call", score: 0.98, price: 1, unpriced: true}, {name: "unscored", unscored: true},
+		{name: "usable", score: 0.9, price: 2}}, 0.1)
+	require.True(t, ok)
+	assert.Equal(t, "usable", pick.Chosen)
+	assert.Equal(t, []Skipped{{Model: "top", Score: 0.99, Reason: ReasonUnavailable}, {Model: "per-call", Score: 0.98, Reason: ReasonPerCall}}, pick.skipped)
+	_, ok, _ = runPick([]pickEntry{{name: "top", score: 0.99, price: 10, down: true}}, 0.1)
+	assert.False(t, ok)
+}
+
+func TestPickModelsComparesAllScoredCandidates(t *testing.T) {
+	pick, ok, probed := runPick(pickLadder, 0.3)
+	require.True(t, ok)
+	assert.Len(t, probed, 4)
+	assert.Equal(t, pick.Band[0].Model, pick.Chosen)
+	for i := 1; i < len(pick.Band); i++ {
+		assert.GreaterOrEqual(t, pick.Band[i-1].Utility, pick.Band[i].Utility)
+	}
+}
+
+// 比较成本等于用户价乘以首次落点的渠道费用倍率。一次估算所有可服务且有榜单分的候选。
 func TestPickByQualityCostComparesThePlatformCost(t *testing.T) {
 	scores := map[string]float64{"a": 0.95, "b": 0.94, "far": 0.50}
 	models := []string{"a", "b", "far"}
@@ -248,7 +337,7 @@ func TestPickByQualityCostComparesThePlatformCost(t *testing.T) {
 	var asked [][]string
 	var outcome *PreviewOutcome
 	pickWith := func(estimates map[string]Cost) Pick {
-		pick, ok := pickByQualityCost(models, scores, 0.07, all, price, func(names []string) (map[string]Cost, *PreviewOutcome) {
+		pick, ok := pickForTest(models, scores, 0.07, all, price, func(names []string) (map[string]Cost, *PreviewOutcome) {
 			asked = append(asked, slices.Clone(names))
 			return estimates, outcome
 		}, nil)
@@ -256,19 +345,17 @@ func TestPickByQualityCostComparesThePlatformCost(t *testing.T) {
 		return pick
 	}
 
-	pick, ok := pickByQualityCost(models, scores, 0.07, all, price, nil, nil)
+	pick, ok := pickForTest(models, scores, 0.07, all, price, nil, nil)
 	require.True(t, ok)
-	assert.Equal(t, "b", pick.Chosen, "by the user price b is cheaper")
+	assert.Equal(t, "b", pick.Chosen, "统一效用会让成本惩罚参与能力档选择")
 
 	pick = pickWith(map[string]Cost{
 		"a": {Price: 10, Multiplier: 0.2, ChannelID: 7, Channels: 1, Source: CostSourceScheduler},
 		"b": {Price: 3, Multiplier: 1, Channels: 2, Source: CostSourceExpected},
 	})
 	assert.Equal(t, "a", pick.Chosen, "a costs the platform 2, b costs 3")
-	assert.Equal(t, [][]string{{"a", "b"}}, asked, "one call for the band, never the model outside it")
-	assert.Equal(t, Candidate{Model: "a", Score: 0.95, Price: 10, CostMultiplier: 0.2, Cost: 2, ChannelID: 7, Channels: 1,
-		CostSource: CostSourceScheduler, Discount: 0, Utility: 0.95}, pick.Band[0])
-	assert.InDelta(t, 0.07, pick.Band[1].Discount, 1e-9, "the dearest platform cost in the band takes the full discount")
+	assert.Equal(t, [][]string{{"a", "b", "far"}}, asked, "one call for every scored candidate")
+	assert.Less(t, pick.Band[0].CostPenalty, pick.Band[1].CostPenalty)
 	assert.Nil(t, pick.Preview, "no scheduler, nothing to record")
 
 	// 调度器的预览结果原样记进 Pick；某个模型没用上它的答案时，原因跟着那个候选。
@@ -283,14 +370,14 @@ func TestPickByQualityCostComparesThePlatformCost(t *testing.T) {
 	outcome = nil
 
 	tied := map[string]float64{"a": 0.95, "b": 0.95}
-	pick, ok = pickByQualityCost([]string{"a", "b"}, tied, 0, all, price, func([]string) (map[string]Cost, *PreviewOutcome) {
+	pick, ok = pickForTest([]string{"a", "b"}, tied, 0, all, price, func([]string) (map[string]Cost, *PreviewOutcome) {
 		return map[string]Cost{"a": {Price: 10, Multiplier: 0.2}, "b": {Price: 3, Multiplier: 1}}, nil
 	}, nil)
 	require.True(t, ok)
-	assert.Equal(t, "a", pick.Chosen, "at weight zero a tie goes to the lower platform cost")
+	assert.Equal(t, "a", pick.Chosen, "成本强度为零时，相同质量仍优先选成本更低的模型")
 
 	pick = pickWith(map[string]Cost{"a": {Price: 10, Multiplier: 0.5}, "b": {Price: 3, Multiplier: 0.5}})
-	assert.Equal(t, "b", pick.Chosen, "the same multiplier everywhere changes nothing")
+	assert.Equal(t, "b", pick.Chosen, "相同倍率时质量差距不足以覆盖成本差异")
 
 	pick = pickWith(map[string]Cost{"a": {Price: 10, Multiplier: 0.2}})
 	assert.Equal(t, "a", pick.Chosen, "a model without an estimate is compared by its user price")
@@ -300,13 +387,74 @@ func TestPickByQualityCostComparesThePlatformCost(t *testing.T) {
 	assert.Equal(t, "a", pick.Chosen, "an excluded model leaves the band")
 	assert.Equal(t, []Skipped{{Model: "b", Score: 0.94, Reason: ReasonSchedulerNoCandidate}}, pick.skipped)
 
-	_, ok = pickByQualityCost(models, scores, 0.07, all, price, func([]string) (map[string]Cost, *PreviewOutcome) {
-		return map[string]Cost{"a": {Excluded: true}, "b": {Excluded: true}}, nil
+	_, ok = pickForTest(models, scores, 0.07, all, price, func([]string) (map[string]Cost, *PreviewOutcome) {
+		return map[string]Cost{"a": {Excluded: true}, "b": {Excluded: true}, "far": {Excluded: true}}, nil
 	}, nil)
 	assert.False(t, ok, "nothing left to compare")
 }
 
-// 按榜单选模型时在同一榜单的候选里一次比较质量和价格；沿用上一轮模型、
+// 均衡偏好的质量和成本权重由难度决定：简单任务按成本优先选，难任务按能力优先选，
+// 没有可用难度时取中间值；手动配置的质量和成本不起作用，其余偏好不受难度影响。
+func TestSelectRouteBalancedWeighsByDifficulty(t *testing.T) {
+	policy := Policy{
+		TaskModels:        map[string][]string{"code.build": {"top", "mid", "budget"}},
+		TaskScores:        map[string]map[string]float64{"code.build": {"top": 1, "mid": 0.85, "budget": 0.7}, "general": {"top": 1, "mid": 0.85, "budget": 0.7}},
+		DefaultModels:     []string{"top", "mid", "budget"},
+		DifficultyEfforts: []string{"low", "medium", "high", "xhigh"},
+		DefaultEffort:     "medium",
+		UpgradeBenefit:    0.5,
+		Preference:        PreferenceBalanced,
+		// 质量和成本故意配成能力优先，验证均衡不再使用它们。
+		DimensionWeights: DimensionWeights{Quality: 1, Capacity: 0.2, Success: 0.2},
+		Adaptive:         true,
+	}
+	prices := map[string]float64{"top": 8, "mid": 2, "budget": 0.1}
+	all := func(string) bool { return true }
+	priced := Candidates{Available: all, Overridable: all, Price: func(model string) (float64, bool) { return prices[model], true }}
+	one := 1.0
+	decide := func(score float64) *Decision {
+		return &Decision{TaskType: "code.build", TaskTypeProbability: 0.9, Difficulty: int(score) + 1, DifficultyScore: &score, TaskChange: &one}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		decision *Decision
+		want     string
+		need     float64
+		fromJev  bool
+		cost     float64
+	}{
+		{"the easiest task picks like cost first", decide(0), "budget", 0, true, 0.4},
+		{"a middling task picks like the former balanced", decide(1.5), "mid", 0.5, true, 0.2},
+		{"the hardest task picks like capability first", decide(3), "top", 1, true, 0},
+		{"the rung is used when jev gave no score", &Decision{TaskType: "code.build", Difficulty: 4, TaskChange: &one}, "top", 1, true, 0},
+		{"no decision takes the neutral need", nil, "mid", NeutralNeed, false, 0.2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route, _, ok, pick := SelectRoute(tc.decision, nil, policy, priced, nil)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, route.Model)
+			require.NotNil(t, pick)
+			require.NotNil(t, pick.Need)
+			assert.InDelta(t, tc.need, *pick.Need, 1e-9)
+			assert.Equal(t, tc.fromJev, pick.NeedFromDifficulty)
+			assert.InDelta(t, tc.cost, pick.Dimensions.Cost, 1e-9)
+		})
+	}
+
+	t.Run("fixed preferences ignore difficulty", func(t *testing.T) {
+		cost := policy
+		cost.Preference, cost.Adaptive = PreferenceCost, false
+		cost.DimensionWeights = DimensionWeights{Quality: 0.2, Cost: 0.4, Capacity: 0.2, Success: 0.2}
+		route, _, ok, pick := SelectRoute(decide(3), nil, cost, priced, nil)
+		require.True(t, ok)
+		assert.Equal(t, "budget", route.Model)
+		require.NotNil(t, pick)
+		assert.Nil(t, pick.Need)
+	})
+}
+
+// 按榜单选模型时在同一榜单的候选里一次比较质量、成本、容量和成功率；沿用上一轮模型、
 // 默认模型以外的退路和没有价格时都不做这个比较。
 func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 	policy := Policy{
@@ -323,7 +471,7 @@ func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 		UpgradeBenefit:         0.5,
 		ContinuationTaskChange: 0.5,
 		Preference:             PreferenceBalanced,
-		CostWeight:             0.07,
+		DimensionWeights:       DimensionWeights{Quality: 0.93, Cost: 0.07},
 	}
 	prices := map[string]float64{"top": 20, "mid": 8, "cheap": 2, "weak": 0.2, "general": 1, "general-cheap": 0.2, "legacy": 3}
 	all := func(string) bool { return true }
@@ -340,15 +488,15 @@ func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 		route, inherited, ok, pick := SelectRoute(decide("code.build", 1), nil, policy, priced, nil)
 		assert.True(t, ok)
 		assert.False(t, inherited)
-		assert.Equal(t, Route{Profile: "code.build", Model: "mid", Effort: "medium"}, route)
+		assert.Equal(t, Route{Profile: "code.build", Model: "cheap", Effort: "medium"}, route)
 		require.NotNil(t, pick)
-		assert.Equal(t, "mid", pick.Chosen)
-		assert.Equal(t, 0.07, pick.Weight)
+		assert.Equal(t, "cheap", pick.Chosen)
+		assert.Equal(t, 0.07, pick.Dimensions.Cost)
 	})
 	t.Run("the weight decides how far down the ladder the pick goes", func(t *testing.T) {
-		for weight, want := range map[float64]string{0: "top", 0.07: "mid", 0.3: "cheap"} {
+		for weight, want := range map[float64]string{0: "mid", 0.07: "cheap", 0.3: "weak"} {
 			withWeight := policy
-			withWeight.CostWeight = weight
+			withWeight.DimensionWeights = DimensionWeights{Quality: 1 - weight, Cost: weight}
 			route, _, ok, _ := SelectRoute(decide("code.build", 1), nil, withWeight, priced, nil)
 			assert.True(t, ok)
 			assert.Equal(t, want, route.Model, "weight %v", weight)
@@ -398,11 +546,11 @@ func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 		route, inherited, ok, pick := SelectRoute(nil, nil, policy, priced, nil)
 		assert.True(t, ok)
 		assert.True(t, inherited)
-		assert.Equal(t, Route{Model: "general-cheap", Effort: "medium"}, route)
+		assert.Equal(t, Route{Model: "general", Effort: "medium"}, route)
 		require.NotNil(t, pick)
 
 		capability := policy
-		capability.CostWeight = 0
+		capability.DimensionWeights = DimensionWeights{Quality: 1}
 		route, _, ok, _ = SelectRoute(nil, nil, capability, priced, nil)
 		assert.True(t, ok)
 		assert.Equal(t, "general", route.Model, "能力优先时兜底也取分数最高的")
@@ -412,7 +560,7 @@ func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 		candidates.Overridable = func(model string) bool { return strings.HasPrefix(model, "general") }
 		route, _, ok, pick := SelectRoute(decide("code.build", 1), nil, policy, candidates, nil)
 		assert.True(t, ok)
-		assert.Equal(t, Route{Model: "general-cheap", Effort: "medium"}, route)
+		assert.Equal(t, Route{Model: "general", Effort: "medium"}, route)
 		require.NotNil(t, pick)
 	})
 	t.Run("unscored models are a fallback in list order", func(t *testing.T) {
@@ -422,146 +570,6 @@ func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, "legacy", route.Model)
 		assert.Nil(t, pick)
-	})
-
-	adaptive := policy
-	adaptive.Preference = PreferenceAdaptive
-	adaptive.Tiers = TierWeights{Capability: 0, Balanced: 0.07, Cost: 0.3}
-	withMode := func(d *Decision, capability, balanced, cost float64) *Decision {
-		d.ModeProbabilities = map[string]float64{PreferenceCapability: capability, PreferenceBalanced: balanced, PreferenceCost: cost}
-		return d
-	}
-
-	t.Run("an adaptive request picks by the weight its mode answer reads from the tiers", func(t *testing.T) {
-		tests := []struct {
-			name                       string
-			capability, balanced, cost float64
-			wantModel                  string
-			wantWeight                 float64
-		}{
-			{"certain cost", 0, 0, 1, "cheap", 0.3},
-			{"certain capability", 1, 0, 0, "top", 0},
-			{"certain balanced", 0, 1, 0, "mid", 0.07},
-			// 对三档权重直接求平均会得到 0.15，那个权重下选的是 cheap。
-			{"an even split between capability and cost reads as balanced", 0.5, 0, 0.5, "mid", 0.07},
-		}
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				trace := &Trace{}
-				route, _, ok, pick := SelectRoute(withMode(decide("code.build", 1), tt.capability, tt.balanced, tt.cost), nil, adaptive, priced, trace)
-				require.True(t, ok)
-				assert.Equal(t, tt.wantModel, route.Model)
-				require.NotNil(t, pick)
-				assert.InDelta(t, tt.wantWeight, pick.Weight, 1e-9)
-				require.NotNil(t, trace.Mode)
-				assert.Empty(t, trace.Mode.Reason)
-				assert.InDelta(t, tt.wantWeight, trace.Mode.Weight, 1e-9)
-			})
-		}
-	})
-	t.Run("the mode answer counts even when the task type is unknown", func(t *testing.T) {
-		unknown := &Decision{TaskType: TaskTypeUnknown, TaskTypeProbability: 0.9, Difficulty: 1}
-		route, inherited, ok, pick := SelectRoute(withMode(unknown, 1, 0, 0), nil, adaptive, priced, nil)
-		require.True(t, ok)
-		assert.True(t, inherited)
-		assert.Equal(t, "general", route.Model, "能力优先时默认模型也取分数最高的，退到均衡档会取更便宜的 general-cheap")
-		require.NotNil(t, pick)
-		assert.Equal(t, 0.0, pick.Weight)
-	})
-	t.Run("without a usable mode answer the balanced weight applies and the trace says so", func(t *testing.T) {
-		silent := decide("code.build", 1)
-		silent.ModeProbabilities = map[string]float64{PreferenceCapability: 0, PreferenceBalanced: 0, PreferenceCost: 0}
-		for name, decision := range map[string]*Decision{"no decision": nil, "no mode answer": decide("code.build", 1), "all zero": silent} {
-			trace := &Trace{}
-			_, _, ok, pick := SelectRoute(decision, nil, adaptive, priced, trace)
-			require.True(t, ok, name)
-			require.NotNil(t, pick, name)
-			assert.Equal(t, 0.07, pick.Weight, name)
-			require.NotNil(t, trace.Mode, name)
-			assert.Equal(t, ModeNoAnswer, trace.Mode.Reason, name)
-			assert.Equal(t, 0.07, trace.Mode.Weight, name)
-			assert.Nil(t, trace.Mode.Shares, name)
-		}
-	})
-	t.Run("a continuation keeps the previous model, so the judged weight is recorded but never used", func(t *testing.T) {
-		previous := &Route{Profile: "code.build", Model: "top", Effort: "medium"}
-		trace := &Trace{}
-		route, _, ok, pick := SelectRoute(withMode(decide("code.build", 0.1), 0, 0, 1), previous, adaptive, priced, trace)
-		require.True(t, ok)
-		assert.Equal(t, "top", route.Model)
-		assert.Nil(t, pick)
-		require.NotNil(t, trace.Mode)
-		assert.InDelta(t, 0.3, trace.Mode.Weight, 1e-9)
-	})
-	t.Run("a fixed preference ignores the mode answer and leaves no mode in the trace", func(t *testing.T) {
-		trace := &Trace{}
-		route, _, ok, pick := SelectRoute(withMode(decide("code.build", 1), 0, 0, 1), nil, policy, priced, trace)
-		require.True(t, ok)
-		assert.Equal(t, "mid", route.Model, "均衡档的权重 0.07 不受 mode 影响")
-		require.NotNil(t, pick)
-		assert.Equal(t, 0.07, pick.Weight)
-		assert.Nil(t, trace.Mode)
-	})
-}
-
-// 三档权重的间距不均（0、0.07、0.3），所以先对位置求期望再取权重：
-// 判断完全确定时就是该档的权重，对称的不确定落在均衡档，概率向成本移动权重不会变小。
-func TestTierWeightsBlend(t *testing.T) {
-	tiers := TierWeights{Capability: 0, Balanced: 0.07, Cost: 0.3}
-	mode := func(capability, balanced, cost float64) map[string]float64 {
-		return map[string]float64{PreferenceCapability: capability, PreferenceBalanced: balanced, PreferenceCost: cost}
-	}
-	tests := []struct {
-		name         string
-		tiers        TierWeights
-		probability  map[string]float64
-		wantPosition float64
-		wantWeight   float64
-	}{
-		{"certain capability", tiers, mode(1, 0, 0), 0, 0},
-		{"certain balanced", tiers, mode(0, 1, 0), 1, 0.07},
-		{"certain cost", tiers, mode(0, 0, 1), 2, 0.3},
-		{"between capability and balanced the weight follows the first segment", tiers, mode(0.2, 0.8, 0), 0.8, 0.056},
-		{"between balanced and cost it follows the second segment", tiers, mode(0, 0.7, 0.3), 1.3, 0.139},
-		{"leaning cost with some doubt", tiers, mode(0.1, 0.6, 0.3), 1.2, 0.116},
-		{"leaning capability with some doubt", tiers, mode(0.3, 0.6, 0.1), 0.8, 0.056},
-		{"an even three-way split is balanced, not the 0.123 average of the weights", tiers, mode(1.0/3, 1.0/3, 1.0/3), 1, 0.07},
-		{"an even split between the ends is balanced, not the 0.15 average", tiers, mode(0.5, 0, 0.5), 1, 0.07},
-		{"probabilities that do not sum to one are normalized", tiers, mode(2, 6, 2), 1, 0.07},
-		{"a missing preference counts as zero", tiers, map[string]float64{PreferenceCost: 1}, 2, 0.3},
-		{"evenly spaced weights make it the plain expectation", TierWeights{Capability: 0.1, Balanced: 0.2, Cost: 0.3}, mode(0.1, 0.2, 0.7), 1.6, 0.26},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := tt.tiers.Blend(tt.probability)
-			assert.Empty(t, got.Reason)
-			assert.InDelta(t, tt.wantPosition, got.Position, 1e-9)
-			assert.InDelta(t, tt.wantWeight, got.Weight, 1e-9)
-			assert.Equal(t, tt.tiers, got.Tiers)
-			sum := 0.0
-			for _, share := range got.Shares {
-				sum += share
-			}
-			assert.InDelta(t, 1, sum, 1e-9, "归一后的份额合计为 1")
-		})
-	}
-	t.Run("an answer that cannot be read falls back to the balanced weight", func(t *testing.T) {
-		unusable := map[string]map[string]float64{
-			"no answer":         nil,
-			"empty":             {},
-			"all zero":          {PreferenceCapability: 0, PreferenceBalanced: 0, PreferenceCost: 0},
-			"a negative":        {PreferenceCapability: -0.2, PreferenceBalanced: 0.6, PreferenceCost: 0.6},
-			"NaN":               {PreferenceCapability: math.NaN(), PreferenceBalanced: 0.5, PreferenceCost: 0.5},
-			"infinity":          {PreferenceCapability: math.Inf(1), PreferenceBalanced: 0.5, PreferenceCost: 0.5},
-			"only other labels": {"turbo": 1},
-		}
-		for name, probabilities := range unusable {
-			got := tiers.Blend(probabilities)
-			assert.Equal(t, ModeNoAnswer, got.Reason, name)
-			assert.Equal(t, 1.0, got.Position, name)
-			assert.Equal(t, 0.07, got.Weight, name)
-			assert.Nil(t, got.Shares, name)
-		}
 	})
 }
 
@@ -608,7 +616,7 @@ func TestSelectRouteTrace(t *testing.T) {
 		UpgradeBenefit:         0.5,
 		ContinuationTaskChange: 0.5,
 		Preference:             PreferenceBalanced,
-		CostWeight:             0.07,
+		DimensionWeights:       DimensionWeights{Quality: 0.93, Cost: 0.07},
 	}
 	prices := map[string]float64{"top": 20, "mid": 8, "cheap": 2, "general": 1}
 	all := func(string) bool { return true }
@@ -628,11 +636,11 @@ func TestSelectRouteTrace(t *testing.T) {
 
 	t.Run("a leaf task type records the comparison and how difficulty became the effort", func(t *testing.T) {
 		route, trace := run(decide("code.build", 2, 1, 0.1), nil, candidates)
-		assert.Equal(t, Route{Profile: "code.build", Model: "mid", Effort: "medium"}, route)
+		assert.Equal(t, Route{Profile: "code.build", Model: "cheap", Effort: "medium"}, route)
 		assert.Equal(t, &Validity{Profiles: []string{"code.build", "code"}}, trace.Validity)
 		assert.Equal(t, &EffortTrace{Difficulty: 2, Base: "medium", Benefit: ptr(0.1), Threshold: 0.5}, trace.Effort)
 		assert.Nil(t, trace.Continuation, "没有上一轮路由就谈不上续用")
-		assert.Equal(t, []LadderStep{{Profile: "code.build", Models: 3, Outcome: OutcomeCompared, Model: "mid"}}, trace.Ladder)
+		assert.Equal(t, []LadderStep{{Profile: "code.build", Models: 3, Outcome: OutcomeCompared, Model: "cheap"}}, trace.Ladder)
 	})
 
 	t.Run("a task type without its own ranking falls to its class", func(t *testing.T) {
@@ -668,13 +676,21 @@ func TestSelectRouteTrace(t *testing.T) {
 		}
 	})
 
-	t.Run("a continuation keeps the previous model and never lowers its effort", func(t *testing.T) {
+	t.Run("a continuation lowers effort when the current task is easier and a larger model has little benefit", func(t *testing.T) {
 		previous := &Route{Profile: "code.build", Model: "top", Effort: "xhigh"}
 		route, trace := run(decide("general.chat", 1, 0.1, 0.1), previous, candidates)
-		assert.Equal(t, Route{Profile: "code.build", Model: "top", Effort: "xhigh"}, route)
+		assert.Equal(t, Route{Profile: "code.build", Model: "top", Effort: "low"}, route)
 		assert.Equal(t, &Continuation{Previous: "top", TaskChange: 0.1, Threshold: 0.5, Continued: true}, trace.Continuation)
-		assert.Equal(t, &EffortTrace{Difficulty: 1, Base: "low", Benefit: ptr(0.1), Threshold: 0.5, Floored: true}, trace.Effort)
+		assert.False(t, trace.Effort.Floored)
 		assert.Empty(t, trace.Ladder, "续用不再排榜单")
+	})
+
+	t.Run("a continuation without a benefit judgment keeps the previous effort", func(t *testing.T) {
+		previous := &Route{Profile: "code.build", Model: "top", Effort: "xhigh"}
+		decision := &Decision{TaskType: "general.chat", Difficulty: 1, TaskChange: ptr(0.1)}
+		route, trace := run(decision, previous, candidates)
+		assert.Equal(t, *previous, route)
+		assert.Equal(t, &EffortTrace{Difficulty: 1, Base: "low", Threshold: 0.5, Floored: true}, trace.Effort)
 	})
 
 	t.Run("a new task leaves the previous model and ranks again", func(t *testing.T) {
@@ -729,7 +745,7 @@ func TestSelectRouteTrace(t *testing.T) {
 		}
 		route, trace := run(decide("code.build", 2, 0.1, 0.1), previous, withoutTop)
 		assert.Equal(t, Route{Profile: "code.build", Model: "cheap", Effort: "medium"}, route,
-			"榜单第一的 top 不能服务，mid 成了参照，cheap 的分差在候选带内且更便宜")
+			"榜单第一的 top 不能服务，跳过它后在全部可服务模型中比较")
 		assert.Equal(t, &Continuation{Previous: "top", TaskChange: 0.1, Threshold: 0.5}, trace.Continuation)
 		require.Len(t, trace.Ladder, 1)
 		assert.Equal(t, []Skipped{{Model: "top", Score: 0.97, Reason: ReasonCapability}}, trace.Ladder[0].Skipped)
@@ -782,7 +798,7 @@ func TestSelectRouteTrace(t *testing.T) {
 }
 
 // 一个榜单里不能服务的模型可能很多，留痕只记最靠前的几个，其余只计数。
-func TestPickByQualityCostCapsRecordedSkips(t *testing.T) {
+func TestPickModelsCapsRecordedSkips(t *testing.T) {
 	var models []string
 	scores := map[string]float64{}
 	for i := range maxSkipped + 2 {
@@ -792,7 +808,7 @@ func TestPickByQualityCostCapsRecordedSkips(t *testing.T) {
 	}
 	models = append(models, "last")
 	scores["last"] = 0.97
-	pick, ok := pickByQualityCost(models, scores, 0.07,
+	pick, ok := pickForTest(models, scores, 0.07,
 		func(name string) bool { return name == "last" },
 		func(string) (float64, bool) { return 1, true }, nil,
 		func(string) string { return ReasonNoChannel })
@@ -859,156 +875,13 @@ func TestResolveVariant(t *testing.T) {
 	}
 }
 
-func TestCapacityPremiumCurve(t *testing.T) {
-	pricing := DefaultCapacityPricing()
-	assert.Equal(t, 1.0, pricing.Premium(-1), "没配额度是弹性资源")
-	assert.Equal(t, 1.0, pricing.Premium(0.5), "膝点以下不溢价")
-	assert.InDelta(t, 2.5, pricing.Premium(0.8), 1e-9)
-	assert.InDelta(t, 5.0, pricing.Premium(0.9), 1e-9)
-	assert.InDelta(t, 10.0, pricing.Premium(0.95), 1e-9)
-	assert.Equal(t, pricing.MaxMultiplier, pricing.Premium(0.999), "连续段封顶")
-	assert.Equal(t, pricing.SaturatedMultiplier, pricing.Premium(1))
-	assert.Equal(t, pricing.SaturatedMultiplier, pricing.Premium(1.4), "用量可以超过额度，网关只统计不拦")
-	disabled := pricing
-	disabled.Enabled = false
-	assert.Equal(t, 1.0, disabled.Premium(1.4))
-	broken := CapacityPricing{Enabled: true, Knee: 2, Gamma: -1, MaxMultiplier: -3}
-	assert.InDelta(t, 2.5, broken.Premium(0.8), 1e-9, "非法参数回退默认曲线")
-}
-
-// 容量溢价只改比较成本，不动候选带和质量分：忙到一定程度的模型在带内自然输掉，
-// 不需要额外的排除规则。
-func TestPickByQualityCostCapacityPremium(t *testing.T) {
-	models := []string{"top", "mid", "cheap"}
-	scores := map[string]float64{"top": 0.93, "mid": 0.90, "cheap": 0.87}
-	prices := map[string]float64{"top": 0.6, "mid": 1.2, "cheap": 0.3}
-	compare := func(premium float64) Pick {
-		costs := func(names []string) (map[string]Cost, *PreviewOutcome) {
-			result := make(map[string]Cost, len(names))
-			for _, name := range names {
-				result[name] = Cost{Price: prices[name], Multiplier: 1}
-			}
-			busy := result["top"]
-			busy.Premium, busy.Pressure = premium, 0.9
-			result["top"] = busy
-			return result, nil
-		}
-		pick, ok := pickByQualityCost(models, scores, 0.07, func(string) bool { return true },
-			func(name string) (float64, bool) { return prices[name], true }, costs, nil)
-		require.True(t, ok)
-		return pick
-	}
-	idle := compare(0)
-	assert.Equal(t, "top", idle.Chosen, "没有溢价时榜单分最高的赢")
-	assert.Zero(t, idle.Band[0].CapacityPremium)
-	assert.InDelta(t, 0.895, idle.Band[0].Utility, 1e-3)
-
-	busy := compare(5)
-	assert.Equal(t, "cheap", busy.Chosen, "忙的模型溢价后变成带内最贵，折扣吃满")
-	for _, candidate := range busy.Band {
-		if candidate.Model == "top" {
-			assert.Equal(t, 5.0, candidate.CapacityPremium)
-			assert.Equal(t, 0.9, candidate.CapacityPressure)
-			assert.InDelta(t, 3.0, candidate.Cost, 1e-9)
-			assert.InDelta(t, 0.86, candidate.Utility, 1e-9)
-		}
-	}
-	// 带内只剩它自己时溢价救不了场，这是"不新增排除"的已知边界。
-	only, ok := pickByQualityCost([]string{"top"}, scores, 0.07, func(string) bool { return true },
-		func(name string) (float64, bool) { return prices[name], true },
-		func(names []string) (map[string]Cost, *PreviewOutcome) {
-			return map[string]Cost{"top": {Price: 0.6, Multiplier: 1, Premium: 100}}, nil
-		}, nil)
-	require.True(t, ok)
-	assert.Equal(t, "top", only.Chosen)
-}
-
-// 沿用上一轮模型也要看池压力：超过膝点就改为重新比较，而不是等池子打满。
-func TestSelectRoutePreviousPressure(t *testing.T) {
-	scores := map[string]float64{"top": 0.93, "cheap": 0.87}
-	prices := map[string]float64{"top": 0.6, "cheap": 0.3}
-	policy := Policy{
-		TaskModels:             map[string][]string{"code.build": {"top", "cheap"}},
-		DefaultModels:          []string{"top", "cheap"},
-		DifficultyEfforts:      []string{"low", "medium", "high", "xhigh"},
-		DefaultEffort:          "medium",
-		ContinuationTaskChange: 0.5,
-		TaskScores: map[string]map[string]float64{
-			"code.build":   scores,
-			DefaultProfile: scores,
-		},
-		CostWeight:      0.07,
-		CapacityPricing: true,
-		CapacityKnee:    0.5,
-	}
-	candidates := Candidates{
-		Available:   func(string) bool { return true },
-		Overridable: func(string) bool { return true },
-		Price:       func(model string) (float64, bool) { return prices[model], true },
-	}
-	withPressure := func(pressure float64, known bool) Candidates {
-		view := candidates
-		view.CapacityPressure = func(model, effort string, ignoreClientReasoning bool) (float64, bool) {
-			return pressure, known
-		}
-		return view
-	}
-	previous := &Route{Profile: "code.build", Model: "top", Effort: "medium"}
-	taskChange := 0.3
-	decision := &Decision{TaskType: "code.build", TaskTypeProbability: 0.9, Difficulty: 2, TaskChange: &taskChange}
-
-	t.Run("below the knee the previous model is kept", func(t *testing.T) {
-		trace := &Trace{}
-		route, _, ok, _ := SelectRoute(decision, previous, policy, withPressure(0.4, true), trace)
-		require.True(t, ok)
-		assert.Equal(t, "top", route.Model)
-		assert.True(t, trace.Continuation.Continued)
-		assert.Equal(t, &PreviousPressure{Model: "top", Pressure: 0.4, Knee: 0.5, Reused: true}, trace.PreviousPressure)
-	})
-
-	t.Run("above the knee the request is compared again", func(t *testing.T) {
-		trace := &Trace{}
-		route, _, ok, pick := SelectRoute(decision, previous, policy, withPressure(0.8, true), trace)
-		require.True(t, ok)
-		assert.Equal(t, "cheap", route.Model)
-		assert.False(t, trace.Continuation.Continued)
-		assert.Equal(t, &PreviousPressure{Model: "top", Pressure: 0.8, Knee: 0.5, Reused: false}, trace.PreviousPressure)
-		require.NotNil(t, pick, "不延续就回到质量/价格比较")
-	})
-
-	t.Run("unknown pressure keeps the previous model", func(t *testing.T) {
-		trace := &Trace{}
-		route, _, ok, _ := SelectRoute(decision, previous, policy, withPressure(0, false), trace)
-		require.True(t, ok)
-		assert.Equal(t, "top", route.Model)
-		assert.Nil(t, trace.PreviousPressure)
-	})
-
-	t.Run("disabled pricing keeps the previous model even when busy", func(t *testing.T) {
-		disabled := policy
-		disabled.CapacityPricing = false
-		trace := &Trace{}
-		route, _, ok, _ := SelectRoute(decision, previous, disabled, withPressure(0.9, true), trace)
-		require.True(t, ok)
-		assert.Equal(t, "top", route.Model)
-		assert.Nil(t, trace.PreviousPressure)
-	})
-
-	t.Run("an inherited route is also dropped when the pool is busy", func(t *testing.T) {
-		trace := &Trace{}
-		// 没有可用判断时沿用上一轮的模型，这一路径同样受膝点约束。
-		route, inherited, ok, _ := SelectRoute(nil, previous, policy, withPressure(0.8, true), trace)
-		require.True(t, ok)
-		// inherited 表示"没有可用判断"，不代表沿用了上一轮的模型；池子忙时照样重新比较。
-		assert.True(t, inherited)
-		assert.Equal(t, "cheap", route.Model)
-		assert.Equal(t, &PreviousPressure{Model: "top", Pressure: 0.8, Knee: 0.5, Reused: false}, trace.PreviousPressure)
-
-		trace = &Trace{}
-		route, inherited, ok, _ = SelectRoute(nil, previous, policy, withPressure(0.2, true), trace)
-		require.True(t, ok)
-		assert.True(t, inherited)
-		assert.Equal(t, "top", route.Model)
-		assert.Equal(t, &PreviousPressure{Model: "top", Pressure: 0.2, Knee: 0.5, Reused: true}, trace.PreviousPressure)
-	})
+func TestMemoryMetricsWindow(t *testing.T) {
+	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	metrics := NewMemoryMetricsClock(5*time.Minute, func() time.Time { return now })
+	metrics.Finish("a", true)
+	now = now.Add(2 * time.Minute)
+	metrics.Finish("a", false)
+	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1}}, metrics.Snapshot([]string{"a", "b"}))
+	now = now.Add(5 * time.Minute)
+	assert.Empty(t, metrics.Snapshot([]string{"a"}))
 }

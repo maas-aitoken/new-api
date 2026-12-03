@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,7 @@ const (
 	AccessTokenSessionPrefix         = "pat:"
 	AccessTokenSessionVersion        = 1
 	legacyAccessTokenRetireAtKey     = "LegacyAccessTokenRetireAt"
+	accessTokenNavigationMigratedKey = "AccessTokenNavigationScopesMigrationV1"
 	legacyAccessTokenTransitionDays  = 30
 	userAccessTokenCleanupBatchSize  = 500
 	userAccessTokenTouchIntervalSecs = 60
@@ -30,6 +32,8 @@ var (
 	ErrLegacyAccessTokenRetired = errors.New("legacy access token has been retired")
 	errLegacyRetireAtReadOnly   = errors.New("LegacyAccessTokenRetireAt is managed by the server")
 )
+
+var errAccessTokenNavigationMigratedReadOnly = errors.New(accessTokenNavigationMigratedKey + " is managed by the server")
 
 // legacyAccessTokenRetireAt caches the deployment-wide deadline loaded at
 // startup. Zero means it was never loaded, which is treated as retired.
@@ -113,6 +117,84 @@ func ListUserAccessTokens(userID int) ([]UserAccessToken, error) {
 	tokens := make([]UserAccessToken, 0)
 	err := DB.Where("user_id = ?", userID).Order("created_at DESC").Order("id DESC").Find(&tokens).Error
 	return tokens, err
+}
+
+// MigrateUserAccessTokenNavigationScopes preserves grants when page permissions
+// are split into independent resources. The marker and scope changes commit together.
+func MigrateUserAccessTokenNavigationScopes() error {
+	var migrated int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		marker := Option{Key: accessTokenNavigationMigratedKey, Value: common.GetUUID()}
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&marker)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		// MySQL can count a no-op duplicate as an affected row with clientFoundRows.
+		var stored Option
+		if err := tx.Where(&Option{Key: marker.Key}).Take(&stored).Error; err != nil {
+			return err
+		}
+		if stored.Value != marker.Value {
+			return nil
+		}
+		var err error
+		migrated, err = migrateUserAccessTokenNavigationScopes(tx)
+		return err
+	})
+	if err == nil && migrated > 0 {
+		common.SysLog(common.LogText("migrated navigation scopes for %d access tokens", migrated))
+	}
+	return err
+}
+
+func migrateUserAccessTokenNavigationScopes(tx *gorm.DB) (int64, error) {
+	const batchSize = 500
+	lastID := 0
+	var migrated int64
+	for {
+		var tokens []UserAccessToken
+		if err := tx.Select("id", "scopes").
+			Where("id > ? AND (scopes LIKE ? OR scopes LIKE ? OR scopes LIKE ? OR scopes LIKE ?)",
+				lastID, "%\"usage:read\"%", "%\"log:read\"%", "%\"channel:read\"%", "%\"channel:write\"%").
+			Order("id").Limit(batchSize).Find(&tokens).Error; err != nil {
+			return 0, err
+		}
+		if len(tokens) == 0 {
+			return migrated, nil
+		}
+		for i := range tokens {
+			token := &tokens[i]
+			lastID = token.Id
+			scopes := token.GetScopes()
+			originalCount := len(scopes)
+			previous := token.Scopes
+			for _, mapping := range [][2]string{
+				{"usage:read", "log_self:read"},
+				{"log:read", "dashboard:read"},
+				{"log:read", "usage_all:read"},
+				{"channel:read", "resource_pool:read"},
+				{"channel:write", "resource_pool:write"},
+			} {
+				if slices.Contains(scopes, mapping[0]) && !slices.Contains(scopes, mapping[1]) {
+					scopes = append(scopes, mapping[1])
+				}
+			}
+			if len(scopes) == originalCount {
+				continue
+			}
+			slices.Sort(scopes)
+			if err := token.SetScopes(scopes); err != nil {
+				return 0, err
+			}
+			result := tx.Model(&UserAccessToken{}).
+				Where("id = ? AND scopes = ?", token.Id, previous).
+				Update("scopes", token.Scopes)
+			if result.Error != nil {
+				return 0, result.Error
+			}
+			migrated += result.RowsAffected
+		}
+	}
 }
 
 // CreateUserAccessToken inserts a token while holding the owner's users row, so

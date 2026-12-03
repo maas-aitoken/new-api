@@ -45,19 +45,28 @@ export function routeProcessSteps(
   detail: RouteLogDetail | null
 ): RouteProcessStepId[] {
   const trace = detail?.trace
-  if (!trace) return ['result']
+  if (!trace) {
+    return detail?.attempts?.length ? ['selection', 'result'] : ['result']
+  }
 
   const steps: RouteProcessStepId[] = ['request', 'judgment']
   if (trace.validity && JUDGMENTS_WITH_VALIDITY.has(trace.judgment)) {
     steps.push('validity')
   }
   if (trace.continuation) steps.push('continuation')
-  // The cost weight only matters to a request that compared quality and price. One
+  // The adaptive policy only matters to a request that compared model dimensions. One
   // that kept the previous model or took the first servable model never used it.
-  if (trace.mode && trace.ladder?.some((step) => step.outcome === 'compared')) {
+  const compared =
+    trace.ladder?.some((step) => step.outcome === 'compared') ||
+    detail?.attempts?.some((attempt) =>
+      attempt.ladder?.some((step) => step.outcome === 'compared')
+    )
+  if (trace.mode && compared) {
     steps.push('mode')
   }
-  if (trace.ladder?.length) steps.push('selection')
+  const hasSelection =
+    Boolean(trace.ladder?.length) || Boolean(detail?.attempts?.length)
+  if (hasSelection) steps.push('selection')
   if (trace.effort) steps.push('effort')
   steps.push('result')
   return steps

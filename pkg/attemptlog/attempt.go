@@ -63,6 +63,10 @@ type Pricing struct {
 type Attempt struct {
 	mu sync.Mutex
 
+	// active controls telemetry persistence; outcome classification remains
+	// available for auto-routing metrics when logging is disabled or unsampled.
+	active bool
+
 	features RequestFeatures
 	target   ChannelTarget
 
@@ -86,18 +90,13 @@ type Attempt struct {
 	firstContentTime time.Time
 	sawUnknownChunk  bool
 
-	// annotated by NoteUsage, from the billing layer
+	// annotated by NoteUsage, from the billing layer (already scaled by channel cost multiplier)
 	usageKnown      bool
 	inputTokens     int
 	outputTokens    int
 	cachedTokens    int
 	reasoningTokens int
 	costActual      int
-
-	// finishCostMultiplier is the <channel, model> cost multiplier passed in at
-	// Finish time and used only to scale the recorded cost_actual, never
-	// billing.
-	finishCostMultiplier float64
 
 	finished bool
 }
@@ -117,11 +116,12 @@ func BeginRequest(features RequestFeatures) *RequestScope {
 // layer can annotate it. Finish must be called exactly once for every non-nil
 // return.
 func (s *RequestScope) BeginAttempt(c *gin.Context, attemptIndex int, target ChannelTarget, pricing *Pricing) *Attempt {
-	if s == nil || !s.active {
+	if s == nil {
 		return nil
 	}
 
 	attempt := &Attempt{
+		active:       s.active,
 		features:     s.features,
 		target:       target,
 		attemptId:    common.GetUUID(),

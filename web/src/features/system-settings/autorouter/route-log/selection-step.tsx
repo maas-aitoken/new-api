@@ -16,205 +16,72 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { TFunction } from 'i18next'
 import { ListOrdered } from 'lucide-react'
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import {
-  StaticDataTable,
-  staticDataTableClassNames as tableStyles,
-  type StaticDataTableColumn,
-} from '@/components/data-table'
-import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { cn } from '@/lib/utils'
 
-import {
-  formatScore,
-  ladderOutcomeLabel,
-  previewNoteLabel,
-  previewOutcomeLabel,
-  skipReasonLabel,
-} from './labels'
-import { StepFrame, ToneBadge } from './route-process-parts'
+import { formatScore, ladderOutcomeLabel, skipReasonLabel } from './labels'
+import { PickTable } from './pick-table'
+import { routePickSchema, type RoutePresentationSchema } from './presentation'
+import { ErrorEntry, StepFrame } from './route-process-parts'
 import type {
+  RouteAttempt,
+  RouteAttemptStatus,
+  RouteLogTruncation,
   RoutePick,
-  RoutePickCandidate,
   RoutePreviousPressure,
   RouteTraceStep,
 } from './types'
 
-const priceFormat = { digitsLarge: 4, digitsSmall: 6, abbreviate: false }
-
-/** 倍率从哪来：调度器预览、会话亲和绑定的渠道，或按原生选渠道规则的命中概率取的期望。 */
-function costSourceLabel(t: TFunction, row: RoutePickCandidate): string {
-  switch (row.cost_source) {
-    case 'scheduler':
-      return t('Scheduler picks channel #{{id}}', { id: row.channel_id })
-    case 'affinity':
-      return t('Session bound to channel #{{id}}', { id: row.channel_id })
-    default:
-      if (row.channel_id) {
-        return t('Only channel #{{id}}', { id: row.channel_id })
-      }
-      return t('Expected over {{count}} channels', { count: row.channels ?? 0 })
-  }
+function attemptModel(attempt: RouteAttempt): string {
+  return attempt.route?.model || attempt.resolved_model || ''
 }
 
-/** The candidates the quality and price comparison weighed, the chosen one marked. */
-export function PickTable(props: { pick: RoutePick }) {
-  const { t } = useTranslation()
-  // 有估算时比较的是"用户价 × 首次会落到的渠道的费用倍率"，多出两列；旧日志没有这两列。
-  const comparesCost = props.pick.band.some(
-    (row) => (row.cost_multiplier ?? 0) > 0
-  )
-  // 有容量溢价时多一列：池子越接近额度上限，比较成本越贵。
-  const hasCapacityPremium = props.pick.band.some(
-    (row) => (row.capacity_premium ?? 0) > 0
-  )
-  // 这次没拿到调度器预览的回答时说明原因，所有倍率都按原生规则算。
-  const previewOutcome = previewOutcomeLabel(t, props.pick.preview)
-  const costColumns: StaticDataTableColumn<RoutePickCandidate>[] = [
-    {
-      id: 'cost_multiplier',
-      header: t('Cost multiplier'),
-      className: 'h-9 text-right',
-      cellClassName: tableStyles.topNumericCell,
-      cell: (row) =>
-        row.cost_multiplier ? (
-          <div className='flex flex-col items-end'>
-            <span>× {formatScore(row.cost_multiplier)}</span>
-            <span className='text-muted-foreground text-xs font-normal'>
-              {costSourceLabel(t, row)}
-            </span>
-            {row.preview && (
-              <span className='text-muted-foreground text-xs font-normal'>
-                {previewNoteLabel(t, row.preview)}
-              </span>
-            )}
-          </div>
-        ) : (
-          '-'
-        ),
-    },
-    ...(hasCapacityPremium
-      ? [
-          {
-            id: 'capacity_premium',
-            header: t('Capacity premium'),
-            className: 'h-9 text-right',
-            cellClassName: tableStyles.topNumericCell,
-            cell: (row: RoutePickCandidate) =>
-              row.capacity_premium ? (
-                <div className='flex flex-col items-end'>
-                  <span>× {formatScore(row.capacity_premium)}</span>
-                  <span className='text-muted-foreground text-xs font-normal'>
-                    {t('Pool pressure')}{' '}
-                    {Math.round((row.capacity_pressure ?? 0) * 100)}%
-                  </span>
-                </div>
-              ) : (
-                '-'
-              ),
-          },
-        ]
-      : []),
-    {
-      id: 'cost',
-      header: t('Compared cost'),
-      className: 'h-9 text-right',
-      cellClassName: tableStyles.topNumericCell,
-      cell: (row) =>
-        formatBillingCurrencyFromUSD(
-          row.cost_multiplier ? (row.cost ?? 0) : row.price,
-          priceFormat
-        ),
-    },
-  ]
-  const columns: StaticDataTableColumn<RoutePickCandidate>[] = [
-    {
-      id: 'model',
-      header: t('Model'),
-      className: 'h-9',
-      cellClassName: 'py-2',
-      cell: (row) => (
-        <div className='flex flex-wrap items-center gap-1.5'>
-          <span className='font-mono'>{row.model}</span>
-          {row.model === props.pick.chosen && (
-            <ToneBadge tone='success' label={t('Chosen')} />
-          )}
-        </div>
-      ),
-    },
-    {
-      id: 'score',
-      header: t('Leaderboard score'),
-      className: 'h-9 text-right',
-      cellClassName: tableStyles.topNumericCell,
-      cell: (row) => formatScore(row.score),
-    },
-    {
-      id: 'price',
-      header: t('Price per million tokens'),
-      className: 'h-9 text-right',
-      cellClassName: tableStyles.topNumericCell,
-      cell: (row) => formatBillingCurrencyFromUSD(row.price, priceFormat),
-    },
-    ...(comparesCost ? costColumns : []),
-    {
-      id: 'discount',
-      header: t('Price discount'),
-      className: 'h-9 text-right',
-      cellClassName: tableStyles.topNumericCell,
-      cell: (row) => formatScore(row.discount),
-    },
-    {
-      id: 'utility',
-      header: t('Score after discount'),
-      className: 'h-9 text-right',
-      cellClassName: cn(tableStyles.topNumericCell, 'font-semibold'),
-      cell: (row) => formatScore(row.utility),
-    },
-  ]
+function attemptLadder(
+  attempt: RouteAttempt,
+  initialLadder?: RouteTraceStep[]
+): RouteTraceStep[] | undefined {
+  if (attempt.ladder && attempt.ladder.length > 0) return attempt.ladder
+  return attempt.retry_index === 0 ? initialLadder : undefined
+}
 
+function RoutedModel(props: {
+  model: string
+  status?: RouteAttemptStatus
+  /** Rendered under the model when the attempt failed; omitted when the candidate table below already shows it. */
+  error?: ReactNode
+}) {
+  const failed = props.status === 'failed'
   return (
-    <div className='space-y-1'>
-      <p className='text-muted-foreground text-xs'>
-        {t(
-          'Candidates within {{weight}} of the best score, ranked by score after the price discount.',
-          { weight: formatScore(props.pick.weight) }
+    <span className='inline-flex flex-col items-start'>
+      <span
+        className={cn(
+          'font-mono font-medium',
+          failed ? 'text-destructive' : 'text-success'
         )}
-        {comparesCost
-          ? ` ${t('The discount uses the compared cost: the user price times the cost multiplier of the channel the first attempt lands on. The multiplier never changes what the user is billed.')}`
-          : null}
-        {hasCapacityPremium
-          ? ` ${t('The capacity premium raises the compared cost when the pool is close to its RPM, TPM or in-flight limit, so traffic shifts to models with headroom. Pools without a limit have no premium, and it never changes what the user is billed.')}`
-          : null}
-      </p>
-      {previewOutcome && (
-        <p className='text-muted-foreground text-xs'>{previewOutcome}</p>
-      )}
-      <StaticDataTable
-        className={tableStyles.sectionContainer}
-        headerRowClassName={tableStyles.mutedHeaderRow}
-        columns={columns}
-        data={props.pick.band}
-        getRowKey={(row) => row.model}
-        getRowClassName={(row) =>
-          cn(row.model === props.pick.chosen && 'bg-success/10')
-        }
-      />
-    </div>
+      >
+        → {props.model}
+      </span>
+      {failed && props.error}
+    </span>
   )
 }
 
-function StepSummary(props: { step: RouteTraceStep }) {
+function StepSummary(props: {
+  step: RouteTraceStep
+  schema: RoutePresentationSchema
+  status?: RouteAttemptStatus
+  error?: ReactNode
+}) {
   const { t } = useTranslation()
   const step = props.step
   const profile = step.profile || t('Default models')
 
   return (
     <div className='space-y-1'>
-      <div className='flex flex-wrap items-baseline gap-x-2 text-xs'>
+      <div className='flex flex-wrap items-start gap-x-2 text-xs'>
         <span className='font-mono font-medium'>{profile}</span>
         {step.models ? (
           <span className='text-muted-foreground'>
@@ -222,17 +89,19 @@ function StepSummary(props: { step: RouteTraceStep }) {
           </span>
         ) : null}
         <span className='text-muted-foreground'>
-          {ladderOutcomeLabel(t, step.outcome)}
+          {ladderOutcomeLabel(t, step.outcome, props.schema)}
         </span>
         {step.model && (
-          <span className='text-success font-mono font-medium'>
-            → {step.model}
-          </span>
+          <RoutedModel
+            model={step.model}
+            status={props.status}
+            error={props.error}
+          />
         )}
       </div>
-      {step.skipped && step.skipped.length > 0 && (
+      {((step.skipped?.length ?? 0) > 0 || (step.skipped_more ?? 0) > 0) && (
         <ul className='text-muted-foreground space-y-0.5 ps-3 text-xs'>
-          {step.skipped.map((skipped) => (
+          {step.skipped?.map((skipped) => (
             <li key={skipped.model}>
               <span className='font-mono'>{skipped.model}</span> (
               {formatScore(skipped.score)}):{' '}
@@ -248,18 +117,18 @@ function StepSummary(props: { step: RouteTraceStep }) {
   )
 }
 
-/** Every ranking tried in order, and why a better-ranked model was passed over. */
-export function SelectionStep(props: {
+function LadderBlock(props: {
   ladder: RouteTraceStep[]
   pick?: RoutePick
-  pressure?: RoutePreviousPressure
+  outcomes?: ReadonlyMap<string, RouteAttemptStatus>
+  status?: RouteAttemptStatus
+  truncated?: RouteLogTruncation
+  onOpenErrorLog?: () => void
 }) {
-  const { t } = useTranslation()
-  // A ranking that compares successfully ends the walk, so at most one step did.
   const compared = props.ladder.find(
     (step) => step.outcome === 'compared' && step.model === props.pick?.chosen
   )
-  // A ranking can be tried twice (its class, then the defaults), so repeats are numbered.
+  const schema = props.pick ? routePickSchema(props.pick) : 'partial'
   const seen = new Map<string, number>()
   const rows = props.ladder.map((step) => {
     const name = step.profile ?? 'default'
@@ -267,6 +136,70 @@ export function SelectionStep(props: {
     seen.set(name, occurrence)
     return { step, key: `${name}#${occurrence}` }
   })
+  // 候选表紧随其后，会标出各模型的结果和 error；带表格的榜单行只保留着色，不再重复 error。
+  return (
+    <div className='space-y-2'>
+      {rows.map((row) => {
+        const showTable = row.step === compared && Boolean(props.pick)
+        return (
+          <div key={row.key} className='space-y-2'>
+            <StepSummary
+              step={row.step}
+              schema={schema}
+              status={row.step.model ? props.status : undefined}
+              error={
+                props.status === 'failed' && !showTable ? (
+                  <ErrorEntry onOpenErrorLog={props.onOpenErrorLog} />
+                ) : null
+              }
+            />
+            {showTable && props.pick && (
+              <PickTable
+                pick={props.pick}
+                truncated={props.truncated}
+                outcomes={props.outcomes}
+                onOpenErrorLog={props.onOpenErrorLog}
+              />
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** Every ranking tried in order, and why a better-ranked model was passed over. */
+export function SelectionStep(props: {
+  ladder?: RouteTraceStep[]
+  attempts?: RouteAttempt[]
+  pick?: RoutePick
+  pressure?: RoutePreviousPressure
+  truncated?: RouteLogTruncation
+  onOpenErrorLog?: () => void
+}) {
+  const { t } = useTranslation()
+  const attempts = props.attempts ?? []
+  // 各模型的最终结果：同模型任一次尝试成功即成功。
+  const outcomes = new Map<string, RouteAttemptStatus>()
+  for (const attempt of attempts) {
+    const model = attemptModel(attempt)
+    if (model && outcomes.get(model) !== 'succeeded') {
+      outcomes.set(model, attempt.status)
+    }
+  }
+  // 唯一带候选表的尝试：首个在榜单里匹配顶层 pick.chosen 的尝试，其余同表模型重试并入该表。
+  const band = Array.isArray(props.pick?.band) ? props.pick.band : []
+  const baseIndex = band.length
+    ? attempts.findIndex((attempt) =>
+        attemptLadder(attempt, props.ladder)?.some(
+          (step) =>
+            step.outcome === 'compared' && step.model === props.pick?.chosen
+        )
+      )
+    : -1
+  const baseModels = new Set(
+    baseIndex >= 0 ? band.map((row) => row.model) : []
+  )
 
   return (
     <StepFrame icon={ListOrdered} title={t('Model selection')}>
@@ -289,14 +222,68 @@ export function SelectionStep(props: {
           })}
         </p>
       )}
-      {rows.map((row) => (
-        <div key={row.key} className='space-y-2'>
-          <StepSummary step={row.step} />
-          {row.step === compared && props.pick && (
-            <PickTable pick={props.pick} />
-          )}
-        </div>
-      ))}
+      {attempts.length > 0 &&
+        attempts.map((attempt, index) => {
+          const model = attemptModel(attempt)
+          if (index !== baseIndex && baseModels.has(model)) {
+            return null
+          }
+          const ladder = attemptLadder(attempt, props.ladder)
+          return (
+            <div key={attempt.retry_index} className='space-y-2'>
+              {attempt.retry_index > 0 && (
+                <p className='text-muted-foreground text-xs font-medium'>
+                  {t('Retry #{{index}}', { index: attempt.retry_index })}
+                </p>
+              )}
+              {ladder && ladder.length > 0 ? (
+                <LadderBlock
+                  ladder={ladder}
+                  pick={index === baseIndex ? props.pick : undefined}
+                  outcomes={outcomes.size > 0 ? outcomes : undefined}
+                  status={attempt.status}
+                  truncated={props.truncated}
+                  onOpenErrorLog={props.onOpenErrorLog}
+                />
+              ) : (
+                <div className='flex flex-wrap items-start gap-x-2 text-xs'>
+                  {attempt.route?.profile ? (
+                    <span className='font-mono font-medium'>
+                      {attempt.route.profile}
+                    </span>
+                  ) : null}
+                  {model && (
+                    <RoutedModel
+                      model={model}
+                      status={attempt.status}
+                      error={
+                        attempt.status === 'failed' &&
+                        !band.some((row) => row.model === model) ? (
+                          <ErrorEntry onOpenErrorLog={props.onOpenErrorLog} />
+                        ) : null
+                      }
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      {attempts.length > 0 && baseIndex < 0 && props.pick && band.length > 0 && (
+        <PickTable
+          pick={props.pick}
+          truncated={props.truncated}
+          outcomes={outcomes.size > 0 ? outcomes : undefined}
+          onOpenErrorLog={props.onOpenErrorLog}
+        />
+      )}
+      {attempts.length === 0 && props.ladder && props.ladder.length > 0 && (
+        <LadderBlock
+          ladder={props.ladder}
+          pick={props.pick}
+          truncated={props.truncated}
+        />
+      )}
     </StepFrame>
   )
 }

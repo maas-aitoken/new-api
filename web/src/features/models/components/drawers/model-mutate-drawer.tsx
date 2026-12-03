@@ -51,8 +51,6 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import {
   Sheet,
   SheetContent,
@@ -64,7 +62,6 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
 import {
   requireServerSuccess,
   createServerError,
@@ -72,7 +69,7 @@ import {
 } from '@/lib/server-error-message'
 
 import { createModel, updateModel, getModel, getVendors } from '../../api'
-import { getNameRuleOptions, ENDPOINT_TEMPLATES } from '../../constants'
+import { ENDPOINT_TEMPLATES } from '../../constants'
 import { modelsQueryKeys, vendorsQueryKeys } from '../../lib'
 import {
   modelFormSchema,
@@ -82,13 +79,12 @@ import {
   type ModelFormValues,
 } from '../../lib/model-form'
 import type { Model } from '../../types'
-import { ModelConnections } from '../model-connections'
 
 export function ModelMutateDrawer(props: {
   open: boolean
   onOpenChange: (open: boolean) => void
   currentRow?: Model | null
-  initialSection?: 'metadata' | 'pricing'
+  initialSection?: 'metadata' | 'capabilities'
 }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -104,14 +100,6 @@ export function ModelMutateDrawer(props: {
   const hasModelName = Boolean(currentRow?.model_name)
   const [section, setSection] = useState<string>(
     props.initialSection ?? 'metadata'
-  )
-  const [pricingName, setPricingName] = useState('')
-  const [pricingVisited, setPricingVisited] = useState(
-    props.initialSection === 'pricing'
-  )
-  const [pricingDirty, setPricingDirty] = useState(false)
-  const [pendingPricingName, setPendingPricingName] = useState<string | null>(
-    null
   )
   const [closeConfirm, setCloseConfirm] = useState(false)
   const loadedKey = useRef('')
@@ -141,15 +129,9 @@ export function ModelMutateDrawer(props: {
     },
     enabled: props.open && isEditing,
   })
-  const savedModel = modelQuery.data ?? currentRow
-
   useEffect(() => {
     if (!props.open) return
     setSection(props.initialSection ?? 'metadata')
-    setPricingVisited(props.initialSection === 'pricing')
-    setPricingName('')
-    setPricingDirty(false)
-    setPendingPricingName(null)
     setCloseConfirm(false)
   }, [
     props.open,
@@ -184,11 +166,6 @@ export function ModelMutateDrawer(props: {
     meta: { errorToast: false },
     onMutate: () => form.clearErrors('root.server'),
     mutationFn: async (values: ModelFormValues) => {
-      if (pricingDirty && values.model_name !== currentRow?.model_name) {
-        throw new Error(
-          t('Save or discard pricing changes before renaming metadata.')
-        )
-      }
       const payload = transformFormDataToModelPayload(values)
       const response = currentRow?.id
         ? await updateModel({ ...payload, id: currentRow.id })
@@ -216,7 +193,7 @@ export function ModelMutateDrawer(props: {
         queryClient.invalidateQueries({ queryKey: vendorsQueryKeys.all }),
       ])
       toast.success(t('Model metadata saved'))
-      if (!pricingDirty) props.onOpenChange(false)
+      props.onOpenChange(false)
     },
     onError: (error) => {
       form.setError('root.server', {
@@ -239,7 +216,7 @@ export function ModelMutateDrawer(props: {
   const metadataDirty = form.formState.isDirty
   const close = (open: boolean) => {
     if (!open && isSubmitting) return
-    if (!open && (metadataDirty || pricingDirty)) {
+    if (!open && metadataDirty) {
       setCloseConfirm(true)
       return
     }
@@ -258,19 +235,16 @@ export function ModelMutateDrawer(props: {
             </SheetTitle>
             <SheetDescription>
               {t(
-                'Manage metadata, pricing, and channel connections. Each section saves separately.'
+                'Manage model metadata and capability declarations.'
               )}
             </SheetDescription>
           </SheetHeader>
           <Tabs
             value={section}
-            onValueChange={(value) => {
-              setSection(value)
-              if (value === 'pricing') setPricingVisited(true)
-            }}
+            onValueChange={setSection}
             className='shrink-0 px-4'
           >
-            <TabsList className='grid w-full grid-cols-4 group-data-horizontal/tabs:h-auto'>
+            <TabsList className='grid w-full grid-cols-2 group-data-horizontal/tabs:h-auto'>
               <TabsTrigger
                 value='metadata'
                 className='h-auto min-w-0 whitespace-normal'
@@ -283,23 +257,9 @@ export function ModelMutateDrawer(props: {
               >
                 {t('Capabilities')}
               </TabsTrigger>
-              <TabsTrigger
-                value='pricing'
-                disabled={!hasModelName}
-                className='h-auto min-w-0 whitespace-normal'
-              >
-                {t('Pricing')}
-              </TabsTrigger>
-              <TabsTrigger
-                value='connections'
-                disabled={!hasModelName}
-                className='h-auto min-w-0 whitespace-normal'
-              >
-                {t('Channels and groups')}
-              </TabsTrigger>
             </TabsList>
           </Tabs>
-          {props.open && (section === 'metadata' || section === 'capabilities') && (
+          {props.open && (
             <>
               {modelQuery.isError ? (
                 <ErrorState
@@ -524,56 +484,6 @@ export function ModelMutateDrawer(props: {
                       />
                     </SideDrawerSection>
 
-                    {/* Matching Configuration */}
-                    <SideDrawerSection>
-                      <h3 className='text-sm font-semibold'>
-                        {t('Matching Rules')}
-                      </h3>
-
-                      <FormField
-                        control={form.control}
-                        name='name_rule'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Name Rule')}</FormLabel>
-                            <FormControl>
-                              <RadioGroup
-                                onValueChange={(value) =>
-                                  field.onChange(Number.parseInt(value))
-                                }
-                                value={String(field.value)}
-                                className='grid grid-cols-2 gap-4'
-                              >
-                                {getNameRuleOptions(t).map((option) => (
-                                  <div
-                                    key={option.value}
-                                    className='flex items-center space-x-2'
-                                  >
-                                    <RadioGroupItem
-                                      value={String(option.value)}
-                                      id={`rule-${option.value}`}
-                                    />
-                                    <Label
-                                      htmlFor={`rule-${option.value}`}
-                                      className='cursor-pointer font-normal'
-                                    >
-                                      {option.label}
-                                    </Label>
-                                  </div>
-                                ))}
-                              </RadioGroup>
-                            </FormControl>
-                            <FormDescription>
-                              {t(
-                                'Matching rules apply to metadata. Pricing is configured for each concrete model.'
-                              )}
-                            </FormDescription>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </SideDrawerSection>
-
                     {/* Endpoints Configuration */}
                     <SideDrawerSection>
                       <div className='flex items-center justify-between'>
@@ -717,61 +627,6 @@ export function ModelMutateDrawer(props: {
               </SheetFooter>
             </>
           )}
-          {props.open && pricingVisited && savedModel && (
-            <div
-              className={
-                section === 'pricing'
-                  ? 'flex min-h-0 flex-1 flex-col'
-                  : 'hidden'
-              }
-            >
-              {savedModel.name_rule !== 0 && (
-                <div className='space-y-2 p-4'>
-                  <p className='text-muted-foreground text-sm'>
-                    {t(
-                      'Select a concrete model to configure pricing. Metadata matching does not propagate prices.'
-                    )}
-                  </p>
-                  <Combobox
-                    value={pricingName}
-                    onValueChange={(value) => {
-                      if (pricingDirty) {
-                        setPendingPricingName(value ?? '')
-                        setCloseConfirm(true)
-                      } else {
-                        setPricingName(value ?? '')
-                      }
-                    }}
-                    options={(savedModel.matched_models ?? []).map((name) => ({
-                      value: name,
-                      label: name,
-                    }))}
-                    aria-label={t('Select model')}
-                    className='w-full'
-                    placeholder={t('Select model')}
-                  />
-                </div>
-              )}
-              {(savedModel.name_rule === 0 || pricingName) && (
-                <ModelPricingPanel
-                  onDirtyChange={setPricingDirty}
-                  key={
-                    savedModel.name_rule === 0
-                      ? savedModel.model_name
-                      : pricingName
-                  }
-                  modelName={
-                    savedModel.name_rule === 0
-                      ? savedModel.model_name
-                      : pricingName
-                  }
-                />
-              )}
-            </div>
-          )}
-          {props.open && section === 'connections' && savedModel && (
-            <ModelConnections model={savedModel} />
-          )}
         </SheetContent>
       </Sheet>
       <ConfirmDialog
@@ -782,13 +637,7 @@ export function ModelMutateDrawer(props: {
         confirmText={t('Discard changes')}
         handleConfirm={() => {
           setCloseConfirm(false)
-          if (pendingPricingName !== null) {
-            setPricingName(pendingPricingName)
-            setPendingPricingName(null)
-            setPricingDirty(false)
-          } else {
-            props.onOpenChange(false)
-          }
+          props.onOpenChange(false)
         }}
       />
     </>

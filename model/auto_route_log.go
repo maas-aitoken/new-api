@@ -94,7 +94,7 @@ type AutoRouteLogQuery struct {
 // GetAutoRouteLogs 按时间倒序返回一页选路日志。列表不带 detail：一页最多 100 行，
 // 每行 detail 可达 32KB，要看过程的去按请求 id 取单条。
 func GetAutoRouteLogs(query AutoRouteLogQuery) ([]AutoRouteLog, int64, error) {
-	db := LOG_DB.Model(&AutoRouteLog{})
+	db := autoRouteLogReadDB().Model(&AutoRouteLog{})
 	// struct 条件只带非零字段，空的筛选项不会参与查询；列名也由 GORM 按方言加引号。
 	db = db.Where(&AutoRouteLog{
 		RequestId: strings.TrimSpace(query.RequestId),
@@ -163,7 +163,7 @@ func GetAutoRouteLogByRequestId(requestId string) (log AutoRouteLog, found bool,
 		order = clickHouseLogOrder("")
 	}
 	var logs []AutoRouteLog
-	if err := LOG_DB.Where(&AutoRouteLog{RequestId: requestId}).Order(order).Limit(1).Find(&logs).Error; err != nil {
+	if err := autoRouteLogReadDB().Where(&AutoRouteLog{RequestId: requestId}).Order(order).Limit(1).Find(&logs).Error; err != nil {
 		return AutoRouteLog{}, false, err
 	}
 	if len(logs) == 0 {

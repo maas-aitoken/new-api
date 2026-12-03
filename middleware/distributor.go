@@ -32,6 +32,8 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+const ginKeyAutoRetryReroute = "auto_retry_reroute"
+
 type ModelRequest struct {
 	Model    string `json:"model"`
 	Group    string `json:"group,omitempty"`
@@ -69,6 +71,11 @@ func Distribute() func(c *gin.Context) {
 
 		var channel *model.Channel
 		defer func() {
+			if recovered := recover(); recovered != nil {
+				service.FailAutoRouteLogOnPanic(c)
+				panic(recovered)
+			}
+			service.FinalizeAutoRouteLog(c)
 			if c.Writer.Status() >= 400 {
 				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
 			}
@@ -89,31 +96,13 @@ func Distribute() func(c *gin.Context) {
 		}
 		// 能力门控在模型确定前构建：auto 用它筛候选模型，选定模型后再做渠道级收窄。
 		// 未配置、请求体不可用或没有任何模型级声明时返回 nil，行为与改动前一致。
-		capabilityGate := service.BuildCapabilityGate(c)
 		_, pinned, _ := constraints.ResolvedPin()
-		// 额度档位用完后，支持 auto 的请求改走 auto，忽略令牌模型池和路由偏好；
-		// 其他接口由计费拦截。业务场景的 key 不受限。
-		scene, _ := common.GetContextKeyType[common.TokenScene](c, constant.ContextKeyTokenScene)
-		businessKey := scene == common.TokenSceneBusiness
-		tierForcedAuto := false
-		if shouldSelectChannel && !pinned && !businessKey && service.IsAutoRouterRequest(c, autorouter.AutoModel) {
-			exhausted, err := model.UserQuotaTierExhausted(c.GetInt("id"))
-			if err != nil {
-				logger.LogError(c, common.LogText("failed to check the quota tier of user %d: %s", c.GetInt("id"), err.Error()))
-			} else if exhausted {
-				modelRequest.Model = autorouter.AutoModel
-				common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, false)
-				common.SetContextKey(c, constant.ContextKeyTokenAutoPreference, "")
-				common.SetContextKey(c, constant.ContextKeyTokenRoutingPreference, nil)
-				tierForcedAuto = true
-			}
-		}
 		// 令牌的模型配置方式（只在令牌鉴权的请求上有）。智能路由 key 在 chat / responses / messages 上
-		// 不管客户端传什么模型都改走 auto，模型池仍是 auto 的候选范围；embedding、图片等 auto 不支持的
-		// 接口按模型池直接调。smartKeyBlockedFormats 里的格式也是对话，但 auto 改写不了，平台开着 auto 时
-		// 整种格式都拒绝，不然写个具体模型就绕开了 auto。锁定模型 key（含旧令牌的空值）拒绝客户端传的 auto，
-		// 但平台关了 auto 时 "auto" 只是普通模型名，照常按白名单判断；额度档位用完时服务端强制的 auto 不拦。
-		if routingMode, ok := common.GetContextKeyType[common.TokenRoutingMode](c, constant.ContextKeyTokenRoutingMode); ok && shouldSelectChannel && !pinned && !tierForcedAuto {
+		// 不管客户端传什么模型都改走 auto，模型池仍是 auto 的候选范围；hybrid key 允许 auto 或模型池内的
+		// 具体模型；embedding、图片等 auto 不支持的接口按模型池直接调。smartKeyBlockedFormats 里的格式也是
+		// 对话，但 auto 改写不了，平台开着 auto 时智能路由整种格式都拒绝，hybrid 只拒绝 auto。锁定模型 key
+		// （含旧令牌的空值）拒绝客户端传的 auto，但平台关了 auto 时 "auto" 只是普通模型名，照常按白名单判断。
+		if routingMode, ok := common.GetContextKeyType[common.TokenRoutingMode](c, constant.ContextKeyTokenRoutingMode); ok && shouldSelectChannel && !pinned {
 			blockedMessage, blockedFormat := smartKeyBlockedFormats[relayconstant.Path2RelayMode(c.Request.URL.Path)]
 			switch {
 			case routingMode == common.TokenRoutingModeSmart && service.IsAutoRouterRequest(c, autorouter.AutoModel):
@@ -121,7 +110,11 @@ func Distribute() func(c *gin.Context) {
 			case routingMode == common.TokenRoutingModeSmart && blockedFormat && autorouter_setting.GetAutoRouterSetting().Enabled:
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, blockedMessage))
 				return
-			case routingMode != common.TokenRoutingModeSmart && service.IsAutoRouterRequest(c, modelRequest.Model):
+			case routingMode == common.TokenRoutingModeHybrid && service.IsAutoRouterRequest(c, modelRequest.Model):
+			case routingMode == common.TokenRoutingModeHybrid && blockedFormat && modelRequest.Model == autorouter.AutoModel && autorouter_setting.GetAutoRouterSetting().Enabled:
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorHybridAutoUnsupportedFormat))
+				return
+			case routingMode != common.TokenRoutingModeSmart && routingMode != common.TokenRoutingModeHybrid && service.IsAutoRouterRequest(c, modelRequest.Model):
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenAutoForbidden))
 				return
 			}
@@ -131,6 +124,9 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, http.StatusBadRequest, "model auto is not supported for a token pinned to a channel")
 			return
 		}
+		// auto_enforce 打开时 auto 路由请求在全局 shadow 下也按 enforce 处置；
+		// 此刻 autoRouting 已含智能路由 key 改写的 auto。
+		capabilityGate := service.BuildCapabilityGate(c, autoRouting)
 		if !pinned {
 			// Select a channel for the user
 			// check token model mapping
@@ -278,7 +274,7 @@ func Distribute() func(c *gin.Context) {
 							// 两种口径的备忘都记上，后面的兜底和最终解析都不会再选它。
 							refusals[candidate], refusals[candidate+"|auto-reasoning"] = reason, reason
 						}}
-					result, err := service.ResolveAutoModel(c, service.AutoCandidates{
+					candidates := service.AutoCandidates{
 						Serves:   serves,
 						Why:      func(candidate string) string { return refusal(candidate, true) },
 						Channels: func(candidate string) []int { return channels[candidate] },
@@ -286,9 +282,9 @@ func Distribute() func(c *gin.Context) {
 							quote := quoteOf(candidate)
 							return quote.PricePerMillion, quote.Kind == helper.RoutingPerToken
 						},
-						Costs:            costs.estimate,
-						CapacityPressure: costs.pressure,
-					})
+						Costs: costs.estimate,
+					}
+					result, err := service.ResolveAutoModel(c, candidates)
 					if capabilityGate != nil {
 						capabilityGate.LogSummary(c)
 					}
@@ -301,14 +297,27 @@ func Distribute() func(c *gin.Context) {
 						return
 					}
 					modelRequest.Model = result.ResolvedModel
-					// 透传渠道（全局或渠道级）不重建请求体而是原样转发存储的字节，
-					// 所以 auto 定下的结论要直接写进存储的请求体：model 改成解析后的模型
-					// （否则上游收到的仍是 "auto"，而计费和日志记的是解析后的模型），
-					// 推理档位写进入站协议自己的字段。非透传渠道也读这份请求体。
-					protocol, _ := service.AutoRouterProtocol(c.Request.URL.Path)
-					if err := rewriteJSONBody(c, func(body []byte) ([]byte, error) {
-						return autorouter.PatchBody(body, protocol, result.ResolvedModel, result.EffortAction, result.AppliedEffort)
-					}); err != nil {
+					c.Set(ginKeyAutoRetryReroute, func() (string, *types.NewAPIError) {
+						next, found := service.ResolveAutoRetryModel(c, candidates)
+						if !found {
+							return "", nil
+						}
+						if err := patchAutoRoutedBody(c, next); err != nil {
+							return "", types.NewError(err, types.ErrorCodeInvalidRequest)
+						}
+						allowedChannels := usableChannelIDs(c, next.ResolvedModel, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
+						constraints.Filters = slices.DeleteFunc(constraints.Filters, func(filter taskdto.ChannelFilter) bool {
+							return filter.Kind == taskdto.FilterCapability
+						})
+						if capabilityGate != nil {
+							narrowed := capabilityGate.FilterChannels(c, next.ResolvedModel, allowedChannels)
+							if len(narrowed) != len(allowedChannels) {
+								constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: narrowed})
+							}
+						}
+						return next.ResolvedModel, nil
+					})
+					if err := patchAutoRoutedBody(c, result); err != nil {
 						abortWithOpenAiMessage(c, http.StatusInternalServerError, "failed to rewrite the auto routed request: "+err.Error())
 						return
 					}
@@ -319,6 +328,24 @@ func Distribute() func(c *gin.Context) {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectGroup string
 			allowedChannels := usableChannelIDs(c, modelRequest.Model, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
+			if raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels)); ok {
+				if lockMap, ok := raw.(map[string][]int); ok {
+					if locked := lockMap[modelRequest.Model]; len(locked) > 0 {
+						restricted := make([]int, 0, len(allowedChannels))
+						for _, id := range allowedChannels {
+							if slices.Contains(locked, id) {
+								restricted = append(restricted, id)
+							}
+						}
+						if len(restricted) == 0 {
+							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorLockedChannelUnavailable), types.ErrorCodeModelNotFound)
+							return
+						}
+						constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: restricted})
+						allowedChannels = restricted
+					}
+				}
+			}
 			if capabilityGate != nil {
 				narrowed := capabilityGate.FilterChannels(c, modelRequest.Model, allowedChannels)
 				if len(allowedChannels) > 0 && len(narrowed) == 0 {
@@ -334,6 +361,10 @@ func Distribute() func(c *gin.Context) {
 					allowedChannels = narrowed
 				}
 				capabilityGate.LogSummary(c)
+			}
+			if len(allowedChannels) == 0 && service.SchedulerEnforcedForRequest(c) {
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "no candidate endpoint", types.ErrorCodeModelNotFound)
+				return
 			}
 			if service.SchedulerClient().Enabled {
 				common.SetContextKey(c, constant.ContextKeySchedulerAllowedChannelIDs, allowedChannels)

@@ -80,7 +80,7 @@ func TestGetUsageAnalyticsSummaryAggregatesClosedRange(t *testing.T) {
 	assert.Empty(t, result.Rows)
 	assert.Equal(t, UsageAnalyticsSummary{
 		UsageMetrics: UsageMetrics{
-			RequestCount: 17, Quota: 1130, TokenUsed: 2300,
+			RequestCount: 17, Quota: 1130, ListQuota: 1130, TokenUsed: 2300,
 			InputTokens: 1670, CompletionTokens: 430, CacheReadTokens: 400, CacheWriteTokens: 60,
 			UseTimeTotal: 39, UseTimeCount: 12, StreamErrorCount: 1, FailedCount: 3,
 			// Legacy requests are excluded from tracked_count.
@@ -145,14 +145,14 @@ func TestGetUsageAnalyticsGroupByModel(t *testing.T) {
 	assert.Nil(t, result.Summary)
 	assert.Equal(t, []UsageAnalyticsRow{
 		{
-			UsageMetrics: UsageMetrics{RequestCount: 12, Quota: 850, TokenUsed: 1600, InputTokens: 1050, CompletionTokens: 250,
+			UsageMetrics: UsageMetrics{RequestCount: 12, Quota: 850, ListQuota: 850, TokenUsed: 1600, InputTokens: 1050, CompletionTokens: 250,
 				CacheReadTokens: 300, CacheWriteTokens: 60, UseTimeTotal: 26, UseTimeCount: 7, StreamErrorCount: 1, FailedCount: 1,
 				TrackedCount: 8, LastCalledAt: analyticsH2 + 300},
 			ModelName: common.GetPointer("gpt-a"),
 			UserCount: common.GetPointer(int64(2)),
 		},
 		{
-			UsageMetrics: UsageMetrics{RequestCount: 5, Quota: 280, TokenUsed: 700, InputTokens: 620, CompletionTokens: 180,
+			UsageMetrics: UsageMetrics{RequestCount: 5, Quota: 280, ListQuota: 280, TokenUsed: 700, InputTokens: 620, CompletionTokens: 180,
 				CacheReadTokens: 100, UseTimeTotal: 13, UseTimeCount: 5, TrackedCount: 5, LastCalledAt: analyticsH3 + 50},
 			ModelName: common.GetPointer("gpt-b"),
 			UserCount: common.GetPointer(int64(2)),
@@ -233,6 +233,67 @@ func TestGetUsageAnalyticsForExternalPlatform(t *testing.T) {
 		require.NoError(t, err)
 		assert.ElementsMatch(t, tt.want, platforms, "users %v", tt.userIDs)
 	}
+}
+
+// External usage recorded at list price is charged once at the platform's channel model multipliers.
+func TestPriceExternalUsageChargesListPriceOnce(t *testing.T) {
+	resetUsageAnalyticsState(t)
+	require.NoError(t, DB.AutoMigrate(&ExternalQuotaData{}, &ExternalFlowData{}, &ExternalChannelCapability{}))
+	clearExternal := func() {
+		for _, table := range []string{"external_quota_data", "external_flow_data", "external_channel_capabilities"} {
+			require.NoError(t, DB.Exec("DELETE FROM "+table).Error)
+		}
+	}
+	clearExternal()
+	t.Cleanup(clearExternal)
+	require.NoError(t, DB.Create(&[]ExternalChannelCapability{
+		{Platform: "jp", RemoteChannelID: 1, ModelName: "model-a", CostMultiplier: 0.5},
+		{Platform: "jp", RemoteChannelID: 2, ModelName: "model-a", CostMultiplier: 0.2},
+		{Platform: "jp", RemoteChannelID: 3, ModelName: "model-a"}, // no multiplier: list price
+	}).Error)
+	flow := func(userID int64, user string, channel int, quota int64) ExternalFlowData {
+		return ExternalFlowData{Platform: "jp", RemoteUserID: userID, RemoteUsername: user, RemoteChannelID: channel, ModelName: "model-a",
+			UseGroup: "default", WindowStart: analyticsH1, WindowEnd: analyticsH1 + 3599, Count: 1, Quota: quota}
+	}
+	require.NoError(t, DB.Create(&[]ExternalFlowData{flow(1, "alice", 1, 100), flow(1, "alice", 2, 100), flow(2, "bob", 3, 50)}).Error)
+	usage := func(platform string, userID int64, user, modelName string, hour, quota int64) ExternalQuotaData {
+		return ExternalQuotaData{Platform: platform, RemoteUserID: userID, RemoteUsername: user, ModelName: modelName, CreatedAt: hour, Count: 1, Quota: quota}
+	}
+	alreadyPriced := usage("jp", 1, "alice", "model-a", analyticsH2, 30)
+	alreadyPriced.ListQuotaDelta, alreadyPriced.CostMultiplierSnapshot = 70, 0.3
+	require.NoError(t, DB.Create(&[]ExternalQuotaData{
+		usage("jp", 1, "Alice", "model-a", analyticsH1, 200), // her flow: 100×0.5 + 100×0.2
+		alreadyPriced,
+		usage("jp", 2, "bob", "model-a", analyticsH1, 50),    // a channel without a multiplier
+		usage("jp", 3, "carol", "model-a", analyticsH1, 100), // no flow of her own: the model's rate that hour
+		usage("jp", 4, "dave", "model-b", analyticsH2, 80),   // no flow at all: list price
+		usage("us", 1, "alice", "model-a", analyticsH1, 100), // another platform
+	}).Error)
+
+	for range 2 {
+		require.NoError(t, PriceExternalUsage("jp"))
+	}
+
+	var quotas []ExternalQuotaData
+	require.NoError(t, DB.Order("platform, remote_user_id, created_at").Find(&quotas).Error)
+	got := make([][3]float64, 0, len(quotas))
+	for _, row := range quotas {
+		got = append(got, [3]float64{float64(row.Quota), float64(row.ListQuotaDelta), row.CostMultiplierSnapshot})
+	}
+	assert.Equal(t, [][3]float64{{70, 130, 0.35}, {30, 70, 0.3}, {50, 0, 1}, {48, 52, 0.48}, {80, 0, 1}, {100, 0, 0}}, got)
+
+	var flows []ExternalFlowData
+	require.NoError(t, DB.Order("remote_channel_id").Find(&flows).Error)
+	gotFlows := make([][3]float64, 0, len(flows))
+	for _, row := range flows {
+		gotFlows = append(gotFlows, [3]float64{float64(row.Quota), float64(row.ListQuotaDelta), row.CostMultiplier})
+	}
+	assert.Equal(t, [][3]float64{{50, 50, 0.5}, {20, 80, 0.2}, {50, 0, 1}}, gotFlows)
+
+	result, err := GetUsageAnalytics(UsageAnalyticsParams{Start: analyticsH1, End: analyticsH2, GroupBy: UsageAnalyticsGroupSummary, Platform: "jp"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(278), result.Summary.Quota)
+	assert.Equal(t, int64(530), result.Summary.ListQuota)
 }
 
 func TestGetUsageAnalyticsGroupByUserJoinsUserAttributes(t *testing.T) {

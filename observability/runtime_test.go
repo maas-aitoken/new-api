@@ -1010,32 +1010,73 @@ func TestShouldTracePath(t *testing.T) {
 	require.False(t, shouldTracePath("/api/logs"))
 }
 
-func TestMiddlewareRecordsUsernameAsUserID(t *testing.T) {
-	exporter := tracetest.NewInMemoryExporter()
-	provider := trace.NewTracerProvider(trace.WithSpanProcessor(trace.NewSimpleSpanProcessor(exporter)))
-	runtime := &Runtime{
-		enabled:        true,
-		tracerProvider: provider,
-		tracer:         provider.Tracer("test"),
-		propagator:     propagationTraceContextForTest(),
+func TestMiddlewareRecordsAuthenticatedRequestIdentity(t *testing.T) {
+	const fixtureAPIKey = "fixture-secret-api-key"
+	for _, tc := range []struct {
+		name, username string
+		status, token  int
+		generation     bool
+	}{
+		{name: "model request", username: "alice", status: http.StatusOK, token: 42, generation: true},
+		{name: "rejected by routing after authentication", username: "alice", status: http.StatusServiceUnavailable, token: 42},
+		{name: "session user without API key", username: "alice", status: http.StatusOK},
+		{name: "rejected by authentication", status: http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := tracetest.NewInMemoryExporter()
+			provider := trace.NewTracerProvider(trace.WithSpanProcessor(trace.NewSimpleSpanProcessor(exporter)))
+			runtime := &Runtime{
+				enabled:        true,
+				tracerProvider: provider,
+				tracer:         provider.Tracer("test"),
+				propagator:     propagationTraceContextForTest(),
+			}
+			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+			engine := gin.New()
+			engine.Use(runtime.Middleware())
+			engine.POST("/v1/messages", func(c *gin.Context) {
+				if tc.username != "" {
+					rootcommon.SetContextKey(c, constant.ContextKeyUserName, tc.username)
+				}
+				if tc.token > 0 {
+					rootcommon.SetContextKey(c, constant.ContextKeyTokenId, tc.token)
+					rootcommon.SetContextKey(c, constant.ContextKeyTokenKey, fixtureAPIKey)
+				}
+				if tc.generation {
+					_, span := runtime.StartLLMRequest(c.Request.Context(), &common.RelayInfo{TokenId: tc.token}, nil)
+					RecordRequestIdentity(c, span)
+					span.End()
+				}
+				c.AbortWithStatus(tc.status)
+			})
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			request.Header.Set("Authorization", "Bearer "+fixtureAPIKey)
+			request.Header.Set("X-Token-Id", "999")
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, tc.status, recorder.Code)
+
+			spans := exporter.GetSpans()
+			if tc.generation {
+				require.Len(t, spans, 2)
+			} else {
+				require.Len(t, spans, 1)
+			}
+			for _, span := range spans {
+				require.Equal(t, tc.username, attributeValue(span.Attributes, "user.id").AsString())
+				token := attributeValue(span.Attributes, "new_api.token_id")
+				if tc.token > 0 {
+					require.Equal(t, attribute.INT64, token.Type())
+					require.EqualValues(t, tc.token, token.AsInt64())
+				} else {
+					require.Equal(t, attribute.INVALID, token.Type())
+				}
+				require.NotContains(t, fmt.Sprint(span.Attributes), fixtureAPIKey)
+			}
+		})
 	}
-	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
-
-	engine := gin.New()
-	engine.Use(runtime.Middleware())
-	engine.GET("/v1/models", func(c *gin.Context) {
-		c.Set(string(constant.ContextKeyUserName), "alice")
-		c.Status(http.StatusOK)
-	})
-
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	engine.ServeHTTP(recorder, request)
-	require.Equal(t, http.StatusOK, recorder.Code)
-
-	spans := exporter.GetSpans()
-	require.Len(t, spans, 1)
-	require.Equal(t, "alice", attributeValue(spans[0].Attributes, "user.id").AsString())
 }
 
 func TestParseHeaders(t *testing.T) {
@@ -1213,6 +1254,9 @@ func TestFinishObservationExportsLangfuseFields(t *testing.T) {
 	runtime := FromContext(ContextWithRuntimeForTest(context.Background(), provider))
 
 	routeCtx, routeSpan := runtime.StartAutoRouter(context.Background())
+	require.Empty(t, runtime.LangfuseObservationURL(routeSpan))
+	runtime.langfuseHost = "https://langfuse.example"
+	runtime.langfuseProject = "p"
 	_, jevSpan := runtime.StartJevClassify(routeCtx)
 	runtime.FinishObservation(jevSpan, Observation{Input: map[string]string{"questions_version": "v"}, Model: "jev-27b", Err: errors.New("timeout")})
 	runtime.FinishObservation(routeSpan, Observation{
@@ -1232,8 +1276,82 @@ func TestFinishObservationExportsLangfuseFields(t *testing.T) {
 	require.Equal(t, codes.Error, jev.Status.Code)
 
 	require.Equal(t, autoRouterSpanName, route.Name)
+	require.Equal(t, "https://langfuse.example/project/p/traces/"+route.SpanContext.TraceID().String()+"?observation="+route.SpanContext.SpanID().String(), runtime.LangfuseObservationURL(routeSpan))
 	require.Equal(t, "span", attributeValue(route.Attributes, "langfuse.observation.type").AsString())
 	require.JSONEq(t, `{"tier":"mid"}`, attributeValue(route.Attributes, "langfuse.observation.output").AsString())
 	require.Equal(t, "mid", attributeValue(route.Attributes, "langfuse.observation.metadata.tier").AsString())
 	require.Equal(t, "mid", attributeValue(route.Attributes, "langfuse.trace.metadata.auto_router_tier").AsString())
+}
+
+// 重试换上游协议时输出采集要跟着重来：第一次尝试选定的流聚合器解析不了后续协议的帧，
+// 请求级 span 的输出会停在失败那次的内容；被压住没发给客户端的拒答也不该留在成功请求里。
+func TestRetryAttemptReplacesCapturedOutput(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	provider := trace.NewTracerProvider(trace.WithSpanProcessor(trace.NewSimpleSpanProcessor(exporter)))
+	runtime := &Runtime{
+		enabled:         true,
+		captureMode:     captureModeFull,
+		captureMaxBytes: 1024,
+		tracerProvider:  provider,
+		tracer:          provider.Tracer("test"),
+		propagator:      propagationTraceContextForTest(),
+	}
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+	info := &common.RelayInfo{RequestId: "req-retry-output", OriginModelName: "auto", RelayFormat: "openai"}
+	ctx, span := runtime.StartLLMRequest(context.Background(), info, nil)
+
+	refusedCtx, refusedSpan := runtime.StartAttempt(ctx)
+	runtime.RecordStreamChunk(refusedCtx, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"refused answer"}}`)
+	runtime.FinishAttempt(refusedCtx, refusedSpan, AttemptTarget{ChannelID: 1, ChannelName: "claude", UpstreamModel: "claude-opus-5-5"}, 400, nil, errors.New("upstream refused"))
+
+	answerCtx, answerSpan := runtime.StartAttempt(ctx)
+	runtime.RecordStreamChunk(answerCtx, `{"choices":[{"index":0,"delta":{"content":"real answer"}}]}`)
+	runtime.FinishAttempt(answerCtx, answerSpan, AttemptTarget{ChannelID: 2, ChannelName: "gpt", UpstreamModel: "gpt-6"}, 200, nil, nil)
+
+	runtime.FinishLLM(ctx, span, nil, info)
+
+	spans := exporter.GetSpans()
+	require.Len(t, spans, 3)
+	output := attributeValue(spans[2].Attributes, "gen_ai.output.messages").AsString()
+	require.JSONEq(t, `[{"role":"assistant","content":"real answer"}]`, output)
+	require.NotContains(t, output, "refused")
+}
+
+// 被改判的拒答尝试也各扣一次费：请求级 span 的 usage/quota 跨尝试累计，等于整单的真实扣费。
+func TestRecordUsageAccumulatesAcrossBilledAttempts(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	provider := trace.NewTracerProvider(trace.WithSpanProcessor(trace.NewSimpleSpanProcessor(exporter)))
+	runtime := &Runtime{
+		enabled:         true,
+		captureMode:     captureModeFull,
+		captureMaxBytes: 1024,
+		tracerProvider:  provider,
+		tracer:          provider.Tracer("test"),
+		propagator:      propagationTraceContextForTest(),
+	}
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+	info := &common.RelayInfo{RequestId: "req-retry-usage", OriginModelName: "auto", RelayFormat: "openai"}
+	ctx, span := runtime.StartLLMRequest(context.Background(), info, nil)
+
+	refusedCtx, refusedSpan := runtime.StartAttempt(ctx)
+	inputUSD, outputUSD := 0.25, 0.125
+	runtime.RecordUsageWithCosts(refusedCtx, 10, 5, 15, 100, 8, true, &BillingCostDetails{InputUSD: &inputUSD, OutputUSD: &outputUSD, TotalUSD: 0.25})
+	runtime.FinishAttempt(refusedCtx, refusedSpan, AttemptTarget{ChannelID: 1, ChannelName: "claude", UpstreamModel: "claude-opus-5-5"}, 400, nil, errors.New("upstream refused"))
+
+	answerCtx, answerSpan := runtime.StartAttempt(ctx)
+	runtime.RecordUsageWithCosts(answerCtx, 20, 7, 27, 200, 4, true, &BillingCostDetails{TotalUSD: 0.5})
+	runtime.FinishAttempt(answerCtx, answerSpan, AttemptTarget{ChannelID: 2, ChannelName: "gpt", UpstreamModel: "gpt-6"}, 200, nil, nil)
+
+	runtime.FinishLLM(ctx, span, nil, info)
+
+	spans := exporter.GetSpans()
+	require.Len(t, spans, 3)
+	attrs := spans[2].Attributes
+	require.Equal(t, int64(30), attributeValue(attrs, "gen_ai.usage.input_tokens").AsInt64())
+	require.Equal(t, int64(12), attributeValue(attrs, "gen_ai.usage.output_tokens").AsInt64())
+	require.Equal(t, int64(42), attributeValue(attrs, "gen_ai.usage.total_tokens").AsInt64())
+	require.Equal(t, int64(300), attributeValue(attrs, "new_api.billing.quota").AsInt64())
+	require.JSONEq(t, `{"input":0.25,"output":0.125,"total":0.75}`, attributeValue(attrs, "langfuse.observation.cost_details").AsString())
 }

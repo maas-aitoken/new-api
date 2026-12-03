@@ -117,6 +117,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/models", controller.GetUserModels)
 				selfRoute.GET("/models/meta", controller.GetUserModelsMeta)
+				selfRoute.GET("/self/model-channels", controller.GetSelfModelChannels)
 				selfRoute.PUT("/self", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateSelf)
 				selfRoute.DELETE("/self", middleware.DisableCache(), controller.DeleteSelf)
 				accessTokenRoute := selfRoute.Group("/access_tokens")
@@ -126,6 +127,7 @@ func SetApiRouter(router *gin.Engine) {
 					accessTokenRoute.GET("/catalog", controller.GetAccessTokenCatalog)
 					accessTokenRoute.GET("/scopes", controller.GetAccessTokenScopes)
 					accessTokenRoute.POST("", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.CreateAccessToken)
+					accessTokenRoute.PUT("/:id", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.UpdateAccessToken)
 					accessTokenRoute.PATCH("/:id", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.UpdateAccessToken)
 					accessTokenRoute.DELETE("/:id", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.DeleteAccessToken)
 					accessTokenRoute.DELETE("/legacy", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.RevokeLegacyAccessToken)
@@ -419,6 +421,23 @@ func SetApiRouter(router *gin.Engine) {
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
 		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)
 
+		overviewRoute := apiRouter.Group("/overview", middleware.UserAuth())
+		overviewRoute.GET("/data", controller.GetUserQuotaDates)
+		overviewRoute.GET("/flow", controller.GetUserFlowQuotaDates)
+		overviewRoute.GET("/iself", controller.GetSelfIselfUsageAnalytics)
+		overviewRoute.GET("/platforms", controller.GetUsagePlatforms)
+		overviewRoute.GET("/api-keys", controller.ListOverviewApiKeys)
+		overviewRoute.GET("/profile", controller.GetOverviewProfile)
+		overviewRoute.GET("/subscription", controller.GetSubscriptionSelf)
+		overviewRoute.GET("/quota-notices", controller.ListOverviewQuotaNotices)
+		overviewRoute.POST("/quota-increase", middleware.CriticalRateLimit(), controller.RequestSubscriptionQuotaIncrease)
+
+		profileRoute := apiRouter.Group("/profile", middleware.UserAuth())
+		profileRoute.GET("/summary", controller.GetOverviewProfile)
+		profileRoute.GET("/data", controller.GetUserQuotaDates)
+		profileRoute.GET("/subscription", controller.GetSubscriptionSelf)
+		profileRoute.POST("/quota-increase", middleware.CriticalRateLimit(), controller.RequestSubscriptionQuotaIncrease)
+
 		logRoute.Use(middleware.CORS(), middleware.CriticalRateLimit())
 		{
 			logRoute.GET("/token", middleware.TokenAuthReadOnly(), controller.GetLogByKey)
@@ -462,6 +481,34 @@ func SetApiRouter(router *gin.Engine) {
 			vendorRoute.DELETE("/:id", controller.DeleteVendorMeta)
 		}
 
+		// Supplier management is an admin-only console feature, gated purely by the
+		// admin role like System settings; it is not a per-user configurable Casbin
+		// resource. Access tokens cannot call these routes (see access_token_routes).
+		supplierRoute := apiRouter.Group("/suppliers")
+		supplierRoute.Use(middleware.AdminAuth())
+		{
+			supplierRoute.GET("/", controller.GetSuppliers)
+			supplierRoute.GET("/search", controller.GetSuppliers)
+			supplierRoute.GET("/settlements", controller.GetSupplierSettlements)
+			supplierRoute.GET("/:id", controller.GetSupplier)
+			supplierRoute.POST("/", controller.CreateSupplier)
+			supplierRoute.PUT("/", controller.UpdateSupplier)
+			supplierRoute.DELETE("/:id", controller.DeleteSupplier)
+			supplierRoute.PATCH("/:id/status", controller.UpdateSupplierStatus)
+			supplierRoute.GET("/:id/channels", controller.GetSupplierChannels)
+			supplierRoute.POST("/:id/channels", controller.AddSupplierChannels)
+			supplierRoute.DELETE("/:id/channels/:channel_id", controller.RemoveSupplierChannel)
+			supplierRoute.GET("/:id/monitoring", controller.GetSupplierMonitoring)
+			supplierRoute.GET("/:id/operations", controller.GetSupplierOperations)
+			supplierRoute.GET("/:id/bills", controller.GetSupplierBill)
+			supplierRoute.GET("/:id/bills/detail", controller.GetSupplierBillDetail)
+			supplierRoute.GET("/:id/bills/:bill_id/allocations", controller.GetSupplierAllocations)
+			supplierRoute.POST("/:id/bills", controller.SaveSupplierBill)
+			supplierRoute.POST("/:id/bills/adjustments", controller.AddSupplierAdjustment)
+			supplierRoute.DELETE("/:id/bills/adjustments/:adjustment_id", controller.DeleteSupplierAdjustment)
+			supplierRoute.POST("/:id/bills/:bill_id/confirm", controller.ConfirmSupplierBill)
+		}
+
 		modelsRoute := apiRouter.Group("/models")
 		modelsRoute.Use(middleware.AdminAuth())
 		{
@@ -483,16 +530,17 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			channelModelCapabilityRoute.GET("/", controller.GetChannelModelCapability)
 			channelModelCapabilityRoute.PUT("/", controller.SaveChannelModelCapability)
-			channelModelCapabilityRoute.PUT("/cost-multiplier", controller.SaveChannelModelCostMultiplier)
+			channelModelCapabilityRoute.PUT("/cost-multiplier", middleware.RootAuth(), controller.SaveChannelModelCostMultiplier)
 			channelModelCapabilityRoute.PUT("/limit", controller.SaveChannelModelLimit)
 			channelModelCapabilityRoute.GET("/capacity", controller.GetChannelModelCapacity)
 			channelModelCapabilityRoute.DELETE("/", controller.DeleteChannelModelCapability)
 		}
 
 		capabilityGateRoute := apiRouter.Group("/capability-gate")
-		capabilityGateRoute.Use(middleware.AdminAuth())
 		{
-			capabilityGateRoute.GET("/events", controller.GetCapabilityGateEvents)
+			// 门控留痕管理员可看全部；用户经 /self 只能看自己的（服务端强制 user_id）。
+			capabilityGateRoute.GET("/events", middleware.AdminAuth(), controller.GetCapabilityGateEvents)
+			capabilityGateRoute.GET("/events/self", middleware.UserAuth(), controller.GetCapabilityGateEvents)
 		}
 
 		autoRouterRoute := apiRouter.Group("/autorouter")
@@ -505,12 +553,24 @@ func SetApiRouter(router *gin.Engine) {
 			autoRouterRoute.POST("/ranking/restore", controller.RestoreAutoRouterRanking)
 		}
 
-		// 选路日志只读，和使用日志一样管理员可看。
-		autoRouteLogRoute := apiRouter.Group("/auto-route-logs")
-		autoRouteLogRoute.Use(middleware.AdminAuth())
+		tvWatchRoute := apiRouter.Group("/tvwatch")
+		tvWatchRoute.Use(middleware.RootAuth())
 		{
-			autoRouteLogRoute.GET("/", controller.GetAutoRouteLogs)
-			autoRouteLogRoute.GET("/:request_id", controller.GetAutoRouteLog)
+			tvWatchRoute.GET("/config", controller.GetTvWatchConfig)
+			tvWatchRoute.PUT("/config", controller.UpdateTvWatchConfig)
+			tvWatchRoute.GET("/candidate-tokens", controller.GetTvWatchCandidateTokens)
+			tvWatchRoute.POST("/skip-existing", controller.SkipExistingTvWatchPairs)
+			tvWatchRoute.GET("/submissions", controller.GetTvWatchSubmissions)
+			tvWatchRoute.POST("/submissions/:id/retry", controller.RetryTvWatchSubmission)
+		}
+
+		// 选路日志只读，和使用日志一样管理员可看；用户经 /self 只能看自己的。
+		autoRouteLogRoute := apiRouter.Group("/auto-route-logs")
+		{
+			autoRouteLogRoute.GET("/", middleware.AdminAuth(), controller.GetAutoRouteLogs)
+			autoRouteLogRoute.GET("/:request_id", middleware.AdminAuth(), controller.GetAutoRouteLog)
+			autoRouteLogRoute.GET("/self", middleware.UserAuth(), controller.GetAutoRouteLogs)
+			autoRouteLogRoute.GET("/self/:request_id", middleware.UserAuth(), controller.GetAutoRouteLog)
 		}
 
 		// Deployments (model deployment management)

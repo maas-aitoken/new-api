@@ -313,3 +313,107 @@ export async function getCapacityPoolCapacity(
   }>(`${CAPACITY_POOLS_URL}/capacity`, { params: { provider } });
   return requireServerSuccess(response.data).data;
 }
+
+/** 一个 provider 的告警规则：Claude 的阈值是分组剩余用量（低于时告警），其余是水位百分比，范围 (0, 100]。 */
+export type ResourcePoolAlertRule = {
+  enabled: boolean;
+  threshold: number;
+};
+
+/** 正处于告警中的目标：GPT / Gemini / Grok 是渠道（source），Claude 是某个渠道下的某个分组（group）。 */
+export type ResourcePoolAlertTarget = {
+  provider: ResourcePoolProvider;
+  kind: "source" | "group";
+  source_id?: number;
+  /** 渠道名。 */
+  name: string;
+  /** Claude：账号分组。 */
+  group?: string;
+  /** 水位百分比；Claude 为已用占比（禁用账号计为用完）。 */
+  level: number;
+  /** Claude：剩余用量、总量、账号数、禁用账号数。 */
+  remaining?: number;
+  total?: number;
+  accounts?: number;
+  disabled?: number;
+  /** 首次超过阈值的时间，Unix 秒。 */
+  since: number;
+};
+
+export type ResourcePoolAlertConfig = {
+  enabled: boolean;
+  /** 读取时是脱敏后的地址；保存时留空表示保留已存的地址。 */
+  webhook_url: string;
+  webhook_configured: boolean;
+  mentions: string;
+  /** 通知时间段，服务器时区的 HH:MM。 */
+  notify_start: string;
+  notify_end: string;
+  rules: Record<ResourcePoolProvider, ResourcePoolAlertRule>;
+  /** 关闭了通知的 Claude 渠道分组；只能通过 muteResourcePoolAlert 修改。 */
+  muted?: ResourcePoolAlertMute[] | null;
+  alerting: ResourcePoolAlertTarget[];
+  /** 服务器时区相对 UTC 的偏移，例如 "+08:00"。 */
+  utc_offset: string;
+};
+
+/** 某个 Claude 渠道下的某个账号分组。 */
+export type ResourcePoolAlertMute = {
+  source_id: number;
+  group: string;
+};
+
+export type ResourcePoolAlertInput = Pick<
+  ResourcePoolAlertConfig,
+  | "enabled"
+  | "webhook_url"
+  | "mentions"
+  | "notify_start"
+  | "notify_end"
+  | "rules"
+>;
+
+const RESOURCE_POOL_ALERT_URL = "/api/channel/resource_pools/alert";
+
+export async function getResourcePoolAlert(): Promise<ResourcePoolAlertConfig> {
+  const response = await api.get<{
+    success: boolean;
+    data: ResourcePoolAlertConfig;
+  }>(RESOURCE_POOL_ALERT_URL);
+  return requireServerSuccess(response.data).data;
+}
+
+/** 返回保存后的配置。 */
+export async function saveResourcePoolAlert(
+  config: ResourcePoolAlertInput,
+): Promise<ResourcePoolAlertConfig> {
+  const response = await api.post<{
+    success: boolean;
+    data: ResourcePoolAlertConfig;
+  }>(RESOURCE_POOL_ALERT_URL, config);
+  return requireServerSuccess(response.data).data;
+}
+
+/** 关闭或恢复某个 Claude 渠道分组的告警通知，返回更新后的配置。 */
+export async function muteResourcePoolAlert(
+  target: ResourcePoolAlertMute,
+  muted: boolean,
+): Promise<ResourcePoolAlertConfig> {
+  const response = await api.post<{
+    success: boolean;
+    data: ResourcePoolAlertConfig;
+  }>(`${RESOURCE_POOL_ALERT_URL}/mute`, { ...target, muted });
+  return requireServerSuccess(response.data).data;
+}
+
+/** 向企业微信群发一条测试消息；webhookUrl 留空时用已保存的地址。 */
+export async function testResourcePoolAlert(
+  webhookUrl: string,
+  mentions: string,
+): Promise<void> {
+  const response = await api.post<{ success: boolean }>(
+    `${RESOURCE_POOL_ALERT_URL}/test`,
+    { webhook_url: webhookUrl, mentions },
+  );
+  requireServerSuccess(response.data);
+}

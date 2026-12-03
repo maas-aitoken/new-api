@@ -1,9 +1,11 @@
 package model
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -124,10 +126,12 @@ type User struct {
 	StripeCustomer           string                     `json:"stripe_customer" gorm:"type:varchar(64);column:stripe_customer;index"`
 	CreatedAt                int64                      `json:"created_at" gorm:"autoCreateTime;column:created_at"`
 	UpdatedAt                int64                      `json:"updated_at" gorm:"autoUpdateTime;column:updated_at"`
+	SsoUpdatedAt             int64                      `json:"-" gorm:"column:sso_updated_at;not null;default:0"`
 	LastLoginAt              int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
 	AuthVersion              int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
 	QuotaTierAutoAssign      bool                       `json:"-" gorm:"column:quota_tier_auto_assign"`
 	AdminPermissions         map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
+	KeyCount                 int                        `json:"key_count" gorm:"-"`
 }
 
 func (user *User) ToBaseUser() *UserBase {
@@ -416,6 +420,50 @@ func GetMaxUserId() int {
 	return user.Id
 }
 
+// countTokensByUsers 统计给定用户各自名下的 Token 数量
+// 返回 user -> count
+func countTokensByUsers(userIds []int) (map[int]int, error) {
+	counts := make(map[int]int, len(userIds))
+	if len(userIds) == 0 {
+		return counts, nil
+	}
+	var rows []struct {
+		UserId int
+		Cnt    int
+	}
+	// tokens 表没有软删，直接按 user_id 聚合即可。
+	err := DB.Table("tokens").
+		Select("user_id, COUNT(*) AS cnt").
+		Where("user_id IN ?", userIds).
+		Group("user_id").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		counts[r.UserId] = r.Cnt
+	}
+	return counts, nil
+}
+
+func attachKeyCounts(users []*User) {
+	if len(users) == 0 {
+		return
+	}
+	ids := make([]int, 0, len(users))
+	for _, u := range users {
+		ids = append(ids, u.Id)
+	}
+	counts, err := countTokensByUsers(ids)
+	if err != nil {
+		common.SysLog(common.LogText("failed to count tokens for user list: %s", err.Error()))
+		return
+	}
+	for _, u := range users {
+		u.KeyCount = counts[u.Id]
+	}
+}
+
 func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (users []*User, total int64, err error) {
 	// Start transaction
 	tx := DB.Begin()
@@ -448,6 +496,7 @@ func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (use
 		return nil, 0, err
 	}
 
+	attachKeyCounts(users)
 	return users, total, nil
 }
 
@@ -517,6 +566,7 @@ func SearchUsers(keyword string, group string, role *int, status *int, startIdx 
 		return nil, 0, err
 	}
 
+	attachKeyCounts(users)
 	return users, total, nil
 }
 
@@ -567,13 +617,43 @@ func GetUserIdByAffCode(affCode string) (int, error) {
 	return user.Id, err
 }
 
-// DisableStaleSsoUsers disables SSO users whose updated_at is older than
-// cutoffTimestamp, indicating they were not seen in recent syncs.
-func DisableStaleSsoUsers(cutoffTimestamp int64) (int64, error) {
-	result := DB.Model(&User{}).
-		Where("hoidc_id != '' AND status = ? AND updated_at > 0 AND updated_at < ?",
-			common.UserStatusEnabled, cutoffTimestamp).
-		Update("status", common.UserStatusResigned)
+// UpdateSsoUserPresence records sightings from a valid full SSO snapshot.
+func UpdateSsoUserPresence(ctx context.Context, seen map[string]struct{}, observedAt int64) error {
+	var users []User
+	if err := DB.WithContext(ctx).Select("id", "hoidc_id").
+		Where("hoidc_id <> '' AND hoidc_id <> '0'").Find(&users).Error; err != nil {
+		return err
+	}
+	var seenIDs []int
+	for _, user := range users {
+		identity := user.HoidcId
+		if email, isFallback := strings.CutPrefix(identity, "sso:"); isFallback {
+			identity = "sso:" + NormalizeEmail(email)
+		}
+		if _, ok := seen[identity]; ok {
+			seenIDs = append(seenIDs, user.Id)
+		}
+	}
+	for ids := range slices.Chunk(seenIDs, 500) {
+		if err := DB.WithContext(ctx).Model(&User{}).
+			Where("id IN ? AND sso_updated_at < ?", ids, observedAt).
+			UpdateColumn("sso_updated_at", observedAt).Error; err != nil {
+			return err
+		}
+	}
+	// Give existing accounts the full grace period on their first snapshot.
+	return DB.WithContext(ctx).Model(&User{}).
+		Where("hoidc_id <> '' AND hoidc_id <> '0' AND sso_updated_at = 0").
+		UpdateColumn("sso_updated_at", observedAt).Error
+}
+
+// DisableStaleSsoUsers marks accounts missing from recent SSO snapshots as resigned.
+func DisableStaleSsoUsers(ctx context.Context, cutoffTimestamp int64) (int64, error) {
+	statuses := []int{common.UserStatusEnabled, common.UserStatusDisabled}
+	result := DB.WithContext(ctx).Model(&User{}).
+		Where("hoidc_id <> '' AND hoidc_id <> '0' AND status IN ? AND sso_updated_at > 0 AND sso_updated_at < ?",
+			statuses, cutoffTimestamp).
+		UpdateColumn("status", common.UserStatusResigned)
 	return result.RowsAffected, result.Error
 }
 
@@ -891,6 +971,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		"aff_quota",
 		"aff_history",
 		"auth_version",
+		"sso_updated_at",
 	).Updates(newUser).Error; err != nil {
 		return err
 	}
@@ -1585,4 +1666,18 @@ func RootUserExists() bool {
 		return false
 	}
 	return true
+}
+
+// ListRootUsersForUpdate locks active root accounts during role transitions.
+func ListRootUsersForUpdate(tx *gorm.DB) ([]User, error) {
+	var users []User
+	err := lockForUpdate(tx).Select("id").Where("role = ? AND status = ?", common.RoleRootUser, common.UserStatusEnabled).Order("id").Find(&users).Error
+	return users, err
+}
+
+// GetUserForUpdate locks a target account before changing its role.
+func GetUserForUpdate(tx *gorm.DB, id int) (User, error) {
+	var user User
+	err := lockForUpdate(tx).First(&user, id).Error
+	return user, err
 }

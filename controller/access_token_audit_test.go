@@ -88,6 +88,7 @@ func newAccessTokenTestRouter() *gin.Engine {
 	tokenRoute.GET("/catalog", GetAccessTokenCatalog)
 	tokenRoute.GET("/scopes", GetAccessTokenScopes)
 	tokenRoute.POST("", CreateAccessToken)
+	tokenRoute.PUT("/:id", UpdateAccessToken)
 	tokenRoute.PATCH("/:id", UpdateAccessToken)
 	tokenRoute.DELETE("/:id", DeleteAccessToken)
 	tokenRoute.DELETE("/legacy", RevokeLegacyAccessToken)
@@ -188,7 +189,7 @@ func TestAccessTokenLifecycleAndLateRequests(t *testing.T) {
 	for _, credential := range []string{scoped, legacy} {
 		for _, endpoint := range []struct{ method, path string }{
 			{"GET", "/api/user/access_tokens"}, {"GET", "/api/user/access_tokens/catalog"}, {"GET", "/api/user/access_tokens/scopes"}, {"POST", "/api/user/access_tokens"},
-			{"PATCH", tokenPath}, {"DELETE", tokenPath}, {"DELETE", "/api/user/access_tokens/legacy"},
+			{"PUT", tokenPath}, {"PATCH", tokenPath}, {"DELETE", tokenPath}, {"DELETE", "/api/user/access_tokens/legacy"},
 		} {
 			response := accessTokenRequest(router, endpoint.method, endpoint.path, credential, "", `{"name":"renamed","scopes":["profile:read"],"expires_at":0}`)
 			assert.Equal(t, http.StatusForbidden, response.Code, endpoint.method+" "+endpoint.path)
@@ -317,7 +318,7 @@ func TestAccessTokenScopeDictionaryIgnoresTheViewersGrants(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "Profile / View", labels["profile:read"])
-	assert.Equal(t, "API keys / Reveal full keys", labels["api_key:reveal"])
+	assert.Equal(t, "API Key / Reveal full keys", labels["api_key:reveal"])
 	assert.Equal(t, "Users / Edit", labels["user:write"])
 	assert.Equal(t, "System settings / Edit", labels["option:write"])
 	for _, permission := range authz.AllPermissions() {
@@ -432,14 +433,14 @@ func TestAccessTokenUpdateRenamesFreelyAndChangesGrantOnlyWithProof(t *testing.T
 	require.NoError(t, model.DB.Create(other).Error)
 	_, otherToken := createScopedAccessToken(t, other.Id, 0, "profile:read")
 
-	response := accessTokenRequest(router, "PATCH", tokenPath, browser, "", `{"name":" renamed "}`)
+	response := accessTokenRequest(router, "PUT", tokenPath, browser, "", `{"name":" renamed "}`)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	stored, err := model.GetUserAccessToken(user.Id, token.Id)
 	require.NoError(t, err)
 	assert.Equal(t, "renamed", stored.Name)
 	assert.Equal(t, []string{"profile:read"}, stored.GetScopes(), "a rename keeps the grant")
 
-	response = accessTokenRequest(router, "PATCH", tokenPath, browser, "", `{"name":"ci","scopes":["usage:read"]}`)
+	response = accessTokenRequest(router, "PUT", tokenPath, browser, "", `{"name":"ci","scopes":["usage:read"]}`)
 	assert.Equal(t, http.StatusForbidden, response.Code)
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_REQUIRED"`)
 
@@ -479,7 +480,7 @@ func TestAccessTokenUpdateRenamesFreelyAndChangesGrantOnlyWithProof(t *testing.T
 	assert.Equal(t, []string{"profile:read", "usage:read"}, stored.GetScopes())
 
 	proof := issueAccessTokenUpdateProof(t, identity, token.Id, "usage:read")
-	response = accessTokenRequest(router, "PATCH", tokenPath, browser, proof, `{"name":"ci","scopes":["usage:read"," usage:read"]}`)
+	response = accessTokenRequest(router, "PUT", tokenPath, browser, proof, `{"name":"ci","scopes":["usage:read"," usage:read"]}`)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var updated struct {
 		Data struct {
@@ -1187,7 +1188,6 @@ func TestIndependentAuditLogStores(t *testing.T) {
 					require.NoError(t, logDB.Create(&releasedAuditLog{UserId: 1, Username: "legacy", CreatedAt: time.Now().Unix(), Type: model.LogTypeLogin, Content: "retained historical login", RequestId: "legacy-split-request"}).Error)
 				}
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
-				t.Setenv("LOG_SQL_CLICKHOUSE_TTL_DAYS", "7")
 				require.NoError(t, model.InitLogDB())
 				require.NoError(t, model.InitLogDB())
 				if upgrade {
@@ -1222,7 +1222,7 @@ func TestIndependentAuditLogStores(t *testing.T) {
 					require.NoError(t, model.LOG_DB.Raw("SHOW CREATE TABLE audit_logs").Scan(&create).Error)
 					assert.NotContains(t, strings.ToUpper(create), "TTL")
 					require.NoError(t, model.LOG_DB.Raw("SHOW CREATE TABLE logs").Scan(&create).Error)
-					assert.Contains(t, strings.ToUpper(create), "TTL")
+					assert.NotContains(t, strings.ToUpper(create), "TTL")
 				}
 			})
 		}

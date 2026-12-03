@@ -46,7 +46,13 @@ func GetAllQuotaDates(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": dates})
 		return
 	}
-	dates, err := model.GetAllQuotaDates(startTimestamp, endTimestamp, username, usageOrgFilterFromQuery(c))
+	var dates []*model.QuotaData
+	var err error
+	if c.Query("raw") == "true" {
+		dates, err = model.GetRecordedQuotaDates(startTimestamp, endTimestamp, username)
+	} else {
+		dates, err = model.GetAllQuotaDates(startTimestamp, endTimestamp, username, usageOrgFilterFromQuery(c))
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

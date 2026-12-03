@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -142,8 +143,78 @@ func TestGetIselfUsageAnalyticsCacheTokens(t *testing.T) {
 	}, rows)
 }
 
-// iSelf requests are recorded under the forwarding account "gateway".
+// A swapped log names its applicant by username, or by an email prefix that SSO
+// cut to 16 characters for the username; both formats merge per account.
+func TestIselfUsageMergesBothLogFormatsPerApplicant(t *testing.T) {
+	resetUsageAnalyticsState(t)
+	require.NoError(t, DB.Create(&[]User{
+		{Id: 31, Username: "alice", Password: "password-a", AffCode: "aff-merge-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
+		{Id: 32, Username: "averyveryverylon", Password: "password-l", AffCode: "aff-merge-l", Email: "averyveryverylongname@example.com", Status: common.UserStatusEnabled},
+	}).Error)
+	consume := func(username, iselfEmail string, createdAt int64, quota int) Log {
+		return Log{UserId: 30, Username: username, IselfEmail: iselfEmail, ModelName: "model-a", Type: LogTypeConsume,
+			CreatedAt: createdAt, Quota: quota, PromptTokens: quota, CompletionTokens: 1}
+	}
+	require.NoError(t, LOG_DB.Create(&[]Log{
+		consume("gateway", "alice@example.com", 1000, 100),
+		consume("alice", "gateway", 1100, 50),
+		consume("gateway", "averyveryverylongname@example.com", 1200, 10),
+		consume("averyveryverylongname", "gateway", 1300, 20),
+		// No account matches this applicant, so it keeps the recorded prefix.
+		consume("nobody", "gateway", 1400, 5),
+	}).Error)
+	alice := IselfUsageRow{Email: "alice@example.com", Source: "iself", ModelName: "model-a", RequestCount: 2, Quota: 150,
+		InputTokens: 150, CompletionTokens: 2, TokenUsed: 152, LastCalledAt: 1100}
+	long := IselfUsageRow{Email: "averyveryverylongname@example.com", Source: "iself", ModelName: "model-a", RequestCount: 2, Quota: 30,
+		InputTokens: 30, CompletionTokens: 2, TokenUsed: 32, LastCalledAt: 1300}
+	nobody := IselfUsageRow{Email: "nobody", Source: "iself", ModelName: "model-a", RequestCount: 1, Quota: 5,
+		InputTokens: 5, CompletionTokens: 1, TokenUsed: 6, LastCalledAt: 1400}
+
+	for _, tt := range []struct {
+		name   string
+		params IselfUsageParams
+		rows   []IselfUsageRow
+	}{
+		{"all", IselfUsageParams{}, []IselfUsageRow{alice, long, nobody}},
+		{"forwarding account", IselfUsageParams{Username: "gateway"}, []IselfUsageRow{alice, long, nobody}},
+		{"applicant is no forwarding account", IselfUsageParams{Username: "alice"}, []IselfUsageRow{}},
+		{"self", IselfUsageParams{UserID: 31}, []IselfUsageRow{alice}},
+		{"self with a cut username", IselfUsageParams{UserID: 32}, []IselfUsageRow{long}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := tt.params
+			params.Start, params.End = 1000, 2000
+			rows, err := GetIselfUsageAnalytics(params)
+			require.NoError(t, err)
+			assert.Equal(t, tt.rows, rows)
+		})
+	}
+}
+
+// Every result is the same whether the iSelf logs are legacy, swapped or both.
 func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
+	for _, format := range []struct {
+		name string
+		swap func(i int) bool
+	}{
+		{"legacy logs", func(int) bool { return false }},
+		{"swapped logs", func(int) bool { return true }},
+		{"mixed logs", func(i int) bool { return i%2 == 1 }},
+	} {
+		t.Run(format.name, func(t *testing.T) { testIselfUsageAttribution(t, format.swap) })
+	}
+}
+
+// swappedIselfLog writes a legacy iSelf log the way relay logs are written now.
+func swappedIselfLog(log Log) Log {
+	if email := strings.TrimSpace(log.IselfEmail); email != "" {
+		log.Username, log.IselfEmail = iselfLogNames(log.Username, email)
+	}
+	return log
+}
+
+// iSelf requests are recorded under the forwarding account "gateway".
+func testIselfUsageAttribution(t *testing.T, swap func(i int) bool) {
 	resetUsageAnalyticsState(t)
 	const hour = int64(108000)
 	users := []User{
@@ -161,7 +232,7 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 		require.NoError(t, DB.Create(&users[i]).Error)
 	}
 	quotaRows := []QuotaData{
-		{UserID: 10, Username: "gateway", ModelName: "gpt-a", CreatedAt: hour, Count: 5, Quota: 600, TokenUsed: 550,
+		{UserID: 10, Username: "gateway", ModelName: "gpt-a", CreatedAt: hour, Count: 5, Quota: 600, ListQuotaDelta: 150, TokenUsed: 550,
 			InputTokens: 440, CompletionTokens: 110, CacheWriteTokens: 30, CacheCreationTokens: 30, TrackedCount: 5, LastCalledAt: hour + 120},
 		{UserID: 11, Username: "alice", ModelName: "gpt-a", CreatedAt: hour, Count: 2, Quota: 200, TokenUsed: 200,
 			InputTokens: 160, CompletionTokens: 40, TrackedCount: 2, LastCalledAt: hour + 30},
@@ -176,7 +247,9 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 	logs := []Log{
 		consume(10, "gateway", "alice@example.com", hour+60, 100, 80, 20),
 		consume(10, "gateway", "ALICE@example.com", hour+120, 200, 160, 40),
-		consume(10, "gateway", "bob@example.com", hour+60, 150, 80, 20),
+		// Charged 150 at 0.5 of a 300 list price.
+		{UserId: 10, Username: "gateway", IselfEmail: "bob@example.com", ModelName: "gpt-a", Type: LogTypeConsume,
+			CreatedAt: hour + 60, Quota: 150, PromptTokens: 80, CompletionTokens: 20, Other: `{"cost_multiplier":0.5,"list_quota_delta":150}`},
 		consume(10, "gateway", "bob@example.com", hour+90, 50, 40, 10),
 		consume(10, "gateway", "shared@example.com", hour+60, 100, 80, 20),
 		// alice's own request, plus one she sent with her own iSelf header.
@@ -185,6 +258,9 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 		{UserId: 10, Username: "gateway", IselfEmail: "alice@example.com", ModelName: "gpt-a", Type: LogTypeError, CreatedAt: hour + 60, Quota: 999},
 	}
 	for i := range logs {
+		if swap(i) {
+			logs[i] = swappedIselfLog(logs[i])
+		}
 		require.NoError(t, LOG_DB.Create(&logs[i]).Error)
 	}
 	start, end := hour, hour+3599
@@ -206,6 +282,12 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 			{"bob", 2, 200, 150, 0},
 			{"gateway", 1, 100, 100, 5},
 		}, got)
+		// bob's list price is 300 + 50; the discount moves with his request.
+		listQuotas := map[string]int64{}
+		for _, row := range result.Rows {
+			listQuotas[*row.Username] = row.ListQuota
+		}
+		assert.Equal(t, map[string]int64{"alice": 500, "bob": 350, "gateway": 100}, listQuotas)
 		// bob has no quota rows, so these come from the iSelf owner lookup.
 		assert.Equal(t, "BU-B", *result.Rows[1].BusinessUnit)
 		assert.Equal(t, "bob@example.com", *result.Rows[1].Email)
@@ -217,6 +299,7 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(7), result.Summary.RequestCount)
 		assert.Equal(t, int64(800), result.Summary.Quota)
+		assert.Equal(t, int64(950), result.Summary.ListQuota)
 		assert.Equal(t, int64(3), result.Summary.ActiveUsers)
 		assert.Equal(t, int64(1), result.Summary.ModelCount)
 	})
@@ -306,6 +389,17 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 		require.Len(t, bobRows, 1)
 		assert.Equal(t, 12, bobRows[0].UserID)
 		assert.Equal(t, 200, bobRows[0].Quota)
+		// A MaaS syncing this platform reads the list price from it.
+		assert.Equal(t, 150, bobRows[0].ListQuotaDelta)
+
+		// As recorded, the forwarding account keeps every iSelf request and bob has none.
+		recorded, err := GetRecordedQuotaDates(start, end, "gateway")
+		require.NoError(t, err)
+		require.Len(t, recorded, 1)
+		assert.Equal(t, [3]int{5, 600, 150}, [3]int{recorded[0].Count, recorded[0].Quota, recorded[0].ListQuotaDelta})
+		recorded, err = GetRecordedQuotaDates(start, end, "bob")
+		require.NoError(t, err)
+		assert.Empty(t, recorded)
 
 		trend, err := GetUserQuotaTrend(start, end, UsageAnalyticsGroupUser, UsageOrgFilter{})
 		require.NoError(t, err)
@@ -338,4 +432,77 @@ func TestIselfUsageIsAttributedToTheEmailAccount(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Finished whole hours are cached; partial and unfinished hours are read live.
+func TestIselfAttributionAcrossCachedAndLiveHours(t *testing.T) {
+	resetUsageAnalyticsState(t)
+	for _, user := range []User{
+		{Id: 10, Username: "gateway", Password: "password-g", AffCode: "aff-g", Status: common.UserStatusEnabled},
+		{Id: 11, Username: "alice", Password: "password-a", AffCode: "aff-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
+	} {
+		require.NoError(t, DB.Create(&user).Error)
+	}
+	forAlice := func(createdAt int64, quota int) {
+		require.NoError(t, LOG_DB.Create(&Log{UserId: 10, Username: "gateway", IselfEmail: "alice@example.com", ModelName: "gpt-a",
+			Type: LogTypeConsume, CreatedAt: createdAt, Quota: quota, PromptTokens: quota}).Error)
+	}
+	aliceQuota := func(start, end int64) int64 {
+		result, err := GetUsageAnalytics(UsageAnalyticsParams{Start: start, End: end, GroupBy: UsageAnalyticsGroupUser})
+		require.NoError(t, err)
+		require.Len(t, result.Rows, 1)
+		require.Equal(t, "alice", *result.Rows[0].Username)
+		return result.Rows[0].Quota
+	}
+	now := common.GetTimestamp()
+	h0 := now/3600*3600 - 5*3600
+	h1, h2 := h0+3600, h0+7200
+	forAlice(h0+1000, 1)
+	forAlice(h0+2000, 2)
+	forAlice(h1+10, 4)
+	forAlice(h1+20, 8)
+	forAlice(h2+100, 16)
+	forAlice(h2+2000, 32)
+
+	// The second half of h0, all of h1 (cached) and the first half of h2.
+	start, end := h0+1800, h2+1799
+	assert.Equal(t, int64(30), aliceQuota(start, end))
+	assert.Equal(t, int64(30), aliceQuota(start, end))
+	hourly, err := GetAllQuotaDates(start, end, "alice", UsageOrgFilter{})
+	require.NoError(t, err)
+	quotaByHour := make(map[int64]int)
+	for _, row := range hourly {
+		quotaByHour[row.CreatedAt] = row.Quota
+	}
+	assert.Equal(t, map[int64]int{h0: 2, h1: 12, h2: 16}, quotaByHour)
+
+	// alice's own views read the same cached hours.
+	selfQuota := func(start, end int64) (chart int, iself int64) {
+		rows, err := GetQuotaDataByUserId(11, start, end)
+		require.NoError(t, err)
+		for _, row := range rows {
+			chart += row.Quota
+		}
+		usage, err := GetIselfUsageAnalytics(IselfUsageParams{Start: start, End: end, UserID: 11})
+		require.NoError(t, err)
+		for _, row := range usage {
+			assert.Equal(t, "alice@example.com", row.Email)
+			iself += row.Quota
+		}
+		return chart, iself
+	}
+	chart, iself := selfQuota(start, end)
+	assert.Equal(t, [2]int64{30, 30}, [2]int64{int64(chart), iself})
+	gatewayRows, err := GetQuotaDataByUserId(10, start, end)
+	require.NoError(t, err)
+	assert.Empty(t, gatewayRows, "the forwarding account recorded no usage of its own")
+
+	// The console may ask up to the end of the day; the current hour stays live.
+	later := now/3600*3600 + 2*3600 - 1
+	forAlice(now, 64)
+	assert.Equal(t, int64(127), aliceQuota(h0, later))
+	forAlice(now, 128)
+	assert.Equal(t, int64(255), aliceQuota(h0, later))
+	chart, iself = selfQuota(h0, later)
+	assert.Equal(t, [2]int64{255, 255}, [2]int64{int64(chart), iself})
 }

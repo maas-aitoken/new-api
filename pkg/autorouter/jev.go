@@ -21,7 +21,10 @@ import (
 // v4: task types are <class>.<leaf> under the code/data/general classes.
 // v5: general.search covers live fact lookups apart from general.research.
 // v6: the mode question judges whether the request weighs capability or cost.
-const QuestionsVersion = "autorouter_v6"
+// v7: the mode question is removed.
+// v8: difficulty judges the model capability the request needs instead of its
+// scope.
+const QuestionsVersion = "autorouter_v8"
 
 // TaxonomyVersion changes whenever the task types change, so a stored ranking
 // keyed by older task types is never used for the new ones.
@@ -93,6 +96,19 @@ type jevQuestion struct {
 	Criteria     any    `json:"criteria,omitempty"`
 }
 
+// difficultyCriteria are the difficulty rungs, weakest first. The balanced
+// preference turns the rung position into the capability need, so a rung must
+// describe how strong a model the request needs, not how much work it is.
+var difficultyCriteria = []string{
+	"基础：常规知识或模板化操作，主流模型都能做对，如寒暄、简单问答、格式转换、机械性的批量替换",
+	"中等：需要一定推理或领域知识，普通模型多数能做好，如常规功能实现、普通文章写作、一般数据统计",
+	"较高：需要多步推理、在多个约束之间权衡或理解较大的上下文，普通模型容易遗漏或出错",
+	"很高：需要深度推理、调研与反复验证，或出错代价高，只有最强的模型能可靠完成，如疑难缺陷定位、架构设计、严谨论证",
+}
+
+// difficultyRungs is the number of difficulty rungs jev chooses among.
+var difficultyRungs = len(difficultyCriteria)
+
 // questions is the routing question set. It sees only the instruction, so
 // every question is phrased to be answerable from that text alone.
 var questions = map[string]jevQuestion{
@@ -103,13 +119,8 @@ var questions = map[string]jevQuestion{
 	},
 	"difficulty": {
 		Type:         "score",
-		Instructions: "只根据这条消息描述的工作范围判断完成整个请求的复杂度，不要根据消息长度判断。",
-		Criteria: []string{
-			"简单：一句话就能回答，或者是单一、明确的小改动",
-			"中等：需要少量推理，或一两步操作",
-			"复杂：涉及多个文件、多个步骤或多个约束",
-			"很复杂：跨系统、链路长、需要调研和反复验证，或者失败风险高",
-		},
+		Instructions: "判断完成这条请求需要多强的模型能力，看推理深度、专业程度和出错代价，不要根据消息长度或涉及的文件数量判断。",
+		Criteria:     difficultyCriteria,
 	},
 	"task_change": {
 		Type:         "noul",
@@ -125,15 +136,6 @@ var questions = map[string]jevQuestion{
 		Criteria: map[string]string{
 			"true":  "需要深度推理、严谨的长链路分析或高精度输出；或者用户对之前的结果表达了不满、指出了错误、反复要求修正",
 			"false": "常规能力的模型就能做好，更强的模型带来的提升很小",
-		},
-	},
-	"mode": {
-		Type:         "choice",
-		Instructions: "只根据这条用户消息本身判断：用户更看重结果的质量与可靠，还是更看重省钱和速度。",
-		Criteria: map[string]string{
-			PreferenceCapability: "明确强调结果必须正确、严谨、完整，或事关重大：线上事故、生产环境改动、正式提交的材料、涉及资金或合规，希望用最好的模型",
-			PreferenceBalanced:   "没有表现出对质量或成本的特别要求，或者两方面都兼顾",
-			PreferenceCost:       "明确表示要省钱、省时间、尽快出结果，或说明只是随手问问、粗略看看、先出个草稿，不需要很精确",
 		},
 	},
 }
@@ -220,9 +222,6 @@ type Decision struct {
 	// TaskTypeProbabilities holds every task type's probability; a class's
 	// probability is the sum over its task types.
 	TaskTypeProbabilities map[string]float64 `json:"task_type_probabilities,omitempty"`
-	// ModeProbabilities is the probability of each preference the mode question
-	// offers; only an adaptive request reads it.
-	ModeProbabilities map[string]float64 `json:"mode_probabilities,omitempty"`
 	// Difficulty is the most likely rung, 1-based; DifficultyScore is jev's
 	// probability-weighted position, 0-based.
 	Difficulty         int      `json:"difficulty"`
@@ -242,7 +241,6 @@ func (r *JevResponse) Decision(hasPrevious bool) Decision {
 		TaskTypeConfidence:    taskType.Confidence,
 		TaskTypeProbability:   taskType.Probabilities[taskType.Choice],
 		TaskTypeProbabilities: taskType.Probabilities,
-		ModeProbabilities:     r.Answers["mode"].Probabilities,
 		DifficultyScore:       difficulty.Score,
 		TaskChange:            r.Answers["task_change"].Noul,
 		LargerModelBenefit:    r.Answers["larger_model_benefit"].Noul,

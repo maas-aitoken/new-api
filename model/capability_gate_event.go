@@ -65,6 +65,8 @@ type CapabilityGateEventQuery struct {
 	Model     string
 	Action    string
 	RequestId string
+	// UserId 非零时只返回这个用户的事件，/self 路由用它限定到会话用户。
+	UserId    int
 	StartTime int64
 	EndTime   int64
 	Offset    int
@@ -72,12 +74,13 @@ type CapabilityGateEventQuery struct {
 }
 
 func GetCapabilityGateEvents(query CapabilityGateEventQuery) ([]CapabilityGateEvent, int64, error) {
-	db := LOG_DB.Model(&CapabilityGateEvent{})
+	db := capabilityGateEventReadDB().Model(&CapabilityGateEvent{})
 	// struct 条件只带非零字段，空的筛选项不会参与查询；列名也由 GORM 按方言加引号。
 	db = db.Where(&CapabilityGateEvent{
 		Model:     strings.TrimSpace(query.Model),
 		Action:    strings.TrimSpace(query.Action),
 		RequestId: strings.TrimSpace(query.RequestId),
+		UserId:    query.UserId,
 	})
 	if query.StartTime > 0 {
 		db = db.Where("created_at >= ?", query.StartTime)

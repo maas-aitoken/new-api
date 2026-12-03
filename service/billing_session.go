@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -129,6 +128,20 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	})
 }
 
+// CloseSettledAttemptBilling 在一次已按用量结算的尝试被改判为失败（上游拒答）后调用：
+// 卸下这个已结算的会话，下一次尝试重新预扣、单独结算，最终失败时也不会去退它。
+// 会话里同步到 RelayInfo 的字段一并清掉，免得被下一次尝试的日志或预扣沿用。
+func CloseSettledAttemptBilling(info *relaycommon.RelayInfo) {
+	info.Billing = nil
+	info.BillingSessionIndex++
+	info.FinalPreConsumedQuota = 0
+	info.QuotaClamp = nil
+	info.BillingSource = ""
+	info.SubscriptionId = 0
+	info.SubscriptionPreConsumed = 0
+	info.SubscriptionPostDelta = 0
+}
+
 // NeedsRefund 返回是否存在需要退还的预扣状态。
 func (s *BillingSession) NeedsRefund() bool {
 	s.mu.Lock()
@@ -237,10 +250,6 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 			s.tokenConsumed = 0
 		}
 		// TODO: model 层应定义哨兵错误（如 ErrNoActiveSubscription），用 errors.Is 替代字符串匹配
-		if errors.Is(err, model.ErrSubscriptionTierExhausted) {
-			// 仍按额度不足处理：允许钱包回退的档位会回退到钱包
-			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgQuotaTierExhausted)), types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
-		}
 		if errors.Is(err, ErrInsufficientWalletQuota) {
 			userQuota, quotaErr := model.GetUserQuota(s.relayInfo.UserId, false)
 			if quotaErr != nil {
@@ -446,15 +455,19 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		if subConsume <= 0 {
 			subConsume = 1
 		}
+		// 订阅预扣按请求 ID 去重；拒答改判后新开的会话要换一个键，否则会拿到上一个会话已结算的预扣记录。
+		requestId := relayInfo.RequestId
+		if relayInfo.BillingSessionIndex > 0 {
+			requestId = fmt.Sprintf("%s#%d", relayInfo.RequestId, relayInfo.BillingSessionIndex)
+		}
 		session := &BillingSession{
 			relayInfo: relayInfo,
 			lang:      i18n.StatedLang(c),
 			funding: &SubscriptionFunding{
-				requestId:  relayInfo.RequestId,
-				userId:     relayInfo.UserId,
-				modelName:  relayInfo.GetBillingModelName(),
-				autoRouted: common.GetContextKeyBool(c, constant.ContextKeyAutoRouted),
-				amount:     subConsume,
+				requestId: requestId,
+				userId:    relayInfo.UserId,
+				modelName: relayInfo.GetBillingModelName(),
+				amount:    subConsume,
 			},
 		}
 		// 必须传 subConsume 而非 preConsumedQuota，保证 SubscriptionFunding.amount、

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,14 +40,65 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(ssoUserSyncHandler{})
 	service.RegisterSystemTaskHandler(externalUsageSyncHandler{})
 	service.RegisterSystemTaskHandler(subscriptionUsageAlertHandler{})
+	service.RegisterSystemTaskHandler(resourcePoolAlertHandler{})
+	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
 }
 
+// channelQuotaAlertHandler compares each channel's quota usage in the current
+// hour and day with its limit after every quota_data flush and notifies the
+// WeCom group bot about channels that went over it.
+type channelQuotaAlertHandler struct{}
+
+func (channelQuotaAlertHandler) Type() string { return model.SystemTaskTypeChannelQuotaAlert }
+
+func (channelQuotaAlertHandler) Enabled() bool { return service.ChannelQuotaAlertDue() }
+
+func (channelQuotaAlertHandler) Interval() time.Duration { return service.ChannelQuotaAlertInterval() }
+
+func (channelQuotaAlertHandler) NewPayload() any { return nil }
+
+func (channelQuotaAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := service.CheckChannelQuotaUsage(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, result, err)
+}
+
+// resourcePoolAlertHandler checks the resource pool water levels once per
+// wall-clock hour inside the configured notification period and notifies the
+// WeCom group bot about targets that crossed their threshold.
+type resourcePoolAlertHandler struct{}
+
+func (resourcePoolAlertHandler) Type() string { return model.SystemTaskTypeResourcePoolAlert }
+
+func (resourcePoolAlertHandler) Enabled() bool { return service.ResourcePoolAlertDue(time.Now()) }
+
+func (resourcePoolAlertHandler) Interval() time.Duration {
+	return service.ResourcePoolAlertInterval(time.Now())
+}
+
+func (resourcePoolAlertHandler) NewPayload() any { return nil }
+
+func (resourcePoolAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := service.CheckResourcePoolWaterLevels(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, result, err)
+}
+
+// subscriptionUsageAlertHandler sends the usage notices (those need QUOTA_INCREASE_NOTIFY_URL).
+// Charges raise used-up tiers right away; it first raises any they missed, so a usage notice
+// reads the raised quota.
 type subscriptionUsageAlertHandler struct{}
 
 func (subscriptionUsageAlertHandler) Type() string { return model.SystemTaskTypeSubscriptionUsage }
 
 func (subscriptionUsageAlertHandler) Enabled() bool {
-	return operation_setting.IsQuotaTierEnabled() && common.QuotaIncreaseNotifyUrl != ""
+	return operation_setting.IsQuotaTierEnabled()
 }
 
 func (subscriptionUsageAlertHandler) Interval() time.Duration { return 10 * time.Minute }
@@ -54,7 +106,13 @@ func (subscriptionUsageAlertHandler) Interval() time.Duration { return 10 * time
 func (subscriptionUsageAlertHandler) NewPayload() any { return nil }
 
 func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	result, err := service.NotifySubscriptionUsage(ctx)
+	raised, err := service.RaiseUsedUpQuotaTiers(ctx)
+	result := map[string]any{"increase": raised}
+	if common.QuotaIncreaseNotifyUrl != "" && ctx.Err() == nil {
+		alerts, alertErr := service.NotifySubscriptionUsage(ctx)
+		result["usage_alert"] = alerts
+		err = errors.Join(err, alertErr)
+	}
 	status := model.SystemTaskStatusSucceeded
 	if err != nil {
 		status = model.SystemTaskStatusFailed
@@ -433,12 +491,25 @@ type ssoSyncResult struct {
 	Failed  int `json:"failed"`
 }
 
-func runSsoUserSync(_ context.Context) (*ssoSyncResult, error) {
+func runSsoUserSync(ctx context.Context) (*ssoSyncResult, error) {
 	users, err := fetchAllSsoUsers()
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch SSO users: %w", err)
 	}
 
+	seen := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		email := model.NormalizeEmail(u.Email)
+		if u.Uid > 0 {
+			seen[strconv.Itoa(u.Uid)] = struct{}{}
+		} else if u.Uid != 0 || email == "" {
+			return nil, errors.New("SSO user list contains a user without a valid identity")
+		}
+		if email != "" {
+			seen["sso:"+email] = struct{}{}
+		}
+	}
+	observedAt := time.Now()
 	result := &ssoSyncResult{Fetched: len(users)}
 	for _, u := range users {
 		email := strings.TrimSpace(u.Email)
@@ -482,15 +553,15 @@ func runSsoUserSync(_ context.Context) (*ssoSyncResult, error) {
 		common.SysLog(fmt.Sprintf("SSO sync: rebuilt %d leader edges from %d candidates", rebuilt, len(edges)))
 	}
 
-	cutoff := time.Now().Unix() - 24*3600
-	disabled, err := model.DisableStaleSsoUsers(cutoff)
-	if err != nil {
-		common.SysError(fmt.Sprintf("SSO sync: failed to disable stale users: %v", err))
-	} else if disabled > 0 {
+	if err := model.UpdateSsoUserPresence(ctx, seen, observedAt.Unix()); err != nil {
+		return result, fmt.Errorf("failed to record SSO user presence: %w", err)
+	}
+	cutoff := observedAt.Add(-24 * time.Hour).Unix()
+	disabled, err := model.DisableStaleSsoUsers(ctx, cutoff)
+	if disabled > 0 {
 		common.SysLog(fmt.Sprintf("SSO sync: disabled %d stale users (cutoff=%d)", disabled, cutoff))
 	}
-
-	return result, nil
+	return result, err
 }
 
 type ssoUserListItem struct {
@@ -555,6 +626,9 @@ func fetchAllSsoUsers() ([]ssoUserListItem, error) {
 	}
 	if body.Code != 0 {
 		return nil, fmt.Errorf("SSO user list failed: %s", body.Msg)
+	}
+	if body.Data == nil {
+		return nil, errors.New("SSO user list response is missing data")
 	}
 	return body.Data, nil
 }
