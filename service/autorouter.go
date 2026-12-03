@@ -198,7 +198,7 @@ type AutoCandidates struct {
 // classified reports that the route's model came from a correct classification, so
 // the next classified instruction may continue it instead of ranking again.
 func rememberAutoRoute(c *gin.Context, instruction autorouter.Instruction, result *autorouter.Result, classified bool) {
-	if result == nil || instruction.Auxiliary {
+	if result == nil {
 		return
 	}
 	cache := getAutoRouterCache()
@@ -251,13 +251,16 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 			instruction = autorouter.ExtractInstruction(body)
 		}
 	}
-	if instruction.Auxiliary {
-		routeInput["auxiliary"] = true
+	// 留痕里的输入和 jev 判断的输入同一个形状，没法选路、不调 jev 时也记下提取出的指令。
+	state := autorouter.BuildState(instruction.Text, instruction.Previous, setting.MaxRunes, setting.PreviousMaxRunes)
+	if instruction.Text != "" && otelRuntime.RecordsContent(nil) {
+		for key, value := range state {
+			routeInput[key] = value
+		}
 	}
 	protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
 	trace.Request = autorouter.RequestTrace{
 		Protocol:      protocol,
-		Auxiliary:     instruction.Auxiliary,
 		Agent:         instruction.Agent,
 		HumanTurns:    instruction.HumanTurns,
 		Session:       instruction.Session != "",
@@ -275,8 +278,6 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 		// 用 overridable 判是因为它是 available 的超集，只有它也找不到才是真的没有。
 		trace.Judgment = autorouter.JudgmentUnroutable
 		trace.Unroutable = policy.ExplainUnroutable(routing.Why)
-	case instruction.Auxiliary:
-		trace.Judgment = autorouter.JudgmentAuxiliary
 	case instruction.Text == "" && instruction.Session != "":
 		trace.Judgment = autorouter.JudgmentSession
 		sessionKey := autoRouterCacheKey("s", tokenID, instruction.Session)
@@ -292,13 +293,7 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 			}
 		}
 	case instruction.Text != "":
-		state := autorouter.BuildState(instruction.Text, instruction.Previous, setting.MaxRunes, setting.PreviousMaxRunes)
 		trace.Request.Truncated = state["current_task"] != instruction.Text || (instruction.Previous != "" && state["previous_task"] != instruction.Previous)
-		if otelRuntime.RecordsContent(nil) {
-			for key, value := range state {
-				routeInput[key] = value
-			}
-		}
 		decisionKey := autoRouterCacheKey("d", tokenID, autorouter.QuestionsVersion, state["current_task"], state["previous_task"])
 		routeKey := autoRouterCacheKey("r", tokenID, instruction.Session, instruction.Text)
 

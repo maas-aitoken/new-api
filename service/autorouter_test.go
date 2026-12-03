@@ -670,15 +670,15 @@ func TestResolveAutoModelConvergesEffortForDeclaredReasoningModels(t *testing.T)
 	})
 }
 
-func TestResolveAutoModelAuxiliarySkipsJev(t *testing.T) {
+func TestResolveAutoModelClassifiesClientBackgroundPrompts(t *testing.T) {
 	var calls atomic.Int32
 	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
 
 	result, err := ResolveAutoModel(newAutoRouterContext(9501, `{"messages":[{"role":"user","content":"[SUGGESTION MODE: next prompt]"}]}`), allModelsAvailable)
 	require.NoError(t, err)
-	assert.Equal(t, "general-medium", result.ResolvedModel)
-	assert.Equal(t, autorouter.SourceDefault, result.Source)
-	assert.Equal(t, int32(0), calls.Load())
+	assert.Equal(t, autorouter.JudgmentLive, result.Trace.Judgment)
+	assert.Equal(t, autorouter.SourceJev, result.Source)
+	assert.Equal(t, int32(1), calls.Load())
 }
 
 func TestResolveAutoModelTraceSpans(t *testing.T) {
@@ -770,14 +770,15 @@ func TestResolveAutoModelTraceSpans(t *testing.T) {
 	t.Run("no available model", func(t *testing.T) {
 		useAutoRouterSetting(t, "", 1000)
 
-		c, exporter := newTracedContext(t, 9603, `{"messages":[{"role":"user","content":"[SUGGESTION MODE: next prompt]"}]}`)
+		c, exporter := newTracedContext(t, 9603, `{"messages":[{"role":"user","content":"hard"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}]}`)
 		_, err := ResolveAutoModel(c, candidatesFrom(func(string) bool { return false }))
 		require.Error(t, err)
 		spans := spansByName(exporter)
 		require.Len(t, spans, 1)
 		route := spans["newapi.auto_router"]
 		assert.Equal(t, codes.Error, route.Status.Code)
-		assert.JSONEq(t, `{"auxiliary":true}`, attr(route, "langfuse.observation.input"))
+		// 没法选路时不调 jev，留痕的输入仍和 jev 判断的输入同一个形状。
+		assert.JSONEq(t, `{"current_task":"next","previous_task":"hard"}`, attr(route, "langfuse.observation.input"))
 	})
 }
 
@@ -824,15 +825,9 @@ func TestResolveAutoModelTrace(t *testing.T) {
 		assert.Equal(t, autorouter.JudgmentRecentFailure, second.Trace.Judgment)
 	})
 
-	t.Run("requests that are never classified say so", func(t *testing.T) {
+	t.Run("a request without an instruction says so", func(t *testing.T) {
 		var calls atomic.Int32
 		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
-
-		auxiliary, err := ResolveAutoModel(newAutoRouterContext(9903, `{"messages":[{"role":"user","content":"[SUGGESTION MODE: next prompt]"}]}`), allModelsAvailable)
-		require.NoError(t, err)
-		assert.Equal(t, autorouter.JudgmentAuxiliary, auxiliary.Trace.Judgment)
-		assert.True(t, auxiliary.Trace.Request.Auxiliary)
-		assert.Equal(t, autorouter.DecisionMissing, auxiliary.Trace.Validity.Error)
 
 		empty, err := ResolveAutoModel(newAutoRouterContext(9904, `{"messages":[{"role":"assistant","content":"hi"}]}`), allModelsAvailable)
 		require.NoError(t, err)
@@ -990,7 +985,7 @@ func captureAutoRouteLogs(t *testing.T) func() []model.AutoRouteLog {
 }
 
 // 选路日志按 route_log_mode 决定记哪些请求：decisions 只记做了决定的（现调 jev，或者找不到任何模型），
-// 命中判断缓存、辅助请求这类重复的只有 all 才记。
+// 命中判断缓存、没有可分类指令这类重复的只有 all 才记。
 func TestResolveAutoModelRouteLogModes(t *testing.T) {
 	tests := []struct {
 		mode string
@@ -998,7 +993,7 @@ func TestResolveAutoModelRouteLogModes(t *testing.T) {
 	}{
 		{autorouter_setting.RouteLogOff, nil},
 		{autorouter_setting.RouteLogDecisions, []string{"routed/live", "failed/unroutable"}},
-		{autorouter_setting.RouteLogAll, []string{"routed/live", "routed/cache", "routed/auxiliary", "failed/unroutable"}},
+		{autorouter_setting.RouteLogAll, []string{"routed/live", "routed/cache", "routed/no_instruction", "failed/unroutable"}},
 		{"not-a-mode", nil},
 	}
 	for index, tt := range tests {
@@ -1010,7 +1005,7 @@ func TestResolveAutoModelRouteLogModes(t *testing.T) {
 			tokenID := 9950 + index
 			hard := `{"messages":[{"role":"user","content":"hard"}]}`
 
-			for _, body := range []string{hard, hard, `{"messages":[{"role":"user","content":"[SUGGESTION MODE: next prompt]"}]}`} {
+			for _, body := range []string{hard, hard, `{"messages":[{"role":"assistant","content":"hi"}]}`} {
 				ctx := newAutoRouterContext(tokenID, body)
 				_, err := ResolveAutoModel(ctx, allModelsAvailable)
 				require.NoError(t, err)

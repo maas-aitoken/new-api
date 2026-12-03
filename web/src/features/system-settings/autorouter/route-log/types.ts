@@ -167,7 +167,6 @@ export type RouteResult = {
 
 export type RouteTraceRequest = {
   protocol?: string
-  auxiliary?: boolean
   agent?: boolean
   human_turns: number
   session?: boolean

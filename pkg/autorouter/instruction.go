@@ -22,9 +22,6 @@ type Instruction struct {
 	// Agent marks a task delivered by a parent agent (e.g. Codex NEW_TASK)
 	// rather than typed by a person.
 	Agent bool
-	// Auxiliary marks client background requests (titles, recaps, memory
-	// consolidation, suggestions, approval reviews). They are not user tasks.
-	Auxiliary bool
 	// Session is the client conversation id. A request without readable
 	// human text (a sub-agent whose task arrives encrypted) inherits the route
 	// of the session's latest human instruction through it.
@@ -73,22 +70,6 @@ var droppedPrefixes = []string{
 	"You are running as a local coding agent for a Multica workspace.\n\nYour assigned issue ID is:",
 }
 
-var auxiliaryPrefixes = []string{
-	"Analyze this rollout",
-	"## Memory Writing Agent",
-	"You are now acting as the memory",
-	"Consolidate the supplied rollout summaries",
-	"You are a helpful assistant. You will be presented with a user prompt",
-	"<session>",
-	"[SUGGESTION MODE",
-	"The user stepped away",
-	"# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions",
-	"You are an expert at upholding safety and compliance standards for Codex ambient suggestions",
-	// Codex guardian approval reviews.
-	"The following is the Codex agent history",
-	"The Codex agent has requested the following action",
-}
-
 // interruptPrefix is the Claude Code marker for an interrupted turn. The text
 // after it is a new instruction even though it shares the user message.
 const interruptPrefix = "[Request interrupted by user"
@@ -108,9 +89,8 @@ var multicaSections = []struct{ start, end string }{
 }
 
 type humanTurn struct {
-	text      string
-	agent     bool
-	auxiliary bool
+	text  string
+	agent bool
 }
 
 // ExtractInstruction finds the latest human instruction in a request body.
@@ -163,24 +143,12 @@ func ExtractInstruction(body []byte) Instruction {
 		return result
 	}
 
-	// A background request either starts with its own prompt or forks the
-	// main conversation by appending one.
-	result.Auxiliary = turns[0].auxiliary || turns[len(turns)-1].auxiliary
-	var human []humanTurn
-	for _, turn := range turns {
-		if !turn.auxiliary {
-			human = append(human, turn)
-		}
-	}
-	result.HumanTurns = len(human)
-	if len(human) == 0 {
-		return result
-	}
-	last := human[len(human)-1]
+	result.HumanTurns = len(turns)
+	last := turns[len(turns)-1]
 	result.Text = last.text
 	result.Agent = last.agent
-	if len(human) > 1 {
-		result.Previous = human[len(human)-2].text
+	if len(turns) > 1 {
+		result.Previous = turns[len(turns)-2].text
 	}
 	return result
 }
@@ -239,9 +207,6 @@ func appendHumanTurns(turns []humanTurn, parts []string) []humanTurn {
 		}
 		if part == "" || hasAnyPrefix(part, droppedPrefixes) {
 			continue
-		}
-		if hasAnyPrefix(part, auxiliaryPrefixes) {
-			turn.auxiliary = true
 		}
 		kept = append(kept, part)
 	}

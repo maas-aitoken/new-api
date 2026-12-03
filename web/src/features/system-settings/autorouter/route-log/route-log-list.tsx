@@ -66,7 +66,6 @@ const JUDGMENTS = [
   'cache',
   'recent_failure',
   'session',
-  'auxiliary',
   'no_instruction',
   'unroutable',
 ]

@@ -48,15 +48,11 @@ func TestExtractInstruction(t *testing.T) {
 			want: Instruction{Text: "截图里的按钮对齐了吗", HumanTurns: 1},
 		},
 		{
-			name: "memory fork appended to main conversation is auxiliary",
+			name: "client background prompt appended to the conversation is the current instruction",
 			body: `{"messages":[{"role":"user","content":"列出 top 20 用户"},{"role":"assistant","content":"..."},{"role":"user","content":"You are now acting as the memory extraction subagent."}]}`,
-			want: Instruction{Text: "列出 top 20 用户", HumanTurns: 1, Auxiliary: true},
+			want: Instruction{Text: "You are now acting as the memory extraction subagent.", Previous: "列出 top 20 用户", HumanTurns: 2},
 		},
-		{
-			name: "background request that starts with its own prompt is auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Analyze this rollout and produce JSON"}]}]}`,
-			want: Instruction{Auxiliary: true},
-		},
+
 		{
 			name: "codex plaintext task from parent agent is the agent's instruction",
 			body: `{"input":[{"type":"agent_message","content":[{"type":"input_text","text":"Message Type: MESSAGE\nTask name: /root/scan\nSender: /root\nPayload:\n扫描 relay 目录下所有超时配置"}]}]}`,
@@ -77,21 +73,7 @@ func TestExtractInstruction(t *testing.T) {
 			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"排查网关 502"}]},{"type":"agent_message","content":[{"type":"input_text","text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/scan\nPayload:\n找到 3 处超时配置"}]}]}`,
 			want: Instruction{Text: "排查网关 502", HumanTurns: 1},
 		},
-		{
-			name: "codex guardian approval review is auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"The following is the Codex agent history whose request action you are assessing.\n>>> TRANSCRIPT START\n[1] user: 删掉 build 目录"}]}]}`,
-			want: Instruction{Auxiliary: true},
-		},
-		{
-			name: "codex memory consolidation is auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Consolidate the supplied rollout summaries into memory."}]}]}`,
-			want: Instruction{Auxiliary: true},
-		},
-		{
-			name: "codex ambient suggestions are auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for the user."}]}]}`,
-			want: Instruction{Auxiliary: true},
-		},
+
 		{
 			name: "codex compaction summary is not a human turn",
 			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"重构计费模块"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Another language model started to solve this problem and produced a summary of its thinking process."}]}]}`,

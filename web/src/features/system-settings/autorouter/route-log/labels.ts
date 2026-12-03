@@ -50,8 +50,6 @@ export function judgmentLabel(t: TFunction, judgment: string): string {
       return t('Classifier failed recently')
     case 'session':
       return t('Followed the session')
-    case 'auxiliary':
-      return t('Background request')
     case 'no_instruction':
       return t('No instruction to classify')
     case 'unroutable':
@@ -80,10 +78,6 @@ export function judgmentNote(t: TFunction, judgment: string): string {
     case 'session':
       return t(
         'A sub-agent task without readable text follows the route of its session.'
-      )
-    case 'auxiliary':
-      return t(
-        'Background requests such as titles or suggestions are never classified.'
       )
     case 'no_instruction':
       return t('The request holds no readable instruction to classify.')
