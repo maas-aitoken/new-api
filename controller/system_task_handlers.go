@@ -491,12 +491,25 @@ type ssoSyncResult struct {
 	Failed  int `json:"failed"`
 }
 
-func runSsoUserSync(_ context.Context) (*ssoSyncResult, error) {
+func runSsoUserSync(ctx context.Context) (*ssoSyncResult, error) {
 	users, err := fetchAllSsoUsers()
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch SSO users: %w", err)
 	}
 
+	seen := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		email := model.NormalizeEmail(u.Email)
+		if u.Uid > 0 {
+			seen[strconv.Itoa(u.Uid)] = struct{}{}
+		} else if u.Uid != 0 || email == "" {
+			return nil, errors.New("SSO user list contains a user without a valid identity")
+		}
+		if email != "" {
+			seen["sso:"+email] = struct{}{}
+		}
+	}
+	observedAt := time.Now()
 	result := &ssoSyncResult{Fetched: len(users)}
 	for _, u := range users {
 		email := strings.TrimSpace(u.Email)
@@ -540,15 +553,15 @@ func runSsoUserSync(_ context.Context) (*ssoSyncResult, error) {
 		common.SysLog(fmt.Sprintf("SSO sync: rebuilt %d leader edges from %d candidates", rebuilt, len(edges)))
 	}
 
-	cutoff := time.Now().Unix() - 24*3600
-	disabled, err := model.DisableStaleSsoUsers(cutoff)
-	if err != nil {
-		common.SysError(fmt.Sprintf("SSO sync: failed to disable stale users: %v", err))
-	} else if disabled > 0 {
+	if err := model.UpdateSsoUserPresence(ctx, seen, observedAt.Unix()); err != nil {
+		return result, fmt.Errorf("failed to record SSO user presence: %w", err)
+	}
+	cutoff := observedAt.Add(-24 * time.Hour).Unix()
+	disabled, err := model.DisableStaleSsoUsers(ctx, cutoff)
+	if disabled > 0 {
 		common.SysLog(fmt.Sprintf("SSO sync: disabled %d stale users (cutoff=%d)", disabled, cutoff))
 	}
-
-	return result, nil
+	return result, err
 }
 
 type ssoUserListItem struct {
@@ -613,6 +626,9 @@ func fetchAllSsoUsers() ([]ssoUserListItem, error) {
 	}
 	if body.Code != 0 {
 		return nil, fmt.Errorf("SSO user list failed: %s", body.Msg)
+	}
+	if body.Data == nil {
+		return nil, errors.New("SSO user list response is missing data")
 	}
 	return body.Data, nil
 }

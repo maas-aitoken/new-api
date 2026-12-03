@@ -533,6 +533,13 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, migratedLogs.GetScopes(), "dashboard:read")
 	assert.Contains(t, migratedLogs.GetScopes(), "usage_all:read")
+
+	_, err = model.UpdateUserAccessToken(admin.Id, adminLogGrant.Id, migratedLogs.Name, []string{"log:read"})
+	require.NoError(t, err)
+	require.NoError(t, model.MigrateUserAccessTokenNavigationScopes())
+	updatedLogs, err := model.GetUserAccessToken(admin.Id, adminLogGrant.Id)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"log:read"}, updatedLogs.GetScopes(), "restarting preserves a user's permission changes")
 }
 
 func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
