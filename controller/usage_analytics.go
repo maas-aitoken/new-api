@@ -46,6 +46,28 @@ func usageOrgFilterFromQuery(c *gin.Context) model.UsageOrgFilter {
 	}
 }
 
+// usageTokenIDFromQuery reads the API key filter; anything but a positive id means every key.
+func usageTokenIDFromQuery(c *gin.Context) int {
+	id, err := strconv.Atoi(c.Query("token_id"))
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// usageIselfFromQuery reads the iSelf-only filter. It cannot combine with an API key, because
+// iSelf requests belong to no key; the second result is false once the response is written.
+func usageIselfFromQuery(c *gin.Context) (iself bool, ok bool) {
+	if c.Query("iself") != "1" && c.Query("iself") != "true" {
+		return false, true
+	}
+	if usageTokenIDFromQuery(c) > 0 {
+		common.ApiErrorMsg(c, "iself cannot be combined with token_id")
+		return false, false
+	}
+	return true, true
+}
+
 func usagePlatformFromQuery(c *gin.Context) string {
 	platform := strings.ToLower(strings.TrimSpace(c.Query("platform")))
 	if platform == "" {
@@ -251,6 +273,10 @@ func GetSelfUsageAnalytics(c *gin.Context) {
 		common.ApiErrorMsg(c, "invalid group_by")
 		return
 	}
+	iself, ok := usageIselfFromQuery(c)
+	if !ok {
+		return
+	}
 	data, err := model.GetUsageAnalytics(model.UsageAnalyticsParams{
 		Start:     start,
 		End:       end,
@@ -258,6 +284,8 @@ func GetSelfUsageAnalytics(c *gin.Context) {
 		ModelName: c.Query("model"),
 		UserID:    userID,
 		Platform:  usagePlatformFromQuery(c),
+		TokenID:   usageTokenIDFromQuery(c),
+		Iself:     iself,
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -325,11 +353,54 @@ func GetSelfPeakTPM(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
+	iself, ok := usageIselfFromQuery(c)
+	if !ok {
+		return
+	}
 	points, err := model.GetPeakTPM(model.PeakTPMParams{
 		Start:     start,
 		End:       end,
 		ModelName: c.Query("model"),
 		UserID:    userID,
+		TokenID:   usageTokenIDFromQuery(c),
+		Iself:     iself,
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, points)
+}
+
+// selfMinuteUsageMaxDays bounds the log scan behind the minute-level chart.
+const selfMinuteUsageMaxDays = 2
+
+// GetSelfMinuteUsage returns the caller's usage per minute and model, for ranges the hourly data cannot show.
+func GetSelfMinuteUsage(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		common.ApiErrorMsg(c, "invalid user")
+		return
+	}
+	start, end, ok := parseUsageAnalyticsRange(c, selfMinuteUsageMaxDays)
+	if !ok {
+		return
+	}
+	if usagePlatformFromQuery(c) != "local" {
+		common.ApiErrorMsg(c, "minute usage is only available for the local platform")
+		return
+	}
+	iself, ok := usageIselfFromQuery(c)
+	if !ok {
+		return
+	}
+	points, err := model.GetMinuteUsage(model.MinuteUsageParams{
+		Start:     start,
+		End:       end,
+		ModelName: c.Query("model"),
+		UserID:    userID,
+		TokenID:   usageTokenIDFromQuery(c),
+		Iself:     iself,
 	})
 	if err != nil {
 		common.ApiError(c, err)

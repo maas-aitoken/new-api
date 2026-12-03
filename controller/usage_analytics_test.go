@@ -365,6 +365,66 @@ func TestGetPeakTPMReturnsEmptyListWithoutTraffic(t *testing.T) {
 	assert.JSONEq(t, `{"success":true,"message":"","data":[]}`, recorder.Body.String())
 }
 
+func TestSelfUsageAnalyticsFiltersByToken(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	require.NoError(t, model.DB.Create(&[]model.QuotaData{
+		{UserID: 1, Username: "alice", ModelName: "gpt-a", TokenID: 5, CreatedAt: 3600, Count: 3, Quota: 30, TokenUsed: 3},
+		{UserID: 1, Username: "alice", ModelName: "gpt-a", TokenID: 6, CreatedAt: 3600, Count: 4, Quota: 40, TokenUsed: 4},
+	}).Error)
+
+	summary := func(query string) *model.UsageAnalyticsSummary {
+		payload := serveUsageAnalytics[usageAnalyticsResponse](t, GetSelfUsageAnalytics, 1,
+			"/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary"+query)
+		require.True(t, payload.Success, payload.Message)
+		return payload.Data.Summary
+	}
+	assert.Equal(t, int64(9), summary("").RequestCount)
+	assert.Equal(t, int64(3), summary("&token_id=5").RequestCount)
+	// A malformed id means every key.
+	assert.Equal(t, int64(9), summary("&token_id=abc").RequestCount)
+	assert.Equal(t, int64(9), summary("&token_id=-1").RequestCount)
+}
+
+func TestGetSelfMinuteUsage(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{UserId: 1, Username: "alice", TokenId: 5, ModelName: "gpt-a", Type: model.LogTypeConsume, CreatedAt: 125, Quota: 7, PromptTokens: 10, CompletionTokens: 5},
+		{UserId: 1, Username: "alice", TokenId: 6, ModelName: "gpt-a", Type: model.LogTypeConsume, CreatedAt: 130, Quota: 3, PromptTokens: 1, CompletionTokens: 1},
+		{UserId: 2, Username: "bob", TokenId: 5, ModelName: "gpt-a", Type: model.LogTypeConsume, CreatedAt: 130, Quota: 999, PromptTokens: 99},
+	}).Error)
+
+	type minuteResponse struct {
+		Success bool             `json:"success"`
+		Message string           `json:"message"`
+		Data    []map[string]any `json:"data"`
+	}
+	const base = "/api/data/self/minutely?start_timestamp=100&end_timestamp=1000"
+
+	all := serveUsageAnalytics[minuteResponse](t, GetSelfMinuteUsage, 1, base)
+	require.True(t, all.Success, all.Message)
+	require.Len(t, all.Data, 1)
+	assert.Equal(t, float64(120), all.Data[0]["created_at"])
+	assert.Equal(t, float64(2), all.Data[0]["count"])
+	assert.Equal(t, float64(10), all.Data[0]["quota"])
+	assert.Equal(t, float64(17), all.Data[0]["token_used"])
+
+	key := serveUsageAnalytics[minuteResponse](t, GetSelfMinuteUsage, 1, base+"&token_id=5")
+	require.Len(t, key.Data, 1)
+	assert.Equal(t, float64(7), key.Data[0]["quota"])
+
+	empty := serveUsageAnalytics[minuteResponse](t, GetSelfMinuteUsage, 1, base+"&model=other")
+	assert.True(t, empty.Success)
+	assert.NotNil(t, empty.Data)
+	assert.Empty(t, empty.Data)
+
+	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 0, base).Success)
+	// Longer than two days, a malformed range and other platforms are refused.
+	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 1,
+		"/api/data/self/minutely?start_timestamp=1&end_timestamp=300000").Success)
+	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 1, "/api/data/self/minutely?start_timestamp=1").Success)
+	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 1, base+"&platform=other").Success)
+}
+
 func TestExternalPeakTPMRejectsPersonalViews(t *testing.T) {
 	setupUsageAnalyticsControllerTestDB(t)
 	for _, test := range []struct {
@@ -382,4 +442,39 @@ func TestExternalPeakTPMRejectsPersonalViews(t *testing.T) {
 		test.handler(ctx)
 		assert.Equal(t, http.StatusNotFound, recorder.Code)
 	}
+}
+
+// iSelf requests belong to no API key, so asking for both is a client error on every self entry point.
+func TestSelfUsageRejectsIselfWithToken(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	for _, test := range []struct {
+		name    string
+		path    string
+		handler gin.HandlerFunc
+	}{
+		{"analytics", "/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary", GetSelfUsageAnalytics},
+		{"minutely", "/api/data/self/minutely?start_timestamp=1&end_timestamp=7200", GetSelfMinuteUsage},
+		{"peak", "/api/data/peak-tpm/self?start_timestamp=1&end_timestamp=7200", GetSelfPeakTPM},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			both := serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=1&token_id=5")
+			assert.False(t, both.Success)
+			assert.Contains(t, both.Message, "iself cannot be combined with token_id")
+			// Either one alone is fine, and a value other than 1/true is no filter.
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=1").Success)
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&token_id=5").Success)
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=0&token_id=5").Success)
+		})
+	}
+}
+
+func TestSelfUsageAnalyticsIselfOnlyKeepsIselfUsage(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	// The fixture's own usage (alice, 2 requests) is not iSelf: nothing is logged for it.
+	payload := serveUsageAnalytics[usageAnalyticsResponse](t, GetSelfUsageAnalytics, 1,
+		"/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary&iself=1")
+	require.True(t, payload.Success, payload.Message)
+	require.NotNil(t, payload.Data.Summary)
+	assert.Zero(t, payload.Data.Summary.RequestCount)
+	assert.Zero(t, payload.Data.Summary.Quota)
 }
