@@ -57,18 +57,21 @@ function createSchema(t: TFunction) {
         cost: fractionBetween(t),
         capacity: fractionBetween(t),
         success: fractionBetween(t),
+        latency: fractionBetween(t),
       }),
       balanced: z.object({
         quality: fractionBetween(t),
         cost: fractionBetween(t),
         capacity: fractionBetween(t),
         success: fractionBetween(t),
+        latency: fractionBetween(t),
       }),
       cost: z.object({
         quality: fractionBetween(t),
         cost: fractionBetween(t),
         capacity: fractionBetween(t),
         success: fractionBetween(t),
+        latency: fractionBetween(t),
       }),
     }),
   })
@@ -106,6 +109,12 @@ const DIMENSIONS: ReadonlyArray<{
     name: 'success',
     label: 'Success weight',
     helpText: 'The weight given to recent request success rate.',
+  },
+  {
+    name: 'latency',
+    label: 'Latency weight',
+    helpText:
+      'The utility a model loses for slow time to first token, in proportion to how much slower it is than the fastest candidate. 0 turns it off.',
   },
 ]
 

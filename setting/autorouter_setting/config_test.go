@@ -434,6 +434,8 @@ func TestValidateOption(t *testing.T) {
 		{"autorouter_setting.preference_weights", `{"adaptive":{"cost":0.1}}`, false},
 		{"autorouter_setting.preference_weights", `{"balanced":{"cost":2}}`, false},
 		{"autorouter_setting.preference_weights", `{"balanced":{"temperature":-0.1}}`, false},
+		{"autorouter_setting.preference_weights", `{"balanced":{"latency":0.3}}`, true},
+		{"autorouter_setting.preference_weights", `{"balanced":{"latency":1.5}}`, false},
 		{"autorouter_setting.preference_weights", `{"cheap":{"cost":0.1}}`, false},
 		{"autorouter_setting.preference_weights", `[0.1]`, false},
 		{"autorouter_setting.preference_weights", `null`, false},

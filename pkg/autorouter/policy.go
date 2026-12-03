@@ -37,12 +37,13 @@ type Policy struct {
 	ContinuationTaskChange float64
 	// TaskScores maps a task type to the quality score of its models. A decision
 	// that routes by a ranking scores every scored, servable model by quality, cost,
-	// capacity and success; models without a score are only a fallback in TaskModels order.
+	// capacity, success and measured TTFT; models without a score are only a fallback
+	// in TaskModels order.
 	TaskScores map[string]map[string]float64
 	// Preference names the capability/cost balance chosen by this request's key.
 	Preference string
 	// DimensionWeights holds the preference's configured strengths; pickModels
-	// normalizes the four dimensions and leaves Temperature independent.
+	// normalizes the configured dimensions and leaves Latency and Temperature independent.
 	DimensionWeights DimensionWeights
 	// Adaptive 表示质量和成本权重由任务难度决定（均衡偏好），DimensionWeights 只提供容量和成功率。
 	Adaptive bool

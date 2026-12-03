@@ -198,7 +198,9 @@ type AutoCandidates struct {
 // classified reports that the route's model came from a correct classification, so
 // the next classified instruction may continue it instead of ranking again.
 func rememberAutoRoute(c *gin.Context, instruction autorouter.Instruction, result *autorouter.Result, classified bool) {
-	if result == nil {
+	// A compaction follows the routes it would write; recording it would only
+	// replace the compacted instruction's decision with the compaction's own.
+	if result == nil || instruction.Compaction {
 		return
 	}
 	cache := getAutoRouterCache()
@@ -278,8 +280,16 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 		// 用 overridable 判是因为它是 available 的超集，只有它也找不到才是真的没有。
 		trace.Judgment = autorouter.JudgmentUnroutable
 		trace.Unroutable = policy.ExplainUnroutable(routing.Why)
-	case instruction.Text == "" && instruction.Session != "":
+	case instruction.Compaction && instruction.Session != "", instruction.Text == "" && instruction.Session != "":
+		// A compaction summarizes the conversation for the model that holds it,
+		// and a sub-agent without readable text works for the session's latest
+		// instruction: both follow the session's route. A compaction without a
+		// session is classified by the instruction it compacts, whose cached
+		// route keeps the model.
 		trace.Judgment = autorouter.JudgmentSession
+		if instruction.Compaction {
+			trace.Judgment = autorouter.JudgmentCompaction
+		}
 		sessionKey := autoRouterCacheKey("s", tokenID, instruction.Session)
 		if entry, found, _ := cache.Get(sessionKey); found {
 			serves := available

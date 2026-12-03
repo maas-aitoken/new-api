@@ -1,5 +1,16 @@
 {
   "translation": {
+    "A context compaction summarizes the conversation for the model that holds it, so it follows the route of its session.": "コンテキスト圧縮は会話を担当しているモデルのために会話を要約するため、セッションのルートに従います。",
+    "Context compaction": "コンテキスト圧縮",
+    "Native retries of this model are used up; auto tries the next model": "このモデルのネイティブ再試行を使い切ったため、auto が次のモデルを試します",
+    "Smart routing (auto)": "スマートルーティング（auto）",
+    "Fewer than two models have enough TTFT samples, so TTFT did not affect this pick.": "十分な TTFT サンプルのあるモデルが 2 つ未満のため、TTFT はこの選択に影響していません。",
+    "Latency weight": "レイテンシの重み",
+    "TTFT score": "TTFT スコア",
+    "TTFT score is the fastest TTFT {{reference}} divided by each model’s own; a model loses (1 - score) times the latency weight {{penalty}}.": "TTFT スコアは最速の TTFT {{reference}} を各モデルの TTFT で割った値です。モデルは (1 - スコア) × レイテンシの重み {{penalty}} を差し引かれます。",
+    "The utility a model loses for slow time to first token, in proportion to how much slower it is than the fastest candidate. 0 turns it off.": "最初のトークンが遅いモデルから差し引く効用です。最速の候補よりどれだけ遅いかに比例します。0 で無効になります。",
+    "TTFT": "TTFT",
+    "TTFT penalty": "TTFT ペナルティ",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

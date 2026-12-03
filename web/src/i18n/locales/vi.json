@@ -1,5 +1,16 @@
 {
   "translation": {
+    "A context compaction summarizes the conversation for the model that holds it, so it follows the route of its session.": "Nén ngữ cảnh tóm tắt cuộc trò chuyện cho mô hình đang xử lý nó, nên đi theo tuyến của phiên.",
+    "Context compaction": "Nén ngữ cảnh",
+    "Native retries of this model are used up; auto tries the next model": "Đã dùng hết lần thử lại gốc của mô hình này; auto thử mô hình tiếp theo",
+    "Smart routing (auto)": "Định tuyến thông minh (auto)",
+    "Fewer than two models have enough TTFT samples, so TTFT did not affect this pick.": "Có ít hơn hai mô hình đủ mẫu TTFT nên TTFT không ảnh hưởng đến lựa chọn này.",
+    "Latency weight": "Trọng số độ trễ",
+    "TTFT score": "Điểm TTFT",
+    "TTFT score is the fastest TTFT {{reference}} divided by each model’s own; a model loses (1 - score) times the latency weight {{penalty}}.": "Điểm TTFT là TTFT nhanh nhất {{reference}} chia cho TTFT của mô hình; mô hình bị trừ (1 - điểm) × trọng số độ trễ {{penalty}}.",
+    "The utility a model loses for slow time to first token, in proportion to how much slower it is than the fastest candidate. 0 turns it off.": "Độ hữu dụng bị trừ khi mô hình trả token đầu chậm, tỷ lệ với mức chậm hơn ứng viên nhanh nhất. 0 để tắt.",
+    "TTFT": "TTFT",
+    "TTFT penalty": "Phạt TTFT",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

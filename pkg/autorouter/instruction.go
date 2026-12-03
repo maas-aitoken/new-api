@@ -22,6 +22,11 @@ type Instruction struct {
 	// Agent marks a task delivered by a parent agent (e.g. Codex NEW_TASK)
 	// rather than typed by a person.
 	Agent bool
+	// Compaction marks a client's context compaction request: it summarizes
+	// the conversation for the session's own model to continue from, so it
+	// follows the session's route instead of being classified. The compaction
+	// prompt is not a human turn; Text stays the instruction it compacts.
+	Compaction bool
 	// Session is the client conversation id. A request without readable
 	// human text (a sub-agent whose task arrives encrypted) inherits the route
 	// of the session's latest human instruction through it.
@@ -60,6 +65,9 @@ var droppedPrefixes = []string{
 	"# AGENTS.md instructions",
 	// Codex context compaction replays the summary as a user message.
 	"Another language model started to solve this problem",
+	// Claude Code replays its compaction summary as the first user message of
+	// the continued conversation; the summary is not a new instruction.
+	"This session is being continued from a previous conversation",
 	// Codex image attachments: tag parts around the image and their captions.
 	"<image name=",
 	"</image>",
@@ -69,6 +77,10 @@ var droppedPrefixes = []string{
 	// Multica issue runs carry only an issue id; the task lives in Multica.
 	"You are running as a local coding agent for a Multica workspace.\n\nYour assigned issue ID is:",
 }
+
+// compactionPrefix opens the prompt Claude Code appends to the conversation to
+// have the model summarize it when the context runs out.
+const compactionPrefix = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."
 
 // interruptPrefix is the Claude Code marker for an interrupted turn. The text
 // after it is a new instruction even though it shares the user message.
@@ -89,8 +101,9 @@ var multicaSections = []struct{ start, end string }{
 }
 
 type humanTurn struct {
-	text  string
-	agent bool
+	text       string
+	agent      bool
+	compaction bool
 }
 
 // ExtractInstruction finds the latest human instruction in a request body.
@@ -143,12 +156,22 @@ func ExtractInstruction(body []byte) Instruction {
 		return result
 	}
 
-	result.HumanTurns = len(turns)
-	last := turns[len(turns)-1]
+	result.Compaction = turns[len(turns)-1].compaction
+	var human []humanTurn
+	for _, turn := range turns {
+		if !turn.compaction {
+			human = append(human, turn)
+		}
+	}
+	result.HumanTurns = len(human)
+	if len(human) == 0 {
+		return result
+	}
+	last := human[len(human)-1]
 	result.Text = last.text
 	result.Agent = last.agent
-	if len(turns) > 1 {
-		result.Previous = turns[len(turns)-2].text
+	if len(human) > 1 {
+		result.Previous = human[len(human)-2].text
 	}
 	return result
 }
@@ -207,6 +230,9 @@ func appendHumanTurns(turns []humanTurn, parts []string) []humanTurn {
 		}
 		if part == "" || hasAnyPrefix(part, droppedPrefixes) {
 			continue
+		}
+		if strings.HasPrefix(part, compactionPrefix) {
+			turn.compaction = true
 		}
 		kept = append(kept, part)
 	}

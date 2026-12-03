@@ -85,7 +85,8 @@ func ValidateOption(key, value string) error {
 				math.IsNaN(policy.Cost) || policy.Cost < 0 || policy.Cost > 1 ||
 				math.IsNaN(policy.Capacity) || policy.Capacity < 0 || policy.Capacity > 1 ||
 				math.IsNaN(policy.Success) || policy.Success < 0 || policy.Success > 1 ||
-				math.IsNaN(policy.Temperature) || policy.Temperature < 0 || policy.Temperature > 1 {
+				math.IsNaN(policy.Temperature) || policy.Temperature < 0 || policy.Temperature > 1 ||
+				policy.Latency != nil && (math.IsNaN(*policy.Latency) || *policy.Latency < 0 || *policy.Latency > 1) {
 				return common.NewMessage("Must be a JSON object that maps preferences to routing weights between 0 and 1")
 			}
 		}

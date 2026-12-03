@@ -1,5 +1,16 @@
 {
   "translation": {
+    "A context compaction summarizes the conversation for the model that holds it, so it follows the route of its session.": "上下文壓縮是為當前對話所用的模型總結對話，因此沿用會話路由。",
+    "Context compaction": "上下文壓縮",
+    "Native retries of this model are used up; auto tries the next model": "該模型的原生重試已用完，auto 改用下一個模型",
+    "Smart routing (auto)": "智慧路由（auto）",
+    "Fewer than two models have enough TTFT samples, so TTFT did not affect this pick.": "TTFT 樣本足夠的模型不足兩個，TTFT 未影響本次選擇。",
+    "Latency weight": "延遲權重",
+    "TTFT score": "TTFT 得分",
+    "TTFT score is the fastest TTFT {{reference}} divided by each model’s own; a model loses (1 - score) times the latency weight {{penalty}}.": "TTFT 得分是最快的 TTFT {{reference}} 除以各模型自己的 TTFT；模型扣除 (1 - 得分) × 延遲權重 {{penalty}}。",
+    "The utility a model loses for slow time to first token, in proportion to how much slower it is than the fastest candidate. 0 turns it off.": "首字時間慢的模型要扣的效用分，按它比最快候選慢多少成比例扣除。設為 0 關閉。",
+    "TTFT": "TTFT",
+    "TTFT penalty": "TTFT 懲罰",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

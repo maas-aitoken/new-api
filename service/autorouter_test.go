@@ -836,6 +836,38 @@ func TestResolveAutoModelTrace(t *testing.T) {
 		assert.Equal(t, int32(0), calls.Load(), "没有可分类的指令就不调 jev")
 	})
 
+	t.Run("a context compaction follows its session without calling jev", func(t *testing.T) {
+		var calls atomic.Int32
+		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+		claudeBody := func(session string, messages string) string {
+			return `{"metadata":{"user_id":"{\"session_id\":\"` + session + `\"}"},"messages":` + messages + `}`
+		}
+		_, err := ResolveAutoModel(newAutoRouterContext(9906, claudeBody("sess-c", `[{"role":"user","content":"hard"}]`)), allModelsAvailable)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), calls.Load())
+
+		compaction := `[{"role":"user","content":"hard"},{"role":"assistant","content":"done"},
+			{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nSummarize."}]}]`
+		compacted, err := ResolveAutoModel(newAutoRouterContext(9906, claudeBody("sess-c", compaction)), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, autorouter.JudgmentCompaction, compacted.Trace.Judgment)
+		assert.Equal(t, "coder", compacted.Route.Model, "the compaction runs on the model of the session")
+		assert.Equal(t, autorouter.SourceInherit, compacted.Source)
+
+		continued := `[{"role":"user","content":[{"type":"text","text":"This session is being continued from a previous conversation that ran out of context.\n\nSummary: ..."}]}]`
+		resumed, err := ResolveAutoModel(newAutoRouterContext(9906, claudeBody("sess-c", continued)), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, autorouter.JudgmentSession, resumed.Trace.Judgment)
+		assert.Equal(t, "coder", resumed.Route.Model, "the conversation continued from the summary keeps the model")
+		assert.Equal(t, int32(1), calls.Load(), "neither request is classified")
+
+		unknown, err := ResolveAutoModel(newAutoRouterContext(9906, claudeBody("sess-none", compaction)), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, autorouter.JudgmentCompaction, unknown.Trace.Judgment)
+		assert.Equal(t, "general", unknown.Route.Model, "a session without a route falls back to the defaults")
+		assert.Equal(t, int32(1), calls.Load())
+	})
+
 	t.Run("a sub-agent task without text follows its session", func(t *testing.T) {
 		var calls atomic.Int32
 		useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)

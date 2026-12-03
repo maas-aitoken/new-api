@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"net/http"
 	"sync/atomic"
 	"time"
 
@@ -45,9 +44,7 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 			return PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
 		}
 	}
-	// auto 重试总是换一个模型，会话严格绑定的是上一个模型的渠道，不能拦住换模型。
-	autoRouted := c != nil && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted)
-	if !autoRouted && ShouldSkipRetryAfterChannelAffinityFailure(c) {
+	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource
 		if source == "" {
 			source = "session_rule"
@@ -75,11 +72,6 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		}
 	}
 	code := err.StatusCode
-	// 上游以 400 拒绝 auto 选中的模型时，常是这个模型或其上游不支持请求里的某个内容
-	// （例如不支持某个工具参数），换一个模型可能就能处理；本地拒绝已在上面按不可重试停下。
-	if autoRouted && code == http.StatusBadRequest && err.GetErrorType() != types.ErrorTypeNewAPIError {
-		return PolicyDecision{Action: "retry", Reason: "auto_model_rejected", Source: "system"}
-	}
 	if code >= 200 && code < 300 {
 		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
 	}
@@ -93,6 +85,32 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		return PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"}
 	}
 	return PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}
+}
+
+// AutoNextModelDecision decides whether an auto request continues with another
+// model once native gave its decision for the failed attempt. Within one model
+// auto keeps the native retry policy unchanged, so a native retry stays on the
+// model and keeps its prompt cache. Only when native gives up because this model
+// has no way forward does auto move on: the model's attempt budget is used up, a
+// strict session pins it to the failed channel, or the upstream answered with a
+// status outside the retry rules (often a request the model cannot handle, such
+// as an unsupported tool parameter). A refusal moves on at once, because the same
+// model refuses the same request again. Local rejections, cancellations, a
+// started response and pinned channels stop the request as native does.
+func AutoNextModelDecision(err *types.NewAPIError, native PolicyDecision) (PolicyDecision, bool) {
+	next := PolicyDecision{Action: "retry", Reason: "auto_next_model", Source: "auto"}
+	if err == nil {
+		return native, false
+	}
+	switch native.Reason {
+	case "upstream_refusal", "attempt_budget_exhausted", "strict_session":
+		return next, true
+	case "status_not_retryable":
+		if err.GetErrorType() != types.ErrorTypeNewAPIError {
+			return next, true
+		}
+	}
+	return native, false
 }
 
 func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {

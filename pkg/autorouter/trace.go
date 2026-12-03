@@ -29,6 +29,7 @@ const (
 	JudgmentCache         = "cache"          // the decision was cached
 	JudgmentRecentFailure = "recent_failure" // jev failed moments ago and is not retried yet
 	JudgmentSession       = "session"        // a sub-agent task without text, routed by its session
+	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session
 	JudgmentNoInstruction = "no_instruction" // nothing readable to classify
 	JudgmentUnroutable    = "unroutable"     // no model could serve it, so jev was not called
 )

@@ -226,14 +226,7 @@ func TestDecideRelayRetryReasons(t *testing.T) {
 			c.Set(ginKeyChannelAffinitySkipRetry, true)
 			RequestPolicy(c).SessionModeSource = "global"
 		}, want: PolicyDecision{Action: "stop", Reason: "strict_session", Source: "global"}},
-		{name: "auto retries another model despite strict session", err: upstream(http.StatusTooManyRequests), retries: 1, setup: func(c *gin.Context) {
-			c.Set(ginKeyChannelAffinitySkipRetry, true)
-			common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
-		}, want: PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"}},
-		{name: "auto retries another model on upstream 400", err: upstream(http.StatusBadRequest), retries: 1, setup: func(c *gin.Context) {
-			common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
-		}, want: PolicyDecision{Action: "retry", Reason: "auto_model_rejected", Source: "system"}},
-		{name: "auto keeps local 400 final", err: types.NewErrorWithStatusCode(errors.New("local"), types.ErrorCodeInvalidRequest, http.StatusBadRequest), retries: 1, setup: func(c *gin.Context) {
+		{name: "auto keeps the native decision for its model", err: upstream(http.StatusBadRequest), retries: 1, setup: func(c *gin.Context) {
 			common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
 		}, want: PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}},
 		{name: "nil error", retries: 1, want: PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}},
@@ -246,6 +239,54 @@ func TestDecideRelayRetryReasons(t *testing.T) {
 			decision := DecideRelayRetry(c, tc.err, tc.retries)
 			assert.Equal(t, tc.want, decision)
 			assert.Equal(t, tc.want.Action == "retry", ShouldRetryRelayError(c, tc.err, tc.retries))
+		})
+	}
+}
+
+func TestAutoNextModelDecisionMovesOnOnlyWhenNativeGivesUpOnTheModel(t *testing.T) {
+	upstream := func(status int) *types.NewAPIError {
+		return types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, status)
+	}
+	local := types.NewErrorWithStatusCode(errors.New("local"), types.ErrorCodeInvalidRequest, http.StatusBadRequest)
+	next := PolicyDecision{Action: "retry", Reason: "auto_next_model", Source: "auto"}
+	for _, tc := range []struct {
+		name   string
+		err    *types.NewAPIError
+		native PolicyDecision
+		want   PolicyDecision
+		moves  bool
+	}{
+		{name: "a native retry stays on the model", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"},
+			want:   PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"}},
+		{name: "a channel error stays on the model", err: types.NewError(errors.New("no key"), types.ErrorCodeChannelNoAvailableKey),
+			native: PolicyDecision{Action: "retry", Reason: "channel_error", Source: "system"},
+			want:   PolicyDecision{Action: "retry", Reason: "channel_error", Source: "system"}},
+		{name: "the model's attempt budget is used up", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}, want: next, moves: true},
+		{name: "a strict session pins the failed channel", err: upstream(http.StatusTooManyRequests),
+			native: PolicyDecision{Action: "stop", Reason: "strict_session", Source: "session_rule"}, want: next, moves: true},
+		{name: "the upstream rejects the request", err: upstream(http.StatusBadRequest),
+			native: PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}, want: next, moves: true},
+		{name: "a refusal moves on at once", err: types.NewOpenAIError(errors.New("refused"), types.ErrorCodeUpstreamRefusal, http.StatusBadRequest),
+			native: PolicyDecision{Action: "retry", Reason: "upstream_refusal", Source: "global"}, want: next, moves: true},
+		{name: "a local rejection stops", err: local,
+			native: PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"},
+			want:   PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}},
+		{name: "a started response stops", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"},
+			want:   PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}},
+		{name: "a cancelled client stops", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "stop", Reason: "client_cancelled", Source: "client"},
+			want:   PolicyDecision{Action: "stop", Reason: "client_cancelled", Source: "client"}},
+		{name: "a gateway timeout stops", err: upstream(http.StatusGatewayTimeout),
+			native: PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"},
+			want:   PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decision, moves := AutoNextModelDecision(tc.err, tc.native)
+			assert.Equal(t, tc.want, decision)
+			assert.Equal(t, tc.moves, moves)
 		})
 	}
 }

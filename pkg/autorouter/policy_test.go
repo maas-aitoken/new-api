@@ -202,6 +202,106 @@ func TestPickModelsScoresAllDimensionsAndSamples(t *testing.T) {
 	assert.InDelta(t, 0.5108412610, busy.Utility, 1e-9)
 }
 
+func TestPickModelsScoresTtftAgainstTheFastestModel(t *testing.T) {
+	latency := func(w float64) *float64 { return &w }
+	for _, tt := range []struct {
+		name       string
+		latency    *float64
+		scores     map[string]float64
+		ttft       map[string]int64 // average ms; a missing model has no sample
+		samples    int64
+		wantChosen string
+		wantRefMs  int64
+		wantScore  map[string]float64
+	}{
+		{
+			name:       "twice as slow scores half and loses half the weight",
+			scores:     map[string]float64{"fast": 0.9, "slow": 0.9},
+			ttft:       map[string]int64{"fast": 1000, "slow": 2000},
+			wantChosen: "fast",
+			wantRefMs:  1000,
+			wantScore:  map[string]float64{"fast": 1, "slow": 0.5},
+		},
+		{
+			name:       "a much slower top model gives way to the next one",
+			scores:     map[string]float64{"top": 0.9521, "next": 0.8692},
+			ttft:       map[string]int64{"top": 12000, "next": 300},
+			wantChosen: "next",
+			wantRefMs:  300,
+			wantScore:  map[string]float64{"top": 0.025, "next": 1},
+		},
+		{
+			name:       "latency does not outweigh a clear quality gap",
+			scores:     map[string]float64{"strong": 0.95, "weak": 0.70},
+			ttft:       map[string]int64{"strong": 60000, "weak": 1000},
+			wantChosen: "strong",
+			wantRefMs:  1000,
+			wantScore:  map[string]float64{"strong": 1.0 / 60, "weak": 1},
+		},
+		{
+			name:       "a zero latency weight turns TTFT off",
+			latency:    latency(0),
+			scores:     map[string]float64{"top": 0.95, "next": 0.90},
+			ttft:       map[string]int64{"top": 12000, "next": 300},
+			wantChosen: "top",
+			wantRefMs:  300,
+			wantScore:  map[string]float64{"top": 0.025, "next": 1},
+		},
+		{
+			name:       "one measured model has nothing to compare with",
+			scores:     map[string]float64{"measured": 0.9, "unmeasured": 0.9},
+			ttft:       map[string]int64{"measured": 30000},
+			wantChosen: "measured",
+		},
+		{
+			name:       "too few samples are not compared",
+			scores:     map[string]float64{"top": 0.95, "next": 0.90},
+			ttft:       map[string]int64{"top": 12000, "next": 300},
+			samples:    ttftMinSamples - 1,
+			wantChosen: "top",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var models []string
+			for model := range tt.scores {
+				models = append(models, model)
+			}
+			slices.Sort(models)
+			samples := tt.samples
+			if samples == 0 {
+				samples = ttftMinSamples
+			}
+			metrics := func([]string) map[string]MetricSample {
+				result := map[string]MetricSample{}
+				for _, model := range models {
+					sample := MetricSample{Successes: 10}
+					if ms, found := tt.ttft[model]; found {
+						sample.TtftSumMs, sample.TtftCount = ms*samples, samples
+					}
+					result[model] = sample
+				}
+				return result
+			}
+			weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Latency: tt.latency}
+			pick, ok := pickModels(models, tt.scores, weights, func(string) bool { return true },
+				func(string) (float64, bool) { return 1, true }, nil, metrics, nil)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantChosen, pick.Chosen)
+			assert.Equal(t, tt.wantRefMs, pick.TtftReferenceMs)
+			assert.InDelta(t, weights.LatencyWeight(), pick.TtftPenalty, 1e-9)
+			for _, candidate := range pick.Band {
+				want := tt.wantScore[candidate.Model]
+				assert.InDelta(t, want, candidate.TtftScore, 1e-9, candidate.Model)
+				if want > 0 {
+					assert.InDelta(t, pick.TtftPenalty*(1-want), candidate.TtftPenalty, 1e-9, candidate.Model)
+				} else {
+					assert.Zero(t, candidate.TtftPenalty, candidate.Model)
+				}
+			}
+		})
+	}
+}
+
 func TestAggregateCapacityUsesWeightedLimitsAndBottleneck(t *testing.T) {
 	capacity := AggregateCapacity([]CapacitySample{
 		{Share: 0.75, RPMLimit: 100, RPMUsed: 25, TPMLimit: 1000, TPMUsed: 100, ConcurrencyLimit: 10, ConcurrencyUsed: 2},
@@ -879,10 +979,10 @@ func TestResolveVariant(t *testing.T) {
 func TestMemoryMetricsWindow(t *testing.T) {
 	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
 	metrics := NewMemoryMetricsClock(5*time.Minute, func() time.Time { return now })
-	metrics.Finish("a", true)
+	metrics.Finish("a", true, 500)
 	now = now.Add(2 * time.Minute)
-	metrics.Finish("a", false)
-	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1}}, metrics.Snapshot([]string{"a", "b"}))
+	metrics.Finish("a", false, 700)
+	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1, TtftSumMs: 1200, TtftCount: 2}}, metrics.Snapshot([]string{"a", "b"}))
 	now = now.Add(5 * time.Minute)
 	assert.Empty(t, metrics.Snapshot([]string{"a"}))
 }

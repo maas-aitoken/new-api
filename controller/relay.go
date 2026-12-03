@@ -257,9 +257,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
-	// retryParam is reset when an auto group runs out of channels, so the auto
-	// retry limit counts its own retries.
+	// An auto request retries one model the native way: retryParam counts the
+	// model's attempts and picks its priority tier, and is reset when auto moves
+	// to the next model. autoRetries counts every retry of the request against
+	// the auto retry limit; attemptIndex numbers all attempts of the request.
 	autoRetries := 0
+	attemptIndex := 0
+	switchModel := false
 
 	for ; retryParam.GetRetry() <= common.RetryTimes || common.GetContextKeyBool(c, constant.ContextKeyAutoRouted); retryParam.IncreaseRetry() {
 		// 取消可能发生在预扣之后或两次尝试之间。已有错误保留给最终退款和日志；
@@ -279,8 +283,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// 拒答原因按尝试记：上一次被改判的拒答不能带进这次成功的消费日志。
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
 		relayInfo.PerformanceOutputTokens = 0
-		relayInfo.RetryIndex = retryParam.GetRetry()
-		if retryParam.GetRetry() > 0 && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
+		relayInfo.RetryIndex = attemptIndex
+		attemptIndex++
+		if switchModel {
+			switchModel = false
 			nextModel, routeErr := middleware.NextAutoRetryModel(c)
 			if routeErr != nil {
 				newAPIError = routeErr
@@ -350,7 +356,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		capacityLease := channelcapacity.Begin(channel.Id, capacityUpstream, capacityPoolID, relayInfo.GetEstimatePromptTokens())
 		defer channelcapacity.Finish(capacityLease, false, 0, 0)
 		priceData := relayInfo.PriceData
-		attempt := attemptScope.BeginAttempt(c, retryParam.GetRetry(), attemptlog.ChannelTarget{
+		attempt := attemptScope.BeginAttempt(c, relayInfo.RetryIndex, attemptlog.ChannelTarget{
 			ChannelId:         channel.Id,
 			ChannelType:       channel.Type,
 			UpstreamModelName: relayInfo.GetUpstreamModelName(),
@@ -439,17 +445,21 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, newAPIError))
 		if autoModel != "" {
+			ttftMs := int64(-1)
+			if measuredTtft, ok := attempt.TTFTMs(); ok {
+				ttftMs = measuredTtft
+			}
 			switch outcome {
 			case attemptlog.OutcomeClientCancelled, attemptlog.OutcomeInvalidRequest,
 				attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
 			default:
-				autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK)
+				autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK, ttftMs)
 			}
 		}
 
 		if newAPIError == nil {
 			service.RecordAutoRouteAttemptOutcome(c, nil)
-			if retryParam.GetRetry() > 0 {
+			if relayInfo.RetryIndex > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
 			if outcome != attemptlog.OutcomeClientCancelled {
@@ -479,20 +489,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 
-		retryTimes := common.RetryTimes - retryParam.GetRetry()
+		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
 		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
-			// The ordinary budget applies to channels of one model. Auto retries
-			// instead continue until every eligible model has had one attempt or
-			// the auto retry limit is used up.
-			retryTimes = max(retryTimes, 1)
-		}
-		decision := service.DecideRelayRetry(c, newAPIError, retryTimes)
-		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && decision.Action == "retry" {
-			if autoRetries >= autorouter_setting.GetAutoRouterSetting().MaxRetries {
-				decision = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
-			} else {
+			// Native retries of this model come first; auto moves to the next
+			// model only once native gives up on this one.
+			if next, moves := service.AutoNextModelDecision(newAPIError, decision); moves {
+				decision, switchModel = next, true
+			}
+			if decision.Action == "retry" && autoRetries >= autorouter_setting.GetAutoRouterSetting().MaxRetries {
+				decision, switchModel = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "auto"}, false
+			}
+			if decision.Action == "retry" {
 				autoRetries++
+			}
+			if switchModel {
 				service.ExcludeAutoModel(c, relayInfo.OriginModelName)
+				// The next model starts its own native retries from the top
+				// priority tier, with no session binding left from this model.
+				retryParam.SetRetry(0)
+				retryParam.ResetRetryNextTry()
+				service.ResetChannelAffinityAttempt(c)
 			}
 		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)

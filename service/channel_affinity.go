@@ -695,6 +695,18 @@ func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 	return meta.SkipRetry
 }
 
+// ResetChannelAffinityAttempt forgets the affinity state an attempt left on the
+// request, so an auto request that moves to another model retries that model by
+// its own rules: neither the failed model's strict binding nor its tier offset
+// carries over.
+func ResetChannelAffinityAttempt(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(ginKeyChannelAffinitySkipRetry, false)
+	c.Set(ginKeyChannelAffinityRetryOffset, 0)
+}
+
 func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 	if c == nil {
 		return false

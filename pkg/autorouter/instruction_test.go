@@ -52,6 +52,21 @@ func TestExtractInstruction(t *testing.T) {
 			body: `{"messages":[{"role":"user","content":"列出 top 20 用户"},{"role":"assistant","content":"..."},{"role":"user","content":"You are now acting as the memory extraction subagent."}]}`,
 			want: Instruction{Text: "You are now acting as the memory extraction subagent.", Previous: "列出 top 20 用户", HumanTurns: 2},
 		},
+		{
+			name: "claude code compaction is a compaction of the current instruction",
+			body: `{"messages":[{"role":"user","content":"修复登录 bug"},{"role":"assistant","content":"done"},{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far."}]}]}`,
+			want: Instruction{Text: "修复登录 bug", HumanTurns: 1, Compaction: true},
+		},
+		{
+			name: "claude code compaction summary is not an instruction",
+			body: `{"messages":[{"role":"user","content":[{"type":"text","text":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: ..."}]},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"file"}]}]}`,
+			want: Instruction{},
+		},
+		{
+			name: "the first instruction after a compaction summary has no previous one",
+			body: `{"messages":[{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."},{"role":"assistant","content":"ok"},{"role":"user","content":"再加个单测"}]}`,
+			want: Instruction{Text: "再加个单测", HumanTurns: 1},
+		},
 
 		{
 			name: "codex plaintext task from parent agent is the agent's instruction",

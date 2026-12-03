@@ -1,5 +1,16 @@
 {
   "translation": {
+    "A context compaction summarizes the conversation for the model that holds it, so it follows the route of its session.": "Une compaction du contexte résume la conversation pour le modèle qui la porte ; elle suit donc la route de sa session.",
+    "Context compaction": "Compaction du contexte",
+    "Native retries of this model are used up; auto tries the next model": "Les réessais natifs de ce modèle sont épuisés ; auto essaie le modèle suivant",
+    "Smart routing (auto)": "Routage intelligent (auto)",
+    "Fewer than two models have enough TTFT samples, so TTFT did not affect this pick.": "Moins de deux modèles ont assez d’échantillons TTFT ; le TTFT n’a pas influencé ce choix.",
+    "Latency weight": "Poids de la latence",
+    "TTFT score": "Score TTFT",
+    "TTFT score is the fastest TTFT {{reference}} divided by each model’s own; a model loses (1 - score) times the latency weight {{penalty}}.": "Le score TTFT est le TTFT le plus rapide {{reference}} divisé par celui du modèle ; un modèle perd (1 - score) fois le poids de la latence {{penalty}}.",
+    "The utility a model loses for slow time to first token, in proportion to how much slower it is than the fastest candidate. 0 turns it off.": "Utilité retirée à un modèle au premier jeton lent, proportionnellement à son retard sur le candidat le plus rapide. 0 la désactive.",
+    "TTFT": "TTFT",
+    "TTFT penalty": "Pénalité TTFT",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

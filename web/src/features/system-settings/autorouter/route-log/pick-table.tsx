@@ -50,6 +50,8 @@ type NumericCandidateKey =
   | 'cost_penalty'
   | 'capacity'
   | 'success'
+  | 'ttft_score'
+  | 'ttft_penalty'
   | 'utility'
   | 'probability'
   | 'discount'
@@ -169,6 +171,12 @@ function countColumn(
   }
 }
 
+function formatSeconds(ms: number | undefined, locale: Intl.LocalesArgument) {
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0
+    ? `${formatNumber(ms / 1000, locale)} s`
+    : '-'
+}
+
 function formatPrice(value?: number): string {
   return typeof value === 'number' && Number.isFinite(value)
     ? formatBillingCurrencyFromUSD(value, priceFormat)
@@ -225,6 +233,7 @@ export function PickTable(props: {
     (row) => typeof row.requests === 'number' && Number.isFinite(row.requests)
   )
   const hasCapacityPremium = band.some((row) => (row.capacity_premium ?? 0) > 0)
+  const hasTtft = band.some((row) => (row.ttft_samples ?? 0) > 0)
   const previewOutcome = previewOutcomeLabel(t, pick.preview)
   const bandTruncation = props.truncated?.collections?.['result.pick.band']
   const deterministic = typeof pick.cost_scale === 'number'
@@ -371,6 +380,19 @@ export function PickTable(props: {
       columns.push(countColumn('requests', t('Requests'), locale))
     }
     columns.push(countColumn('samples', t('Samples'), locale))
+    if (hasTtft) {
+      columns.push(
+        {
+          id: 'ttft_ms',
+          header: t('TTFT'),
+          className: 'h-9 text-right',
+          cellClassName: tableStyles.topNumericCell,
+          cell: (row) => formatSeconds(row.ttft_ms, locale),
+        },
+        scoreColumn('ttft_score', t('TTFT score')),
+        scoreColumn('ttft_penalty', t('TTFT penalty'))
+      )
+    }
   } else if (schema === 'legacy') {
     columns.push(scoreColumn('discount', t('Price discount')))
   }
@@ -439,6 +461,21 @@ export function PickTable(props: {
               successPenalty: formatScore(pick.success_penalty),
             }
           )}
+        </p>
+      )}
+      {schema === 'current' && hasTtft && (
+        <p className='text-muted-foreground text-xs'>
+          {pick.ttft_reference_ms
+            ? t(
+                'TTFT score is the fastest TTFT {{reference}} divided by each model’s own; a model loses (1 - score) times the latency weight {{penalty}}.',
+                {
+                  reference: formatSeconds(pick.ttft_reference_ms, locale),
+                  penalty: formatScore(pick.ttft_penalty),
+                }
+              )
+            : t(
+                'Fewer than two models have enough TTFT samples, so TTFT did not affect this pick.'
+              )}
         </p>
       )}
       {schema === 'current' && (
