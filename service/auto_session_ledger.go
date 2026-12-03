@@ -23,9 +23,6 @@ import (
 const (
 	autoSessionLedgerNamespace = "new-api:autorouter:ledger:v1"
 	autoSessionLedgerTTL       = 2 * time.Hour
-	// defaultHotPromptCacheTTLMs 是主流上游（Anthropic / OpenAI / DeepSeek）默认隐式或 ephemeral
-	// KV-Cache 的存活窗口（5 分钟）。超过该间隔后，留守原模型通常不再享有热缓存折扣。
-	defaultHotPromptCacheTTLMs = 5 * 60 * 1000
 )
 
 type autoSessionLedgerRecord struct {
@@ -191,6 +188,9 @@ func buildSessionAndPrefixSignals(
 	return ctx, &sysUnchanged, &toolsUnchanged, matchedBytes
 }
 
+// isHotCacheReachable 仅基于网关掌握的确定性路由拓扑与前缀不变量判断热缓存是否可达：
+// 同模型 + 本次首跳仍路由至上一轮同一渠道 + System/Tools 未变。
+// 上游显存 KV-Cache 的实际存活时间因模型与负载而异，网关不绑死时间阈值，由算法结合 last_turn.elapsed_ms 自行建模衰减。
 func isHotCacheReachable(
 	candidateModel string,
 	preselectedChannelID int,
@@ -204,9 +204,6 @@ func isHotCacheReachable(
 	}
 	last := sess.LastTurn
 	if last.Model == "" || candidateModel != last.Model || last.ChannelID <= 0 {
-		return false
-	}
-	if last.ElapsedMs < 0 || last.ElapsedMs > defaultHotPromptCacheTTLMs {
 		return false
 	}
 	if sysUnchanged != nil && !*sysUnchanged {

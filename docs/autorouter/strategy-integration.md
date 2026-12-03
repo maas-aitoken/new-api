@@ -25,8 +25,8 @@
 - **网关负责硬约束与工程兜底（算法无需重复实现）**：
   1. **硬过滤**：自动剔除不在 API Key 白名单、当前分组无启用渠道、未配置有效价格、不满足请求模态/工具硬约束（Capability Gate）、或本请求内已尝试失败的模型。**推给算法的 `candidates[]` 100% 是当下可合法调度的模型。**
   2. **多协议改写**：客户端可能是 `/v1/chat/completions`、`/v1/responses` 或 `/v1/messages`，算法只需返回统一的 `(model, effort_mode, effort)`，网关负责把模型名与推理参数改写进对应协议或映射到后缀变体渠道。
-  3. **0ms 换模重试**：算法首轮返回有序 Top-K `decisions[]` 后，若首选模型上游返回 429 / 5xx / 非本地 400 拒答，网关默认直接在内存顺延第 2、3 个候选，无需再次发起 RPC（也可按策略开启重试重算）。
-  4. **高可用兜底**：算法服务超时、HTTP 非 200、主动弃权（`abstain`）或返回越权模型时，网关自动切至 `fallback_strategy`，不会因实验策略抖动中断线上流量。
+  3. **0ms 换模重试**：算法首轮返回有序 Top-K `decisions[]` 后，若首选模型上游返回 429 / 5xx / 非本地 400 拒答，网关默认直接在内存顺延第 2、3 个候选，无需再次发起请求（也可按策略开启重试重算）。
+  4. **高可用兜底**：算法服务超时、HTTP 非 200、主动弃权（`abstain`）或返回越权模型时，网关自动切至回退策略，不会因实验策略抖动中断线上流量。
 
 ---
 
@@ -167,7 +167,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
    - 若 `candidates[i].preselected_channel_id > 0`（会话亲和已锁渠道、唯一可用渠道、或开启了调度器预览）：直接在 `model.channels` 中找到该 `channel_id`，取其 `cost_multiplier`（`<= 0` 按 `1.0`）与 `capacity_score`。
    - 若 `preselected_channel_id == 0`（多渠道动态分发）：在 `model.channels` 中筛出属于 `candidates[i].allowed_channel_ids` 的渠道，只保留最高 `priority` 那一层的渠道，按 `max(weight, 1)` 做加权平均，得到期望 `cost_multiplier` 与期望 `capacity_score`。
 4. **多轮 KV-Cache 切换成本修正（可选高阶信号）**：
-   - 若 `candidates[i].hot_cache_reachable == true` 且 `turn_signals.matched_prefix_bytes > 0`，说明继续选该模型大概率落在同一渠道的 5 分钟热缓存窗口内：重合比例 `hit_ratio = matched_prefix_bytes / total_prompt_bytes` 部分可按 `cache_read_price_per_mtok` 估价，剩余新增输入按 `input_price_per_mtok` 估价；若切换到其他模型，则全量输入需按新模型全价（或 `cache_write`）冷启动计费。
+   - 若 `candidates[i].hot_cache_reachable == true` 且 `turn_signals.matched_prefix_bytes > 0`，说明继续选该模型时路由拓扑仍会落在上一轮同一渠道且 System/Tools 前缀未破坏。算法可结合 `session_context.last_turn.elapsed_ms`（距上一轮间隔）与 `cached_tokens` 自行评估缓存存活概率：将可复用前缀部分按 `cache_read_price_per_mtok` 折算，剩余新增输入按 `input_price_per_mtok` 估价；若切换到其他模型，则全量输入需按新模型全价（或 `cache_write`）冷启动计费。
 
 ---
 
@@ -302,7 +302,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 #### （1）`experiment`：分流上下文与超时预算
 - `run_mode`：`"live"`（正式流量）或 `"shadow"`（旁路影子对比）。Shadow 请求与正式请求完全同构，但其返回结果不会修改线上路由、也不会写入正式会话账本。
 - `strategy_id` / `experiment_id` / `variant`：当前命中的策略 ID、A/B 实验 ID 及实验桶名称。
-- `timeout_budget_ms`：网关给本次调用分配的硬超时毫秒数。**若算法内部还会调用小模型分类器，务必将内部子请求超时控制在 `timeout_budget_ms - 100ms` 以内**，宁可用本地启发式兜底返回，也不要把整单拖入网关超时。
+- `timeout_budget_ms`：网关给本次调用分配的硬超时毫秒数。**若算法内部还会调用小模型分类器，务必将内部子请求超时控制在 `timeout_budget_ms - 100ms` 以内**，宁可用本地兜底返回，也不要把整单拖入网关超时。
 
 #### （2）`caller`：调用方偏好与协议约束
 - `protocol`：入站协议，取值 `"chat"`（OpenAI Chat Completions）、`"responses"`（OpenAI Responses API）、`"anthropic"`（Claude `/v1/messages`）。
@@ -324,7 +324,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 - `is_tool_result_turn`：最后一条消息是否为纯 `tool_result` / `role: "tool"` 回传（即处于同一用户指令下的工具执行中间步）。
 - `has_signed_thinking_blocks`：历史消息中是否包含带加密签名的 `thinking` / `redacted_thinking` 块（Anthropic 协议常见；网关转换层虽有兼容处理，但保留在同家族模型通常更稳妥）。
 - `system_unchanged` / `tools_unchanged`：相对本会话上一轮，System Prompt 与 Tools 定义是否完全未变（首轮无历史时为 `null`/省略）。
-- `matched_prefix_bytes` / `total_prompt_bytes`：零拷贝分块哈希算出的与上一轮精确匹配的请求前缀字节数及当前总字节数。
+- `matched_prefix_bytes` / `total_prompt_bytes`：分块哈希算出的与上一轮精确匹配的请求前缀字节数及当前总字节数。
 - `estimated_input_tokens_by_family`：网关按五类分词器家族（`claude`、`gpt4o`、`deepseek_v3`、`qwen`、`unknown`）预估的本次输入 token 数。
 
 #### （5）`session_context`：策略隔离的多轮会话账本
@@ -345,14 +345,14 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
   - 思考块：`{"type": "thinking", "text": "...(最长2KB)", "signed": true}`
   - 工具调用：`{"type": "tool_use", "tool_name": "bash", "text": "{...参数预览最长4KB}"}`
   - 工具结果：`{"type": "tool_result", "text": "...结果预览最长8KB"}`
-  - 媒体占位（绝不传原始 base64）：`{"type": "media_ref", "media_kind": "image|audio|video|file", "mime": "image/png", "approx_bytes": 245760}`
+  - 媒体占位（不传原始 base64）：`{"type": "media_ref", "media_kind": "image|audio|video|file", "mime": "image/png", "approx_bytes": 245760}`
 
 #### （7）`candidates`：本次过门控的可行候选集合（核心输入）
 - `model`：基础模型名（不含 `-high` 等档位后缀）。**策略返回的模型必须严格取自本数组。**
 - `allowed_efforts`：该模型在本请求可用渠道上支持的推理档位列表（如 `["low", "medium", "high"]`）；若模型未做能力声明且无后缀变体，可能为空（此时仍支持 `"keep_client"` 或由网关按默认规则处理）。
 - `allows_client_reasoning`：按客户端请求体原样携带的推理参数（如客户端传了 `reasoning_effort: "xhigh"`），该模型是否有渠道能直接服务。**若为 `false`，策略对该模型绝不能返回 `effort_mode: "keep_client"`，只能用 `"set"`（改写为它支持的档位）或 `"strip"`。**
 - `allowed_channel_ids` / `preselected_channel_id` / `affinity_channel_id` / `channel_source`（`"affinity"` | `"scheduler"` | `"expected"`）：用于结合 Catalog 渠道表精确计算倍率与容量。
-- `hot_cache_reachable`：布尔值，网关综合判定**「同模型 + 首跳仍落入上一轮同一渠道 + 距上一轮完成 ≤ 5 分钟 + System/Tools 未变」**后给出的热 KV-Cache 可达标记。
+- `hot_cache_reachable`：布尔值，网关仅基于确定性路由拓扑与前缀不变量判定**「同模型 + 首跳仍落入上一轮同一渠道 + System/Tools 未变」**（不绑死固定过期时间；KV-Cache 随时间的衰减请结合 `session_context.last_turn.elapsed_ms` 自行建模）。
 
 #### （8）`retry_state`：换模重试上下文
 仅当策略注册开启了 `reroute_on_retry: true` 且本请求前序模型上游调用失败时传入（此前已失败的模型网关已从本次 `candidates` 中剔除）：
@@ -448,40 +448,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 
 ---
 
-## 6. 灰度上线演进与离线评估对齐
-
-### 6.1 推荐上线四步走
-
-在管理后台 **「系统设置 → 智能路由 → 灰度与实验」** 无需重启即可热切换：
-
-1. **阶段一：Shadow 旁路暗跑（零线上风险）**
-   - 将新策略配入 `Shadow 策略`。网关对正式请求异步复制一份 `run_mode = "shadow"` 请求发给新策略，不影响任何用户响应，并在选路日志中自动记录新旧策略模型一致率（`agreed_with_live`）与耗时对比。
-2. **阶段二：Allowlist 定向白名单内测**
-   - 配置测试团队的 `user_ids` 或 `token_ids` 定向路由至新策略，同时把稳定老策略设为 `Fallback 兜底策略`。
-3. **阶段三：一致性哈希小流量 A/B 实验**
-   - 开启 A/B 分桶实验（支持 `0.01%` 即 `1 bps` 精度，FNV-1a 一致性哈希）。
-   - **分桶粒度（`unit`）选择建议**：存在多轮 Agent / 工具调用场景时，**务必使用默认 `token`（按 API Key）或 `token_session`（按会话）分桶**，切勿按单次请求随机切流，否则同一会话中途切换策略会导致前缀 KV-Cache 失效与 `session_context` 断裂。
-4. **阶段四：全量切换主策略**
-   - 指标验收通过后将新策略设为默认 `Active 主策略`，原主策略退居 `Fallback 兜底策略`。
-
-### 6.2 实验日志与指标关联方式
-
-所有治理元数据均采用零扩表设计，通过全局唯一的 **`request_id`** 关联三张核心日志表：
-
-- **`auto_route_logs`（选路决策日志）**：
-  - `request_params` 列自动注入检索标签：`"_auto_strategy"`、`"_auto_exp"`、`"_auto_var"`、`"_auto_fallback"`（可在管理后台直接按策略 ID / 实验 ID 筛选）。
-  - `detail` JSON 包含：
-    - `result`：`strategy_id`、`experiment_id`、`variant`、`fallback_from`、`fallback_reason`、`strategy_latency_ms`、`resolved_model`、`effort`
-    - `decisions`：策略返回的过审 Top-K 列表
-    - `attempts`：发生上游报错换模时的完整尝试轨迹（`retry_index`、状态、最终命中模型）
-    - `shadow`：Shadow 策略选出的模型、耗时与 `agreed_with_live`
-    - `strategy_trace`：算法在 `RouteResponse.trace` 返回的原始诊断 JSON
-- **`logs`（消费结算日志）**：关联同一 `request_id` 获取最终计费金额、输入/输出/缓存命中 token 数、端到端耗时。
-- **`relay_attempts`（上游尝试明细表）**：关联同一 `request_id` 获取每次上游调用的 HTTP 状态码、渠道 ID、TTFT、TPS、是否触发内容拒答（`is_refusal`）及实际扣费。
-
----
-
-## 7. 最小可运行参考实现（Python FastAPI）
+## 6. 最小可运行参考实现（Python FastAPI）
 
 以下示例展示一个符合 V2.1 契约的最小无状态算法服务骨架（含后台定时拉取 Catalog、常量时间 Bearer 鉴权、平台真实成本估算与 Top-K 返回）：
 

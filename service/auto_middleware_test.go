@@ -245,13 +245,22 @@ func TestPluggableRemoteStrategySessionKVCacheLedgerAndTopKRetry(t *testing.T) {
 	for _, cand := range secondReq.Candidates {
 		if cand.Model == "model-alpha" {
 			alphaFound = true
-			assert.True(t, cand.HotCacheReachable, "same model + same channel 11 + unchanged prefix within 5m must mark hot cache reachable")
+			assert.True(t, cand.HotCacheReachable, "same model + same channel 11 + unchanged system/tools must mark hot cache reachable")
 		}
 		if cand.Model == "model-beta" {
 			assert.False(t, cand.HotCacheReachable)
 		}
 	}
 	assert.True(t, alphaFound)
+
+	// 验证网关不把 hot_cache_reachable 与固定时间阈值绑死：哪怕间隔 30 分钟，只要拓扑与前缀未变仍为 true；渠道或 system 变了则为 false
+	trueVal, falseVal := true, false
+	longGapCtx := &autorouter.SessionContext{
+		LastTurn: &autorouter.LastTurnLedger{Model: "model-alpha", ChannelID: 11, ElapsedMs: 30 * 60 * 1000},
+	}
+	assert.True(t, isHotCacheReachable("model-alpha", 11, 0, longGapCtx, &trueVal, &trueVal))
+	assert.False(t, isHotCacheReachable("model-alpha", 12, 0, longGapCtx, &trueVal, &trueVal))
+	assert.False(t, isHotCacheReachable("model-alpha", 11, 0, longGapCtx, &falseVal, &trueVal))
 
 	// 模拟 model-alpha 上游 429 失败，触发网关内重试：应直接顺延 Top-2 model-beta-medium，不增加 HTTP 调用次数
 	ExcludeAutoModel(c2, res2.ResolvedModel)
