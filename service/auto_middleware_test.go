@@ -89,10 +89,11 @@ func TestSelectAutoTrafficAssignmentAllowlistAndStableHash(t *testing.T) {
 		{ID: "algo_a", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9001"},
 		{ID: "algo_b", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9002"},
 		{ID: "shadow_x", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9003"},
+		{ID: "shadow_y", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: "http://127.0.0.1:9004"},
 	}
 	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
-		ActiveStrategy: "autorouter_v1",
-		ShadowStrategy: "shadow_x",
+		ActiveStrategy:   "autorouter_v1",
+		ShadowStrategies: []string{"shadow_x", "algo_b", "shadow_y"},
 		Allowlist: []autorouter_setting.AllowlistRule{
 			{TokenIDs: []int{999}, StrategyID: "algo_b", Variant: "dogfood"},
 		},
@@ -112,7 +113,7 @@ func TestSelectAutoTrafficAssignmentAllowlistAndStableHash(t *testing.T) {
 	assert.Equal(t, "algo_b", dogfood.StrategyID)
 	assert.Equal(t, "dogfood", dogfood.Variant)
 	assert.Equal(t, "allowlist", dogfood.AssignmentSource)
-	assert.Equal(t, "shadow_x", dogfood.ShadowStrategyID)
+	assert.Equal(t, []string{"shadow_x", "shadow_y"}, dogfood.ShadowStrategyIDs, "命中的正式策略 algo_b 自动从 Shadow 列表跳过")
 
 	// 同一 token 在不同请求与会话下保持 100% 粘性一致，且 50/50 覆盖两个实验桶
 	seenVariants := map[string]int{}
@@ -285,12 +286,18 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	}))
 	defer rogueSrv.Close()
 
-	var shadowCalled atomic.Int32
-	shadowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		shadowCalled.Add(1)
+	var shadow1Called, shadow2Called atomic.Int32
+	shadowSrv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		shadow1Called.Add(1)
 		_, _ = w.Write([]byte(`{"decisions":[{"model":"safe-builtin","effort_mode":"keep_client"}],"task_type":"code.ops"}`))
 	}))
-	defer shadowSrv.Close()
+	defer shadowSrv1.Close()
+
+	shadowSrv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		shadow2Called.Add(1)
+		_, _ = w.Write([]byte(`{"abstain":true,"abstain_reason":"outside_domain"}`))
+	}))
+	defer shadowSrv2.Close()
 
 	// 稳定兜底服务（例如独立部署的默认 autorouterd）
 	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -311,7 +318,8 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 		{ID: "safe_fallback", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: fallbackSrv.URL, TimeoutMs: 1000},
 		{ID: "rogue_algo", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: rogueSrv.URL, TimeoutMs: 1000},
 		{ID: "slow_algo", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: slowSrv.URL, TimeoutMs: 60},
-		{ID: "shadow_algo", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: shadowSrv.URL, TimeoutMs: 1000},
+		{ID: "shadow_algo_1", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: shadowSrv1.URL, TimeoutMs: 1000},
+		{ID: "shadow_algo_2", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: shadowSrv2.URL, TimeoutMs: 1000},
 	}
 
 	candidates := testAutoCandidates(
@@ -322,8 +330,9 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
 		ActiveStrategy:   "rogue_algo",
 		FallbackStrategy: "safe_fallback",
-		ShadowStrategy:   "shadow_algo",
+		ShadowStrategies: []string{"shadow_algo_1", "shadow_algo_2", "safe_fallback"},
 	}
+	collectLogs := captureAutoRouteLogs(t)
 	c1 := newAutoTestGinContext(t, "/v1/chat/completions", `{"model":"auto","messages":[{"role":"user","content":"hello"}]}`, 1, 201, "default")
 	res1, err := ResolveAutoModel(c1, candidates)
 	require.NoError(t, err)
@@ -331,7 +340,15 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	assert.Equal(t, "safe_fallback", res1.StrategyID)
 	assert.Equal(t, "rogue_algo", res1.FallbackFrom)
 	assert.Equal(t, "invalid_decision", res1.FallbackReason)
-	assert.Eventually(t, func() bool { return shadowCalled.Load() == 1 }, time.Second, 10*time.Millisecond)
+	assert.Eventually(t, func() bool {
+		return shadow1Called.Load() == 1 && shadow2Called.Load() == 1
+	}, time.Second, 10*time.Millisecond)
+	FinishAutoRouteRelay(c1, nil)
+	logs := collectLogs()
+	require.Len(t, logs, 1)
+	assert.Contains(t, logs[0].Detail, `"shadows":[`)
+	assert.Contains(t, logs[0].Detail, `"strategy_id":"shadow_algo_1"`)
+	assert.Contains(t, logs[0].Detail, `"strategy_id":"shadow_algo_2"`)
 
 	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
 		ActiveStrategy:   "slow_algo",

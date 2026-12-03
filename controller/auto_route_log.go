@@ -135,6 +135,7 @@ func stripInternalAutoParams(raw string) string {
 func sanitizeSelfAutoRouteDetail(detail map[string]any) {
 	delete(detail, "strategy_trace")
 	delete(detail, "shadow")
+	delete(detail, "shadows")
 	delete(detail, "decisions")
 	if res, ok := detail["result"].(map[string]any); ok {
 		delete(res, "strategy_id")
@@ -148,7 +149,7 @@ func sanitizeSelfAutoRouteDetail(detail map[string]any) {
 		if fields, ok := trunc["fields"].([]any); ok {
 			kept := slices.DeleteFunc(fields, func(v any) bool {
 				s, _ := v.(string)
-				return s == "strategy_trace" || s == "shadow.strategy_trace" || s == "decisions"
+				return s == "strategy_trace" || s == "shadow.strategy_trace" || s == "shadows.strategy_trace" || s == "decisions"
 			})
 			if len(kept) == 0 {
 				delete(trunc, "fields")

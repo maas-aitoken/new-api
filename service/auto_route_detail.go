@@ -83,14 +83,14 @@ func encodeAutoRouteDetailWithAttempts(result *autorouter.Result, trace *autorou
 	return encodeAutoRouteDetailFull(result, trace, nil, attempts, resolveErr, langfuseTraceURL, nil, nil)
 }
 
-func encodeAutoRouteDetailFull(result *autorouter.Result, trace *autorouter.Trace, decisions []autorouter.DecisionItem, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) string {
+func encodeAutoRouteDetailFull(result *autorouter.Result, trace *autorouter.Trace, decisions []autorouter.DecisionItem, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadows []AutoShadowSummary) string {
 	detail := autoRouteDetail{
 		Result:           result,
 		Trace:            trace,
 		Decisions:        decisions,
 		Attempts:         attempts,
 		StrategyTrace:    strategyTrace,
-		Shadow:           shadow,
+		Shadows:          shadows,
 		LangfuseTraceURL: langfuseTraceURL,
 	}
 	if resolveErr != nil {
@@ -114,6 +114,16 @@ func encodeAutoRouteDetailFull(result *autorouter.Result, trace *autorouter.Trac
 	if working.Shadow != nil && len(working.Shadow.StrategyTrace) > 0 {
 		working.Shadow.StrategyTrace = nil
 		working.Truncated.markField("shadow.strategy_trace")
+	}
+	strippedShadowTrace := false
+	for i := range working.Shadows {
+		if len(working.Shadows[i].StrategyTrace) > 0 {
+			working.Shadows[i].StrategyTrace = nil
+			strippedShadowTrace = true
+		}
+	}
+	if strippedShadowTrace {
+		working.Truncated.markField("shadows.strategy_trace")
 	}
 	var fullBand []autorouter.Candidate
 	if working.Result != nil && working.Result.Pick != nil {
@@ -237,6 +247,16 @@ func cloneAutoRouteDetail(detail autoRouteDetail) autoRouteDetail {
 			sh.StrategyTrace = append(json.RawMessage(nil), detail.Shadow.StrategyTrace...)
 		}
 		clone.Shadow = &sh
+	}
+	if len(detail.Shadows) > 0 {
+		clonedShadows := make([]AutoShadowSummary, len(detail.Shadows))
+		for i, item := range detail.Shadows {
+			clonedShadows[i] = item
+			if len(item.StrategyTrace) > 0 {
+				clonedShadows[i].StrategyTrace = append(json.RawMessage(nil), item.StrategyTrace...)
+			}
+		}
+		clone.Shadows = clonedShadows
 	}
 	return clone
 }

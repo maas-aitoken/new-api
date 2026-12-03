@@ -110,7 +110,7 @@ func TestAutoRouteLogSelfStripsInternalGovernanceAndBlocksProbe(t *testing.T) {
 		Model:         "gpt-5",
 		Effort:        "high",
 		Preference:    "balanced",
-		Detail:        `{"result":{"model":"gpt-5","effort":"high","resolved_model":"gpt-5-high","source":"remote","strategy_id":"autorouter_v1","experiment_id":"exp_q4","variant":"treatment","fallback_from":"algo_b","fallback_reason":"strategy_timeout","strategy_latency_ms":18},"decisions":[{"model":"gpt-5","effort_mode":"set","effort":"high"}],"strategy_trace":{"secret_score":0.99},"shadow":{"strategy_id":"shadow_x","model":"claude-sonnet","agreed_with_live":false,"latency_ms":12}}`,
+		Detail:        `{"result":{"model":"gpt-5","effort":"high","resolved_model":"gpt-5-high","source":"remote","strategy_id":"autorouter_v1","experiment_id":"exp_q4","variant":"treatment","fallback_from":"algo_b","fallback_reason":"strategy_timeout","strategy_latency_ms":18},"decisions":[{"model":"gpt-5","effort_mode":"set","effort":"high"}],"strategy_trace":{"secret_score":0.99},"shadows":[{"strategy_id":"shadow_x","model":"claude-sonnet","agreed_with_live":false,"latency_ms":12},{"strategy_id":"shadow_y","abstained":true,"agreed_with_live":false,"latency_ms":8}]}`,
 	}
 	require.NoError(t, db.Create(row).Error)
 
@@ -158,7 +158,7 @@ func TestAutoRouteLogSelfStripsInternalGovernanceAndBlocksProbe(t *testing.T) {
 	engine.ServeHTTP(selfDetailRec, httptest.NewRequest(http.MethodGet, "/api/auto-route-logs/self/req-gray-1", nil))
 	require.Equal(t, http.StatusOK, selfDetailRec.Code)
 	bodyStr := selfDetailRec.Body.String()
-	for _, hidden := range []string{"autorouter_v1", "exp_q4", "treatment", "algo_b", "strategy_trace", "secret_score", "shadow_x", `"decisions"`} {
+	for _, hidden := range []string{"autorouter_v1", "exp_q4", "treatment", "algo_b", "strategy_trace", "secret_score", "shadow_x", "shadow_y", `"shadows"`, `"decisions"`} {
 		assert.NotContains(t, bodyStr, hidden)
 	}
 	assert.Contains(t, bodyStr, `"resolved_model":"gpt-5-high"`)

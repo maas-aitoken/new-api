@@ -58,36 +58,73 @@ type autoRouteTracker struct {
 	langfuseTraceURL string
 	strategyTrace    json.RawMessage
 	shadowMu         sync.Mutex
-	shadow           *AutoShadowSummary
+	shadowOrder      []string
+	shadows          []AutoShadowSummary
 	attempts         []AutoRouteAttempt
 	finalResult      *autorouter.Result
 	finalErr         error
 	recorded         bool
 }
 
-func (t *autoRouteTracker) setShadowSummary(summary *AutoShadowSummary) {
-	if t == nil || summary == nil {
+func (t *autoRouteTracker) setShadowOrder(order []string) {
+	if t == nil || len(order) == 0 {
 		return
 	}
 	t.shadowMu.Lock()
-	t.shadow = summary
+	t.shadowOrder = slices.Clone(order)
 	t.shadowMu.Unlock()
 }
 
-func (t *autoRouteTracker) getShadowSummary() *AutoShadowSummary {
+func (t *autoRouteTracker) addShadowSummary(summary *AutoShadowSummary) {
+	if t == nil || summary == nil {
+		return
+	}
+	copied := *summary
+	if len(summary.StrategyTrace) > 0 {
+		copied.StrategyTrace = append(json.RawMessage(nil), summary.StrategyTrace...)
+	}
+	t.shadowMu.Lock()
+	t.shadows = append(t.shadows, copied)
+	t.shadowMu.Unlock()
+}
+
+func (t *autoRouteTracker) getShadowSummaries() []AutoShadowSummary {
 	if t == nil {
 		return nil
 	}
 	t.shadowMu.Lock()
 	defer t.shadowMu.Unlock()
-	if t.shadow == nil {
+	if len(t.shadows) == 0 {
 		return nil
 	}
-	copied := *t.shadow
-	if len(t.shadow.StrategyTrace) > 0 {
-		copied.StrategyTrace = append(json.RawMessage(nil), t.shadow.StrategyTrace...)
+	out := make([]AutoShadowSummary, len(t.shadows))
+	for i, item := range t.shadows {
+		out[i] = item
+		if len(item.StrategyTrace) > 0 {
+			out[i].StrategyTrace = append(json.RawMessage(nil), item.StrategyTrace...)
+		}
 	}
-	return &copied
+	if len(t.shadowOrder) > 0 {
+		orderIdx := make(map[string]int, len(t.shadowOrder))
+		for idx, id := range t.shadowOrder {
+			orderIdx[id] = idx
+		}
+		slices.SortStableFunc(out, func(a, b AutoShadowSummary) int {
+			ia, oka := orderIdx[a.StrategyID]
+			ib, okb := orderIdx[b.StrategyID]
+			if oka && okb {
+				return ia - ib
+			}
+			if oka {
+				return -1
+			}
+			if okb {
+				return 1
+			}
+			return 0
+		})
+	}
+	return out
 }
 
 // autoRouteDetail 是选路日志里完整的选路过程。Result 与消费日志 admin_info.auto_router
@@ -99,6 +136,7 @@ type autoRouteDetail struct {
 	Attempts         []AutoRouteAttempt        `json:"attempts,omitempty"`
 	StrategyTrace    json.RawMessage           `json:"strategy_trace,omitempty"`
 	Shadow           *AutoShadowSummary        `json:"shadow,omitempty"`
+	Shadows          []AutoShadowSummary       `json:"shadows,omitempty"`
 	Error            string                    `json:"error,omitempty"`
 	Truncated        *autoRouteTruncation      `json:"truncated,omitempty"`
 	LangfuseTraceURL string                    `json:"langfuse_trace_url,omitempty"`
@@ -307,8 +345,8 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 	}
 	succeeded := tracker.finalResult != nil
 	retried := len(tracker.attempts) > 1
-	shadow := tracker.getShadowSummary()
-	hasPluggableEvent := shadow != nil || tracker.initialResult.FallbackFrom != "" || tracker.initialResult.ExperimentID != ""
+	shadows := tracker.getShadowSummaries()
+	hasPluggableEvent := len(shadows) > 0 || tracker.initialResult.FallbackFrom != "" || tracker.initialResult.ExperimentID != ""
 	if !shouldRecordAutoRoute(judgment, !succeeded, retried || hasPluggableEvent) {
 		return
 	}
@@ -330,7 +368,7 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 		// 没有重试且请求成功时，顶层 result 已完整表达这次选路，不再附带 attempts。
 		attempts = nil
 	}
-	entry := buildAutoRouteLogWithExtras(c, &resultForLog, tracker.initialTrace, tracker.decisions, attempts, resolveErr, tracker.langfuseTraceURL, tracker.strategyTrace, shadow)
+	entry := buildAutoRouteLogWithExtras(c, &resultForLog, tracker.initialTrace, tracker.decisions, attempts, resolveErr, tracker.langfuseTraceURL, tracker.strategyTrace, shadows)
 	entry.RequestParams = tracker.requestParams
 	writer.enqueue(entry)
 }
@@ -384,7 +422,7 @@ func buildAutoRouteLog(c *gin.Context, result *autorouter.Result, trace *autorou
 	return buildAutoRouteLogWithExtras(c, result, trace, nil, attempts, resolveErr, langfuseTraceURL, nil, nil)
 }
 
-func buildAutoRouteLogWithExtras(c *gin.Context, result *autorouter.Result, trace *autorouter.Trace, decisions []autorouter.DecisionItem, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadow *AutoShadowSummary) *model.AutoRouteLog {
+func buildAutoRouteLogWithExtras(c *gin.Context, result *autorouter.Result, trace *autorouter.Trace, decisions []autorouter.DecisionItem, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadows []AutoShadowSummary) *model.AutoRouteLog {
 	judgment := ""
 	if trace != nil {
 		judgment = trace.Judgment
@@ -399,7 +437,7 @@ func buildAutoRouteLogWithExtras(c *gin.Context, result *autorouter.Result, trac
 		Judgment:   judgment,
 		Source:     truncateStr(result.Source, 16),
 		Preference: truncateStr(result.Preference, 16),
-		Detail:     encodeAutoRouteDetailFull(result, trace, decisions, attempts, resolveErr, langfuseTraceURL, strategyTrace, shadow),
+		Detail:     encodeAutoRouteDetailFull(result, trace, decisions, attempts, resolveErr, langfuseTraceURL, strategyTrace, shadows),
 	}
 	if result.Decision != nil && result.Decision.TaskType != "" {
 		entry.TaskType = truncateStr(result.Decision.TaskType, 64)

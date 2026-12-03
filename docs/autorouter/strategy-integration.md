@@ -448,7 +448,35 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 
 ---
 
-## 6. 最小可运行参考实现（Python FastAPI）
+## 6. 灰度上线演进与实验评估对齐
+
+### 6.1 推荐上线四步走
+
+在管理后台 **「系统设置 → 智能路由 → 灰度与实验」** 无需重启即可热切换：
+
+1. **阶段一：Shadow 旁路暗跑（支持最多 4 个策略同单并行对比，零线上风险）**
+   - 将一个或多个新策略选入 `旁路暗跑策略（shadow_strategies）`。网关对正式请求异步并行复制 `run_mode = "shadow"` 请求发给各旁路策略（自动跳过与当前命中正式策略相同的 ID），绝不阻塞线上响应，并在选路日志 `detail.shadows[]` 中汇总各策略选模结果、耗时与线上一致率（`agreed_with_live`）。
+2. **阶段二：Allowlist 定向白名单内测**
+   - 配置测试团队的 `user_ids` 或 `token_ids` 定向路由至新策略，同时把稳定基线策略设为 `Fallback 兜底策略`。
+3. **阶段三：一致性哈希小流量 A/B 实验**
+   - 开启 A/B 分桶实验（支持 `0.01%` 即 `1 bps` 精度，FNV-1a 一致性哈希）。
+   - **分桶粒度（`unit`）选择建议**：多轮 Agent / 工具调用场景下，**务必使用默认 `token`（按 API Key）或 `token_session`（按会话）分桶**，避免同一会话中途切换策略破坏前缀缓存与 `session_context` 连续性。
+4. **阶段四：全量切换主策略**
+   - 指标验收通过后将新策略设为默认 `Active 主策略`，原主策略退居 `Fallback 兜底策略`。
+
+### 6.2 实验日志关联口径
+
+通过全局唯一的 **`request_id`** 关联三张核心日志表：
+
+- **`auto_route_logs`（选路决策日志）**：
+  - `request_params` 自动注入检索标签：`"_auto_strategy"`、`"_auto_exp"`、`"_auto_var"`、`"_auto_fallback"`。
+  - `detail` JSON 包含 `result`、`decisions`（Top-K 候选）、`attempts`（上游报错换模轨迹）、`shadows`（多策略旁路对比数组）与 `strategy_trace`。
+- **`logs`（消费结算日志）**：关联同一 `request_id` 获取最终计费金额、输入/输出/缓存命中 token 数与端到端总耗时。
+- **`relay_attempts`（上游尝试明细表）**：关联同一 `request_id` 获取每次上游调用的 HTTP 状态码、渠道 ID、TTFT、TPS、拒答标记与实际扣费。
+
+---
+
+## 7. 最小可运行参考实现（Python FastAPI）
 
 以下示例展示一个符合 V2.1 契约的最小无状态算法服务骨架（含后台定时拉取 Catalog、常量时间 Bearer 鉴权、平台真实成本估算与 Top-K 返回）：
 

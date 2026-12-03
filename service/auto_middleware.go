@@ -71,12 +71,12 @@ func setAutoAppliedEffort(c *gin.Context, action autorouter.EffortAction, effort
 
 // AutoTrafficAssignment 是分流器为单个请求决定的主策略、实验分桶与旁路暗跑目标。
 type AutoTrafficAssignment struct {
-	StrategyID       string
-	ExperimentID     string
-	Variant          string
-	AssignmentSource string // "default" | "allowlist" | "experiment"
-	FallbackID       string
-	ShadowStrategyID string
+	StrategyID        string
+	ExperimentID      string
+	Variant           string
+	AssignmentSource  string // "default" | "allowlist" | "experiment"
+	FallbackID        string
+	ShadowStrategyIDs []string
 }
 
 // SelectAutoTrafficAssignment 按「定向白名单 → 万分位一致性哈希实验桶 → 默认主策略」顺序选出策略。
@@ -128,9 +128,12 @@ func SelectAutoTrafficAssignment(setting *autorouter_setting.AutoRouterSetting, 
 		}
 	}
 
-	if shadowID := strings.TrimSpace(policy.ShadowStrategy); shadowID != "" && shadowID != assign.StrategyID {
+	for _, shadowID := range policy.EffectiveShadowStrategies() {
+		if shadowID == assign.StrategyID {
+			continue
+		}
 		if _, exists := setting.LookupStrategy(shadowID); exists {
-			assign.ShadowStrategyID = shadowID
+			assign.ShadowStrategyIDs = append(assign.ShadowStrategyIDs, shadowID)
 		}
 	}
 	return assign
@@ -298,9 +301,15 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 		return result, err
 	}
 
-	var shadowSnapshot *autorouter.RouteRequest
-	if assign.ShadowStrategyID != "" {
-		shadowSnapshot = sess.buildRouteRequest(c, setting, assign.ShadowStrategyID, autorouter.RunModeShadow, candidates, nil, nil)
+	type shadowTarget struct {
+		id  string
+		req *autorouter.RouteRequest
+	}
+	var shadowSnapshots []shadowTarget
+	for _, shadowID := range assign.ShadowStrategyIDs {
+		if snap := sess.buildRouteRequest(c, setting, shadowID, autorouter.RunModeShadow, candidates, nil, nil); snap != nil {
+			shadowSnapshots = append(shadowSnapshots, shadowTarget{id: shadowID, req: snap})
+		}
 	}
 
 	started := time.Now()
@@ -334,8 +343,15 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 				fbLatency := time.Since(fbStart).Milliseconds()
 				if fbValid, _ := sess.validateDecisions(fbResp, fbErr, fbReq.Candidates, candidates); len(fbValid) > 0 {
 					res, err := sess.finalizeRemotePick(c, fbReq, fbResp, fbValid, fbLatency, candidates, "")
-					if err == nil && shadowSnapshot != nil {
-						launchShadowStrategy(c, setting, assign.ShadowStrategyID, shadowSnapshot, res.Model)
+					if err == nil {
+						if tracker := getAutoRouteTracker(c); tracker != nil {
+							tracker.setShadowOrder(assign.ShadowStrategyIDs)
+						}
+						for _, sh := range shadowSnapshots {
+							if sh.id != fallbackCfg.ID {
+								launchShadowStrategy(c, setting, sh.id, sh.req, res.Model)
+							}
+						}
 					}
 					return res, err
 				}
@@ -367,8 +383,13 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 	if tracker := getAutoRouteTracker(c); tracker != nil && langfuseURL != "" {
 		tracker.langfuseTraceURL = langfuseURL
 	}
-	if err == nil && shadowSnapshot != nil {
-		launchShadowStrategy(c, setting, assign.ShadowStrategyID, shadowSnapshot, result.Model)
+	if err == nil {
+		if tracker := getAutoRouteTracker(c); tracker != nil {
+			tracker.setShadowOrder(assign.ShadowStrategyIDs)
+		}
+		for _, sh := range shadowSnapshots {
+			launchShadowStrategy(c, setting, sh.id, sh.req, result.Model)
+		}
 	}
 	return result, err
 }
@@ -1097,7 +1118,7 @@ func launchShadowStrategy(
 			}
 		}
 		if tracker != nil {
-			tracker.setShadowSummary(summary)
+			tracker.addShadowSummary(summary)
 		}
 	}()
 }

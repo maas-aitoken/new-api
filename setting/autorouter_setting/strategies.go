@@ -19,6 +19,7 @@ const (
 	MinRemoteStrategyTimeoutMs     = 50
 	MaxRemoteStrategyTimeoutMs     = 30000
 	MaxMessageWindowCount          = 200
+	MaxShadowStrategies            = 4
 )
 
 // 分流一致性哈希的粘性粒度。
@@ -95,11 +96,31 @@ type TrafficPolicy struct {
 	// 空值或 "none" 表示禁用自动兜底直接报错。
 	FallbackStrategy string            `json:"fallback_strategy,omitempty"`
 	ShadowStrategy   string            `json:"shadow_strategy,omitempty"`
+	ShadowStrategies []string          `json:"shadow_strategies,omitempty"`
 	Allowlist        []AllowlistRule   `json:"allowlist,omitempty"`
 	Experiment       *ExperimentConfig `json:"experiment,omitempty"`
 }
 
 const FallbackDisabled = "none"
+
+// EffectiveShadowStrategies 合并并去重配置的旁路暗跑策略列表（向后兼容旧单值 shadow_strategy）。
+func (p TrafficPolicy) EffectiveShadowStrategies() []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == FallbackDisabled || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, item := range p.ShadowStrategies {
+		add(item)
+	}
+	add(p.ShadowStrategy)
+	return out
+}
 
 // EffectiveActiveStrategy 返回当前默认生效的主策略 ID；若未显式填写但已注册策略则默认取首条策略。
 func (s *AutoRouterSetting) EffectiveActiveStrategy() string {
@@ -282,6 +303,20 @@ func validateTrafficPolicyOption(raw string) error {
 	}
 	if err := checkStrategyID(policy.ShadowStrategy, false); err != nil {
 		return err
+	}
+	seenShadows := map[string]bool{}
+	for _, rawID := range policy.ShadowStrategies {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seenShadows[id] {
+			return common.NewMessage("Shadow strategies must not contain empty or duplicate ids")
+		}
+		if err := checkStrategyID(id, false); err != nil {
+			return err
+		}
+		seenShadows[id] = true
+	}
+	if len(policy.EffectiveShadowStrategies()) > MaxShadowStrategies {
+		return common.NewMessage("At most {{max}} shadow strategies can be enabled at once", map[string]any{"max": MaxShadowStrategies})
 	}
 	for _, rule := range policy.Allowlist {
 		if strings.TrimSpace(rule.StrategyID) == "" || rule.StrategyID == FallbackDisabled {
