@@ -385,46 +385,6 @@ func TestSelfUsageAnalyticsFiltersByToken(t *testing.T) {
 	assert.Equal(t, int64(9), summary("&token_id=-1").RequestCount)
 }
 
-func TestGetSelfMinuteUsage(t *testing.T) {
-	setupUsageAnalyticsControllerTestDB(t)
-	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
-		{UserId: 1, Username: "alice", TokenId: 5, ModelName: "gpt-a", Type: model.LogTypeConsume, CreatedAt: 125, Quota: 7, PromptTokens: 10, CompletionTokens: 5},
-		{UserId: 1, Username: "alice", TokenId: 6, ModelName: "gpt-a", Type: model.LogTypeConsume, CreatedAt: 130, Quota: 3, PromptTokens: 1, CompletionTokens: 1},
-		{UserId: 2, Username: "bob", TokenId: 5, ModelName: "gpt-a", Type: model.LogTypeConsume, CreatedAt: 130, Quota: 999, PromptTokens: 99},
-	}).Error)
-
-	type minuteResponse struct {
-		Success bool             `json:"success"`
-		Message string           `json:"message"`
-		Data    []map[string]any `json:"data"`
-	}
-	const base = "/api/data/self/minutely?start_timestamp=100&end_timestamp=1000"
-
-	all := serveUsageAnalytics[minuteResponse](t, GetSelfMinuteUsage, 1, base)
-	require.True(t, all.Success, all.Message)
-	require.Len(t, all.Data, 1)
-	assert.Equal(t, float64(120), all.Data[0]["created_at"])
-	assert.Equal(t, float64(2), all.Data[0]["count"])
-	assert.Equal(t, float64(10), all.Data[0]["quota"])
-	assert.Equal(t, float64(17), all.Data[0]["token_used"])
-
-	key := serveUsageAnalytics[minuteResponse](t, GetSelfMinuteUsage, 1, base+"&token_id=5")
-	require.Len(t, key.Data, 1)
-	assert.Equal(t, float64(7), key.Data[0]["quota"])
-
-	empty := serveUsageAnalytics[minuteResponse](t, GetSelfMinuteUsage, 1, base+"&model=other")
-	assert.True(t, empty.Success)
-	assert.NotNil(t, empty.Data)
-	assert.Empty(t, empty.Data)
-
-	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 0, base).Success)
-	// Longer than two days, a malformed range and other platforms are refused.
-	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 1,
-		"/api/data/self/minutely?start_timestamp=1&end_timestamp=300000").Success)
-	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 1, "/api/data/self/minutely?start_timestamp=1").Success)
-	assert.False(t, serveUsageAnalytics[apiStatusResponse](t, GetSelfMinuteUsage, 1, base+"&platform=other").Success)
-}
-
 func TestExternalPeakTPMRejectsPersonalViews(t *testing.T) {
 	setupUsageAnalyticsControllerTestDB(t)
 	for _, test := range []struct {
@@ -453,7 +413,7 @@ func TestSelfUsageRejectsIselfWithToken(t *testing.T) {
 		handler gin.HandlerFunc
 	}{
 		{"analytics", "/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary", GetSelfUsageAnalytics},
-		{"minutely", "/api/data/self/minutely?start_timestamp=1&end_timestamp=7200", GetSelfMinuteUsage},
+		{"hourly chart", "/api/data/self?start_timestamp=1&end_timestamp=7200", GetUserQuotaDates},
 		{"peak", "/api/data/peak-tpm/self?start_timestamp=1&end_timestamp=7200", GetSelfPeakTPM},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -477,4 +437,21 @@ func TestSelfUsageAnalyticsIselfOnlyKeepsIselfUsage(t *testing.T) {
 	require.NotNil(t, payload.Data.Summary)
 	assert.Zero(t, payload.Data.Summary.RequestCount)
 	assert.Zero(t, payload.Data.Summary.Quota)
+}
+
+// The console offers the key and iSelf filters only when the scope says this new-api applies them.
+func TestUsageDataScopeFlagsTheSelfFilters(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	type scopeResponse struct {
+		Success bool `json:"success"`
+		Data    struct {
+			SelfFilters *bool `json:"self_filters"`
+		} `json:"data"`
+	}
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+		scope := serveUsageAnalyticsAs[scopeResponse](t, GetUsageDataScope, 1, role, "/api/data/scope")
+		require.True(t, scope.Success)
+		require.NotNil(t, scope.Data.SelfFilters)
+		assert.True(t, *scope.Data.SelfFilters)
+	}
 }

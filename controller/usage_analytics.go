@@ -236,6 +236,8 @@ func GetUsageDataScope(c *gin.Context) {
 		"user_count":            len(scope.UserIDs),
 		"default_business_unit": scope.DefaultBusinessUnit,
 		"default_department":    scope.DefaultDepartment,
+		// The own-usage endpoints narrow by token_id and iself; an older new-api has no such flag.
+		"self_filters": true,
 	})
 }
 
@@ -358,43 +360,6 @@ func GetSelfPeakTPM(c *gin.Context) {
 		return
 	}
 	points, err := model.GetPeakTPM(model.PeakTPMParams{
-		Start:     start,
-		End:       end,
-		ModelName: c.Query("model"),
-		UserID:    userID,
-		TokenID:   usageTokenIDFromQuery(c),
-		Iself:     iself,
-	})
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	common.ApiSuccess(c, points)
-}
-
-// selfMinuteUsageMaxDays bounds the log scan behind the minute-level chart.
-const selfMinuteUsageMaxDays = 2
-
-// GetSelfMinuteUsage returns the caller's usage per minute and model, for ranges the hourly data cannot show.
-func GetSelfMinuteUsage(c *gin.Context) {
-	userID := c.GetInt("id")
-	if userID <= 0 {
-		common.ApiErrorMsg(c, "invalid user")
-		return
-	}
-	start, end, ok := parseUsageAnalyticsRange(c, selfMinuteUsageMaxDays)
-	if !ok {
-		return
-	}
-	if usagePlatformFromQuery(c) != "local" {
-		common.ApiErrorMsg(c, "minute usage is only available for the local platform")
-		return
-	}
-	iself, ok := usageIselfFromQuery(c)
-	if !ok {
-		return
-	}
-	points, err := model.GetMinuteUsage(model.MinuteUsageParams{
 		Start:     start,
 		End:       end,
 		ModelName: c.Query("model"),
