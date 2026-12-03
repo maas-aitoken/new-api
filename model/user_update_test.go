@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"testing"
@@ -42,6 +43,48 @@ func createUserBindTestUser(t *testing.T) User {
 	}
 	require.NoError(t, DB.Create(&user).Error)
 	return user
+}
+
+func TestDisableStaleSsoUsersUsesPresenceAndOnlyUpdatesUserStatus(t *testing.T) {
+	setupUserUpdateTestState(t)
+	ctx := context.Background()
+	const firstSeen int64 = 20000
+	const graceSeconds = int64(24 * time.Hour / time.Second)
+	users := []User{
+		{Username: "missing", AffCode: "sso-missing", HoidcId: "53193"},
+		{Username: "present", AffCode: "sso-present", HoidcId: "53194"},
+		{Username: "legacy", AffCode: "sso-legacy", HoidcId: "0"},
+	}
+	require.NoError(t, DB.Create(&users).Error)
+	token := Token{UserId: users[0].Id, Key: "sso-missing-active", Status: common.TokenStatusEnabled}
+	require.NoError(t, DB.Create(&token).Error)
+	seen := map[string]struct{}{"53194": {}}
+	require.NoError(t, UpdateSsoUserPresence(ctx, seen, firstSeen))
+	require.NoError(t, DB.Model(&users[0]).Update("request_count", 1).Error)
+
+	disabled, err := DisableStaleSsoUsers(ctx, firstSeen)
+	require.NoError(t, err)
+	require.Zero(t, disabled)
+
+	observedAt := firstSeen + graceSeconds + 1
+	require.NoError(t, UpdateSsoUserPresence(ctx, seen, observedAt))
+	disabled, err = DisableStaleSsoUsers(ctx, observedAt-graceSeconds)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, disabled)
+	for i := range users {
+		require.NoError(t, DB.First(&users[i], users[i].Id).Error)
+	}
+	assert.Equal(t, common.UserStatusResigned, users[0].Status)
+	assert.EqualValues(t, 1, users[0].AuthVersion)
+	assert.Equal(t, common.UserStatusEnabled, users[1].Status)
+	assert.Equal(t, observedAt, users[1].SsoUpdatedAt)
+	assert.Equal(t, common.UserStatusEnabled, users[2].Status)
+	require.NoError(t, DB.First(&token, token.Id).Error)
+	assert.Equal(t, common.TokenStatusEnabled, token.Status)
+
+	disabled, err = DisableStaleSsoUsers(ctx, observedAt-graceSeconds)
+	require.NoError(t, err)
+	assert.Zero(t, disabled)
 }
 
 func TestUserUpdateDoesNotOverwriteConcurrentAccountingOrTokenChanges(t *testing.T) {

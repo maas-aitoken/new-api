@@ -123,11 +123,12 @@ const (
 	MsgResourcePoolAlertHeader       = "resource_pool.alert_header"
 	MsgResourcePoolAlertExceeded     = "resource_pool.alert_exceeded"
 	MsgResourcePoolAlertRecovered    = "resource_pool.alert_recovered"
-	MsgResourcePoolAlertTargetSource = "resource_pool.alert_target_source"
 	MsgResourcePoolAlertTargetGroup  = "resource_pool.alert_target_group"
-	MsgResourcePoolAlertTargetPool   = "resource_pool.alert_target_pool"
 	MsgResourcePoolAlertTargetWindow = "resource_pool.alert_target_window"
-	MsgResourcePoolAlertTest         = "resource_pool.alert_test"
+	// Claude channel groups are judged by remaining credits.
+	MsgResourcePoolAlertRemainingExceeded  = "resource_pool.alert_remaining_exceeded"
+	MsgResourcePoolAlertRemainingRecovered = "resource_pool.alert_remaining_recovered"
+	MsgResourcePoolAlertTest               = "resource_pool.alert_test"
 )
 
 // Channel quota usage notices sent to the WeCom group bot, in

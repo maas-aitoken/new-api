@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync/atomic"
 	"time"
 
@@ -44,7 +45,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 			return PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
 		}
 	}
-	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
+	// auto 重试总是换一个模型，会话严格绑定的是上一个模型的渠道，不能拦住换模型。
+	autoRouted := c != nil && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted)
+	if !autoRouted && ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource
 		if source == "" {
 			source = "session_rule"
@@ -72,6 +75,11 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		}
 	}
 	code := err.StatusCode
+	// 上游以 400 拒绝 auto 选中的模型时，常是这个模型或其上游不支持请求里的某个内容
+	// （例如不支持某个工具参数），换一个模型可能就能处理；本地拒绝已在上面按不可重试停下。
+	if autoRouted && code == http.StatusBadRequest && err.GetErrorType() != types.ErrorTypeNewAPIError {
+		return PolicyDecision{Action: "retry", Reason: "auto_model_rejected", Source: "system"}
+	}
 	if code >= 200 && code < 300 {
 		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
 	}

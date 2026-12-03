@@ -36,7 +36,7 @@ const (
 	// 两天没有流量的池重新开始计数也不影响学到的比例。
 	totalsKeyTTL = 48 * time.Hour
 	// redisTimeout 很短：Redis 慢了不拖累请求。
-	redisTimeout = 50 * time.Millisecond
+	redisTimeout = 200 * time.Millisecond
 	// snapshotTimeout 给管理页的批量读取用，一次可能读上百个池。
 	snapshotTimeout = 2 * time.Second
 )

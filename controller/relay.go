@@ -144,6 +144,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 		}
 	}()
+	defer func() {
+		service.FinishAutoRouteRelay(c, newAPIError)
+	}()
 
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
 	if err != nil {
@@ -360,9 +363,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			ModelPrice:      priceData.ModelPrice,
 			UsePrice:        priceData.UsePrice,
 		})
-		autoRoute := service.GetAutoRouterResult(c)
-		autoModel := ""
-		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && autoRoute != nil {
+		// The auto router's success rate counts every attempt on a ranked model,
+		// whether auto chose it or the client named it.
+		autoModel := service.AutoRankedModel(relayInfo.OriginModelName)
+		if autoRoute := service.GetAutoRouterResult(c); common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && autoRoute != nil {
 			autoModel = autoRoute.Route.Model
 		}
 
@@ -444,6 +448,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			service.RecordAutoRouteAttemptOutcome(c, nil)
 			if retryParam.GetRetry() > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
@@ -471,6 +476,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 
 		retryTimes := common.RetryTimes - retryParam.GetRetry()

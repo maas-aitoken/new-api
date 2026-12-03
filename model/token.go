@@ -763,23 +763,37 @@ func TokenRoleFor(token *Token, userId int) string {
 	}
 }
 
-func (token *Token) GetModelChannelMap() map[string]int {
+func (token *Token) GetModelChannelMap() map[string][]int {
 	if token.ModelChannels == "" {
 		return nil
 	}
-	m := make(map[string]int)
+	m := make(map[string][]int)
 	if err := common.UnmarshalJsonStr(token.ModelChannels, &m); err != nil {
+		return nil
+	}
+	for name, ids := range m {
+		if len(ids) == 0 {
+			delete(m, name)
+		}
+	}
+	if len(m) == 0 {
 		return nil
 	}
 	return m
 }
 
-func (token *Token) SetModelChannelMap(m map[string]int) error {
-	if len(m) == 0 {
+func (token *Token) SetModelChannelMap(m map[string][]int) error {
+	clean := make(map[string][]int, len(m))
+	for name, ids := range m {
+		if len(ids) > 0 {
+			clean[name] = ids
+		}
+	}
+	if len(clean) == 0 {
 		token.ModelChannels = ""
 		return nil
 	}
-	b, err := common.Marshal(m)
+	b, err := common.Marshal(clean)
 	if err != nil {
 		return err
 	}
