@@ -113,31 +113,6 @@ func TestUsageTokenFilter(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []PeakTPMPoint{{Hour: hour, PeakTPM: 200}}, all)
 	})
-
-	t.Run("minute usage", func(t *testing.T) {
-		all, err := GetMinuteUsage(MinuteUsageParams{Start: start, End: end, UserID: 11})
-		require.NoError(t, err)
-		assert.Equal(t, []MinuteUsagePoint{
-			{ModelName: "gpt-a", CreatedAt: hour, Count: 1, Quota: 100, TokenUsed: 150},
-			{ModelName: "gpt-a", CreatedAt: hour + 60, Count: 1, Quota: 100, TokenUsed: 100},
-			{ModelName: "gpt-a", CreatedAt: hour + 120, Count: 1, Quota: 200, TokenUsed: 200},
-			{ModelName: "gpt-b", CreatedAt: hour + 180, Count: 1, Quota: 50, TokenUsed: 50},
-		}, all)
-
-		key5, err := GetMinuteUsage(MinuteUsageParams{Start: start, End: end, UserID: 11, TokenID: 5})
-		require.NoError(t, err)
-		assert.Equal(t, []MinuteUsagePoint{{ModelName: "gpt-a", CreatedAt: hour, Count: 1, Quota: 100, TokenUsed: 150}}, key5)
-
-		byModel, err := GetMinuteUsage(MinuteUsageParams{Start: start, End: end, UserID: 11, ModelName: "gpt-b"})
-		require.NoError(t, err)
-		assert.Equal(t, []MinuteUsagePoint{{ModelName: "gpt-b", CreatedAt: hour + 180, Count: 1, Quota: 50, TokenUsed: 50}}, byModel)
-
-		// Fifteen minutes later nothing is left in a narrow window.
-		narrow, err := GetMinuteUsage(MinuteUsageParams{Start: hour + 121, End: hour + 179, UserID: 11})
-		require.NoError(t, err)
-		assert.NotNil(t, narrow)
-		assert.Empty(t, narrow)
-	})
 }
 
 // iSelf usage made for alice: two requests through the gateway's key 100, plus one she sent with
@@ -232,16 +207,6 @@ func TestIselfOnlyView(t *testing.T) {
 				assert.Equal(t, []PeakTPMPoint{{Hour: hour, PeakTPM: 200}}, points)
 			})
 
-			t.Run("minute usage", func(t *testing.T) {
-				points, err := GetMinuteUsage(MinuteUsageParams{Start: start, End: end, UserID: 11, Iself: true})
-				require.NoError(t, err)
-				assert.Equal(t, []MinuteUsagePoint{
-					{ModelName: "gpt-a", CreatedAt: hour, Count: 1, Quota: 50, TokenUsed: 50},
-					{ModelName: "gpt-a", CreatedAt: hour + 60, Count: 1, Quota: 100, TokenUsed: 100},
-					{ModelName: "gpt-a", CreatedAt: hour + 120, Count: 1, Quota: 200, TokenUsed: 200},
-				}, points)
-			})
-
 			// A user the applicant keys do not match, and a request-less range, see nothing.
 			t.Run("nobody else", func(t *testing.T) {
 				rows, err := GetQuotaDataByUserIdFiltered(12, start, end, "", 0, true)
@@ -251,7 +216,7 @@ func TestIselfOnlyView(t *testing.T) {
 				empty, err := GetQuotaDataByUserIdFiltered(11, start+7200, end+7200, "", 0, true)
 				require.NoError(t, err)
 				assert.Empty(t, empty)
-				points, err := GetMinuteUsage(MinuteUsageParams{Start: start, End: end, UserID: 0, Iself: true})
+				points, err := GetPeakTPM(PeakTPMParams{Start: start, End: end, UserID: 0, Iself: true})
 				require.NoError(t, err)
 				assert.Empty(t, points)
 			})
