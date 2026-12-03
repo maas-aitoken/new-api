@@ -147,59 +147,72 @@ export function TopKDecisionsStep(props: {
   )
 }
 
-export function ShadowComparisonStep(props: { shadow: RouteShadowSummary }) {
+export function ShadowComparisonStep(props: { shadows: RouteShadowSummary[] }) {
   const { t } = useTranslation()
-  const sh = props.shadow
-
-  let verdictTone: 'success' | 'warning' | 'danger' | 'neutral' = 'warning'
-  let verdictText = t('Diverged from live')
-  if (sh.error) {
-    verdictTone = 'danger'
-    verdictText = t('Shadow error')
-  } else if (sh.abstained) {
-    verdictTone = 'neutral'
-    verdictText = t('Abstained')
-  } else if (sh.agreed_with_live) {
-    verdictTone = 'success'
-    verdictText = t('Agreed with live')
-  }
-
-  const rows: FactRow[] = [
-    [
-      t('Shadow strategy'),
-      <span key='id' className='font-mono font-medium'>
-        {sh.strategy_id}
-      </span>,
-    ],
-    [t('Shadow latency'), `${sh.latency_ms} ms`],
-  ]
-  if (sh.model) {
-    rows.push([
-      t('Shadow model'),
-      <span key='model' className='font-mono'>
-        {sh.model}
-        {sh.effort ? ` (${sh.effort})` : ''}
-      </span>,
-    ])
-  }
-  if (sh.task_type) {
-    rows.push([
-      t('Task type'),
-      <span key='task' className='font-mono'>
-        {sh.task_type}
-      </span>,
-    ])
-  }
+  if (props.shadows.length === 0) return null
 
   return (
     <StepFrame icon={GitCompareArrows} title={t('Shadow sidecar comparison')}>
-      <ToneBadge tone={verdictTone} label={verdictText} />
-      <Facts rows={rows} />
-      {sh.error ? (
-        <p className='text-destructive font-mono text-xs break-words'>
-          {sh.error}
-        </p>
-      ) : null}
+      <div className='border-border overflow-x-auto rounded-md border'>
+        <table className='w-full text-left text-xs'>
+          <thead className='bg-muted/50 text-muted-foreground border-b'>
+            <tr>
+              <th className='px-2.5 py-1.5 font-medium'>
+                {t('Shadow strategy')}
+              </th>
+              <th className='px-2.5 py-1.5 font-medium'>{t('Shadow model')}</th>
+              <th className='px-2.5 py-1.5 font-medium'>{t('Task type')}</th>
+              <th className='px-2.5 py-1.5 font-medium'>
+                {t('Shadow latency')}
+              </th>
+              <th className='px-2.5 py-1.5 font-medium'>{t('Status')}</th>
+            </tr>
+          </thead>
+          <tbody className='divide-border divide-y'>
+            {props.shadows.map((sh) => {
+              let verdictTone: 'success' | 'warning' | 'danger' | 'neutral' =
+                'warning'
+              let verdictText = t('Diverged from live')
+              if (sh.error) {
+                verdictTone = 'danger'
+                verdictText = t('Shadow error')
+              } else if (sh.abstained) {
+                verdictTone = 'neutral'
+                verdictText = t('Abstained')
+              } else if (sh.agreed_with_live) {
+                verdictTone = 'success'
+                verdictText = t('Agreed with live')
+              }
+              let modelLabel = '-'
+              if (sh.model) {
+                modelLabel = sh.effort ? `${sh.model} (${sh.effort})` : sh.model
+              }
+              return (
+                <tr key={sh.strategy_id}>
+                  <td className='px-2.5 py-1.5 font-mono font-medium'>
+                    {sh.strategy_id}
+                  </td>
+                  <td className='px-2.5 py-1.5 font-mono'>{modelLabel}</td>
+                  <td className='text-muted-foreground px-2.5 py-1.5 font-mono'>
+                    {sh.task_type || '-'}
+                  </td>
+                  <td className='px-2.5 py-1.5 font-mono'>
+                    {sh.latency_ms} ms
+                  </td>
+                  <td className='px-2.5 py-1.5'>
+                    <ToneBadge tone={verdictTone} label={verdictText} />
+                    {sh.error ? (
+                      <p className='text-destructive mt-1 font-mono text-[11px] break-words'>
+                        {sh.error}
+                      </p>
+                    ) : null}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
     </StepFrame>
   )
 }

@@ -24,6 +24,7 @@ import { toast } from 'sonner'
 
 import { EmptyState } from '@/components/empty-state'
 import { LearnMore } from '@/components/learn-more'
+import { MultiSelect } from '@/components/multi-select'
 import { TagInput } from '@/components/tag-input'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -43,8 +44,10 @@ import { useSaveAutoRouterOptions } from './hooks'
 import { JsonTransferDialog } from './json-transfer-dialog'
 import {
   FALLBACK_DISABLED,
+  MAX_SHADOW_STRATEGIES,
   OPTION_PREFIX,
   bpsToPercent,
+  effectiveShadowStrategies,
   generateRandomSalt,
   parseStrategies,
   parseTrafficPolicy,
@@ -56,8 +59,6 @@ import type {
   AutoRouterSettings,
   AutoRouterTrafficPolicy,
 } from './types'
-
-const SHADOW_OFF = '__off__'
 
 type AllowlistDraft = {
   rowId: string
@@ -102,7 +103,7 @@ export function TrafficSection(props: TrafficSectionProps) {
 
   const [activeStrategy, setActiveStrategy] = useState('')
   const [fallbackStrategy, setFallbackStrategy] = useState(FALLBACK_DISABLED)
-  const [shadowStrategy, setShadowStrategy] = useState(SHADOW_OFF)
+  const [shadowStrategies, setShadowStrategies] = useState<string[]>([])
   const [allowlist, setAllowlist] = useState<AllowlistDraft[]>([])
   const [expEnabled, setExpEnabled] = useState(false)
   const [expId, setExpId] = useState('')
@@ -116,7 +117,7 @@ export function TrafficSection(props: TrafficSectionProps) {
       initialPolicy.active_strategy || strategies[0]?.id || ''
     setActiveStrategy(defaultStrat)
     setFallbackStrategy(initialPolicy.fallback_strategy || FALLBACK_DISABLED)
-    setShadowStrategy(initialPolicy.shadow_strategy || SHADOW_OFF)
+    setShadowStrategies(effectiveShadowStrategies(initialPolicy))
     setAllowlist(
       (initialPolicy.allowlist ?? []).map((rule) => ({
         rowId: nanoid(),
@@ -161,11 +162,6 @@ export function TrafficSection(props: TrafficSectionProps) {
       },
       ...strategyOptions,
     ],
-    [strategyOptions, t]
-  )
-
-  const shadowOptions = useMemo(
-    () => [{ value: SHADOW_OFF, label: t('Off') }, ...strategyOptions],
     [strategyOptions, t]
   )
 
@@ -256,11 +252,20 @@ export function TrafficSection(props: TrafficSectionProps) {
       }
     }
 
+    if (shadowStrategies.length > MAX_SHADOW_STRATEGIES) {
+      toast.error(
+        t('At most {{max}} shadow strategies can be enabled at once', {
+          max: MAX_SHADOW_STRATEGIES,
+        })
+      )
+      return
+    }
+
     const nextPolicy: AutoRouterTrafficPolicy = {
       ...(activeStrategy ? { active_strategy: activeStrategy } : {}),
       fallback_strategy: fallbackStrategy || FALLBACK_DISABLED,
-      ...(shadowStrategy !== SHADOW_OFF && shadowStrategy
-        ? { shadow_strategy: shadowStrategy }
+      ...(shadowStrategies.length > 0
+        ? { shadow_strategies: shadowStrategies }
         : {}),
       ...(rules.length > 0 ? { allowlist: rules } : {}),
       ...(experiment ? { experiment } : {}),
@@ -382,22 +387,23 @@ export function TrafficSection(props: TrafficSectionProps) {
                     )}
                   </LearnMore>
                 </div>
-                <Select
-                  items={shadowOptions}
-                  value={shadowStrategy}
-                  onValueChange={(val) => setShadowStrategy(val ?? SHADOW_OFF)}
-                >
-                  <SelectTrigger className='w-full'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {shadowOptions.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <MultiSelect
+                  options={strategyOptions}
+                  selected={shadowStrategies}
+                  placeholder={t('Off')}
+                  onChange={(next) => {
+                    if (next.length > MAX_SHADOW_STRATEGIES) {
+                      toast.error(
+                        t(
+                          'At most {{max}} shadow strategies can be enabled at once',
+                          { max: MAX_SHADOW_STRATEGIES }
+                        )
+                      )
+                      return
+                    }
+                    setShadowStrategies(next)
+                  }}
+                />
               </div>
             </div>
 

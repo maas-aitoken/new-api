@@ -16,7 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { RouteLogDetail, RouteLogScope } from './types'
+import type { RouteLogDetail, RouteLogScope, RouteShadowSummary } from './types'
+
+export function detailShadows(
+  detail: RouteLogDetail | null | undefined
+): RouteShadowSummary[] {
+  if (detail?.shadows && detail.shadows.length > 0) {
+    return detail.shadows
+  }
+  return detail?.shadow ? [detail.shadow] : []
+}
 
 export type RouteProcessStepId =
   | 'request'
@@ -55,7 +64,9 @@ export function routeProcessSteps(
     if (scope === 'all' && detail?.decisions?.length) minimal.push('decisions')
     if (detail?.attempts?.length) minimal.push('selection')
     minimal.push('result')
-    if (scope === 'all' && detail?.shadow) minimal.push('shadow')
+    if (scope === 'all' && detailShadows(detail).length > 0) {
+      minimal.push('shadow')
+    }
     if (scope === 'all' && detail?.strategy_trace !== undefined) {
       minimal.push('strategy_trace')
     }
@@ -91,7 +102,7 @@ export function routeProcessSteps(
   }
   if (trace.effort) steps.push('effort')
   steps.push('result')
-  if (scope === 'all' && detail?.shadow) {
+  if (scope === 'all' && detailShadows(detail).length > 0) {
     steps.push('shadow')
   }
   if (scope === 'all' && detail?.strategy_trace !== undefined) {

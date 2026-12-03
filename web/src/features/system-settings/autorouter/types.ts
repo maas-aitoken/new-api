@@ -75,6 +75,7 @@ export type AutoRouterTrafficPolicy = {
   active_strategy?: string
   fallback_strategy?: string
   shadow_strategy?: string
+  shadow_strategies?: string[]
   allowlist?: AutoRouterAllowlistRule[]
   experiment?: AutoRouterExperimentConfig
 }

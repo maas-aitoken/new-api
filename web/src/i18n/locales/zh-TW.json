@@ -8595,6 +8595,7 @@
     "Shadow latency": "暗跑耗时",
     "Shadow model": "暗跑选定模型",
     "Shadow sidecar comparison": "Shadow 旁路暗跑对比",
+    "At most {{max}} shadow strategies can be enabled at once": "最多可同時啟用 {{max}} 個旁路暗跑策略",
     "Shadow strategy": "旁路暗跑策略",
     "Standby": "顺延备选",
     "Stickiness unit": "分桶粘性粒度",

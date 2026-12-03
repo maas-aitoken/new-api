@@ -37,6 +37,7 @@ export const DEFAULT_STRATEGY_TIMEOUT_MS = 1500
 export const MIN_STRATEGY_TIMEOUT_MS = 50
 export const MAX_STRATEGY_TIMEOUT_MS = 30000
 export const MAX_MESSAGE_WINDOW = 200
+export const MAX_SHADOW_STRATEGIES = 4
 
 export type AutoPreference = (typeof AUTO_PREFERENCES)[number]
 
@@ -209,11 +210,27 @@ export function parseTrafficPolicy(raw: string): AutoRouterTrafficPolicy {
     ) {
       policy.fallback_strategy = obj.fallback_strategy.trim()
     }
+    const shadows: string[] = []
+    if (Array.isArray(obj.shadow_strategies)) {
+      for (const item of obj.shadow_strategies) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim()
+          if (trimmed && trimmed !== FALLBACK_DISABLED && !shadows.includes(trimmed)) {
+            shadows.push(trimmed)
+          }
+        }
+      }
+    }
     if (
       typeof obj.shadow_strategy === 'string' &&
-      obj.shadow_strategy.trim() !== ''
+      obj.shadow_strategy.trim() !== '' &&
+      obj.shadow_strategy.trim() !== FALLBACK_DISABLED &&
+      !shadows.includes(obj.shadow_strategy.trim())
     ) {
-      policy.shadow_strategy = obj.shadow_strategy.trim()
+      shadows.push(obj.shadow_strategy.trim())
+    }
+    if (shadows.length > 0) {
+      policy.shadow_strategies = shadows
     }
     if (Array.isArray(obj.allowlist)) {
       const rules: AutoRouterAllowlistRule[] = []
@@ -288,6 +305,25 @@ export function parseTrafficPolicy(raw: string): AutoRouterTrafficPolicy {
   }
 }
 
+export function effectiveShadowStrategies(
+  policy: AutoRouterTrafficPolicy
+): string[] {
+  const out: string[] = []
+  for (const item of policy.shadow_strategies ?? []) {
+    const trimmed = item.trim()
+    if (trimmed && trimmed !== FALLBACK_DISABLED && !out.includes(trimmed)) {
+      out.push(trimmed)
+    }
+  }
+  if (policy.shadow_strategy) {
+    const legacy = policy.shadow_strategy.trim()
+    if (legacy && legacy !== FALLBACK_DISABLED && !out.includes(legacy)) {
+      out.push(legacy)
+    }
+  }
+  return out
+}
+
 export function serializeTrafficPolicy(policy: AutoRouterTrafficPolicy): string {
   const clean: AutoRouterTrafficPolicy = {}
   if (policy.active_strategy?.trim()) {
@@ -296,8 +332,9 @@ export function serializeTrafficPolicy(policy: AutoRouterTrafficPolicy): string 
   if (policy.fallback_strategy?.trim()) {
     clean.fallback_strategy = policy.fallback_strategy.trim()
   }
-  if (policy.shadow_strategy?.trim()) {
-    clean.shadow_strategy = policy.shadow_strategy.trim()
+  const shadows = effectiveShadowStrategies(policy)
+  if (shadows.length > 0) {
+    clean.shadow_strategies = shadows
   }
   if (policy.allowlist && policy.allowlist.length > 0) {
     clean.allowlist = policy.allowlist
@@ -348,8 +385,8 @@ export function findStrategyPolicyUsages(
   if (policy.fallback_strategy === strategyId) {
     usages.push('fallback_strategy')
   }
-  if (policy.shadow_strategy === strategyId) {
-    usages.push('shadow_strategy')
+  if (effectiveShadowStrategies(policy).includes(strategyId)) {
+    usages.push('shadow_strategies')
   }
   if (policy.allowlist?.some((rule) => rule.strategy_id === strategyId)) {
     usages.push('allowlist')

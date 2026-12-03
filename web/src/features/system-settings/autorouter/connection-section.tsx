@@ -68,6 +68,7 @@ import {
   DEFAULT_STRATEGY_TIMEOUT_MS,
   OPTION_PREFIX,
   changedOptions,
+  effectiveShadowStrategies,
   findStrategyPolicyUsages,
   integerBetween,
   parseStrategies,
@@ -258,7 +259,9 @@ export function ConnectionSection(props: ConnectionSectionProps) {
     const badges: string[] = []
     if (effectiveActive === id) badges.push(t('Active'))
     if (trafficPolicy.fallback_strategy === id) badges.push(t('Fallback'))
-    if (trafficPolicy.shadow_strategy === id) badges.push(t('Shadow'))
+    if (effectiveShadowStrategies(trafficPolicy).includes(id)) {
+      badges.push(t('Shadow'))
+    }
     if (trafficPolicy.allowlist?.some((r) => r.strategy_id === id)) {
       badges.push(t('Allowlist'))
     }

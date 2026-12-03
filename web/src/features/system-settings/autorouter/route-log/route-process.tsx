@@ -24,7 +24,11 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 
 import { ContinuationStep, ModeStep, ValidityStep } from './decision-steps'
 import { JudgmentStep, RequestStep } from './input-steps'
-import { routeProcessSteps, type RouteProcessStepId } from './process'
+import {
+  detailShadows,
+  routeProcessSteps,
+  type RouteProcessStepId,
+} from './process'
 import { EffortStep, ResultStep } from './result-steps'
 import { SelectionStep } from './selection-step'
 import {
@@ -154,10 +158,12 @@ function ProcessStep(props: {
           truncated={truncated}
         />
       )
-    case 'shadow':
-      return props.detail.shadow ? (
-        <ShadowComparisonStep shadow={props.detail.shadow} />
+    case 'shadow': {
+      const shadows = detailShadows(props.detail)
+      return shadows.length > 0 ? (
+        <ShadowComparisonStep shadows={shadows} />
       ) : null
+    }
     case 'strategy_trace':
       return props.detail.strategy_trace !== undefined ? (
         <StrategyTraceStep traceData={props.detail.strategy_trace} />
@@ -177,6 +183,7 @@ export function RouteProcess(props: {
     !props.detail.trace &&
     !props.detail.decisions?.length &&
     !props.detail.attempts?.length &&
+    detailShadows(props.detail).length === 0 &&
     !props.detail.error
   const steps = routeProcessSteps(props.detail, scope)
   const hasSelection = steps.includes('selection')

@@ -320,6 +320,7 @@ export type RouteLogDetail = {
   attempts?: RouteAttempt[]
   strategy_trace?: unknown
   shadow?: RouteShadowSummary
+  shadows?: RouteShadowSummary[]
   langfuse_trace_url?: string
   error?: string
   truncated?: RouteLogTruncation

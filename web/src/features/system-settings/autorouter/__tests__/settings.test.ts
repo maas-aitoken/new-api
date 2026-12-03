@@ -78,7 +78,8 @@ describe('parseTrafficPolicy and findStrategyPolicyUsages', () => {
     const raw = JSON.stringify({
       active_strategy: 'autorouter-v1',
       fallback_strategy: 'autorouter-v1',
-      shadow_strategy: 'algo-b',
+      shadow_strategy: 'algo-legacy',
+      shadow_strategies: ['algo-b', 'algo-c'],
       allowlist: [{ user_ids: [42], token_ids: [7], strategy_id: 'algo-b' }],
       experiment: {
         id: 'exp_1',
@@ -91,8 +92,9 @@ describe('parseTrafficPolicy and findStrategyPolicyUsages', () => {
       },
     })
     const policy = parseTrafficPolicy(raw)
+    expect(policy.shadow_strategies).toEqual(['algo-b', 'algo-c', 'algo-legacy'])
     expect(findStrategyPolicyUsages('algo-b', policy)).toEqual([
-      'shadow_strategy',
+      'shadow_strategies',
       'allowlist',
       'experiment',
     ])
