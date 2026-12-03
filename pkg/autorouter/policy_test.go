@@ -53,7 +53,7 @@ func TestSelectRoute(t *testing.T) {
 	}{
 		{"task picks model, difficulty picks effort", decide("code.build", 2, 1, 0.1), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "medium"}, false, true},
 		{"simple question", decide("general.chat", 1, 1, 0.1), nil, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
-		{"larger model benefit raises effort", decide("code.build", 3, 1, 0.7), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
+		{"larger model benefit does not raise effort without a previous route to raise from", decide("code.build", 3, 1, 0.7), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "high"}, false, true},
 		{"rung past the table uses the last effort", decide("code.build", 6, 1, 0.1), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
 		{"skips unavailable task model", decide("code.build", 1, 1, 0.1), nil, []string{"coder-b-low", "general"}, Route{Profile: "code.build", Model: "coder-b", Effort: "low"}, false, true},
 		{"unavailable task models use the class", decide("code.ops", 1, 1, 0.1), nil, []string{"code-class", "general"}, Route{Profile: "code", Model: "code-class", Effort: "low"}, false, true},
@@ -68,8 +68,9 @@ func TestSelectRoute(t *testing.T) {
 		{"repeated dissatisfaction keeps raising above the previous effort", decide("general.chat", 1, 0.1, 0.7), &Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, nil, Route{Profile: "code.build", Model: "coder", Effort: "max"}, false, true},
 		{"a difficulty already above the previous effort is not raised again", decide("code.build", 4, 0.1, 0.7), &Route{Profile: "code.build", Model: "coder", Effort: "medium"}, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
 		{"larger model benefit raises an unknown task above the previous effort", decide(TaskTypeUnknown, 1, 0.1, 0.7), coderHigh, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
-		{"larger model benefit raises an unknown task without previous on the defaults", decide(TaskTypeUnknown, 2, 1, 0.7), nil, nil, Route{Model: "general", Effort: "high"}, false, true},
+		{"larger model benefit does not raise an unknown task without previous on the defaults", decide(TaskTypeUnknown, 2, 1, 0.7), nil, nil, Route{Model: "general", Effort: "medium"}, false, true},
 		{"new task switches model", decide("general.chat", 1, 0.9, 0.1), coderHigh, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
+		{"a new route's larger model benefit does not raise its effort", decide("general.chat", 1, 0.9, 0.7), coderHigh, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
 		{"continuation leaves an unavailable model", decide("general.chat", 1, 0.1, 0.1), coderHigh, []string{"chat"}, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
 		{"unknown inherits previous", decide(TaskTypeUnknown, 1, 0.1, 0.1), coderHigh, nil, *coderHigh, true, true},
 		{"low probability still leaves the previous route", &Decision{TaskType: "general.chat", TaskTypeProbability: 0.3, Difficulty: 1}, coderHigh, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
@@ -129,7 +130,7 @@ func TestSelectRouteJudgesOverridingAndFallbackCandidatesSeparately(t *testing.T
 	assert.Equal(t, Route{Model: "coder", Effort: "high"}, route, "上一轮的 coder 只在 overridable 下可用，仍沿用它")
 	route, _, ok, _ = SelectRoute(unknown, nil, policy, candidates, nil)
 	assert.True(t, ok)
-	assert.Equal(t, Route{Model: "general", Effort: "high"}, route, "没有上一轮时按 overridable 取默认模型")
+	assert.Equal(t, Route{Model: "general", Effort: "medium"}, route, "没有上一轮时按 overridable 取默认模型，收益不升档")
 }
 
 func pickForTest(models []string, scores map[string]float64, weight float64, available func(string) bool, price func(string) (float64, bool), costs func([]string) (map[string]Cost, *PreviewOutcome), why ...func(string) string) (Pick, bool) {
@@ -702,10 +703,10 @@ func TestSelectRouteTrace(t *testing.T) {
 		assert.Equal(t, []LadderStep{{Profile: "general.chat", Models: 1, Outcome: OutcomeFirstAvailable, Model: "chat"}}, trace.Ladder)
 	})
 
-	t.Run("a large benefit from a bigger model raises the effort one rung", func(t *testing.T) {
+	t.Run("a large benefit from a bigger model does not raise the effort without a previous route", func(t *testing.T) {
 		route, trace := run(decide("code.build", 2, 1, 0.7), nil, candidates)
-		assert.Equal(t, "high", route.Effort)
-		assert.Equal(t, &EffortTrace{Difficulty: 2, Base: "medium", Benefit: ptr(0.7), Threshold: 0.5, Upgraded: true}, trace.Effort)
+		assert.Equal(t, "medium", route.Effort)
+		assert.Equal(t, &EffortTrace{Difficulty: 2, Base: "medium", Benefit: ptr(0.7), Threshold: 0.5}, trace.Effort)
 	})
 
 	t.Run("a difficulty one rung above the previous effort counts as the raise", func(t *testing.T) {
