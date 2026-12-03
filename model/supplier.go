@@ -1,10 +1,12 @@
 package model
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +36,9 @@ const (
 
 const supplierMicros int64 = 1_000_000
 
+// The admin account only runs channel tests; its usage stays out of settlement, as in Cloud.
+const supplierTestAccount = "admin"
+
 // Plain env var so a Consul KV config path can set it at startup like the database connection.
 const supplierCostDiffAccountEnv = "SUPPLIER_COST_DIFF_ACCOUNT"
 
@@ -50,6 +55,8 @@ var (
 	ErrSupplierBillVersion     = errors.New("Supplier bill version changed; reload and try again")
 	ErrSupplierFeeMonth        = errors.New("Adjustment month must be earlier than the bill month")
 	ErrSupplierChannelConflict = errors.New("One or more channels are already assigned to another supplier")
+	ErrSupplierExternalBehind  = errors.New("External platform usage has not been synced through the end of the bill month")
+	ErrSupplierIselfBehind     = errors.New("iSelf usage of the bill month has not been split by person yet")
 )
 
 type Supplier struct {
@@ -74,11 +81,45 @@ type Supplier struct {
 	ServiceStatus            string         `json:"service_status" gorm:"-"`
 }
 
+// SupplierChannel binds a local channel, or a remote channel id of an external platform, to one supplier.
 type SupplierChannel struct {
-	Id         int   `json:"id"`
-	SupplierId int   `json:"supplier_id" gorm:"not null;index:uk_supplier_channel,priority:1"`
-	ChannelId  int   `json:"channel_id" gorm:"not null;uniqueIndex:uk_supplier_channel_id"`
-	CreatedAt  int64 `json:"created_at" gorm:"bigint"`
+	Id         int    `json:"id"`
+	SupplierId int    `json:"supplier_id" gorm:"not null;index:uk_supplier_channel,priority:1"`
+	Platform   string `json:"platform" gorm:"type:varchar(32);not null;default:'local';uniqueIndex:uk_supplier_platform_channel,priority:1"`
+	ChannelId  int    `json:"channel_id" gorm:"not null;uniqueIndex:uk_supplier_platform_channel,priority:2"`
+	CreatedAt  int64  `json:"created_at" gorm:"bigint"`
+}
+
+// SupplierChannelRef names a bound channel by platform and channel id.
+type SupplierChannelRef struct {
+	Platform  string `json:"platform"`
+	ChannelId int    `json:"channel_id"`
+}
+
+func (ref SupplierChannelRef) normalized() SupplierChannelRef {
+	ref.Platform = strings.ToLower(strings.TrimSpace(ref.Platform))
+	if ref.Platform == "" {
+		ref.Platform = PlatformLocal
+	}
+	return ref
+}
+
+// SupplierPlatformLabel is an external platform's configured label, else its upper-cased name; "" for this platform.
+func SupplierPlatformLabel(labels map[string]string, platform string) string {
+	if platform == "" || platform == PlatformLocal {
+		return ""
+	}
+	if label := strings.TrimSpace(labels[platform]); label != "" {
+		return label
+	}
+	return strings.ToUpper(platform)
+}
+
+func supplierChannelDisplayName(labels map[string]string, platform, name string) string {
+	if label := SupplierPlatformLabel(labels, platform); label != "" {
+		return label + " / " + name
+	}
+	return name
 }
 
 type SupplierBill struct {
@@ -117,6 +158,8 @@ type SupplierBillAdjustment struct {
 type SupplierBillAllocation struct {
 	Id              int    `json:"id"`
 	BillId          int    `json:"bill_id" gorm:"not null;index"`
+	Platform        string `json:"platform" gorm:"type:varchar(32);not null;default:'local'"`
+	PlatformLabel   string `json:"platform_label,omitempty" gorm:"-"`
 	ChannelId       int    `json:"channel_id" gorm:"not null;index"`
 	ChannelName     string `json:"channel_name" gorm:"size:128;not null;default:''"`
 	UserId          int    `json:"user_id" gorm:"not null;default:0;index"`
@@ -211,6 +254,27 @@ func (SupplierBill) TableName() string           { return "supplier_bills" }
 func (SupplierBillAdjustment) TableName() string { return "supplier_bill_adjustments" }
 func (SupplierBillAllocation) TableName() string { return "supplier_bill_allocations" }
 func (SupplierOperationLog) TableName() string   { return "supplier_operation_logs" }
+
+// dropReplacedUniqueIndexes drops unique indexes that AutoMigrate has replaced with wider ones.
+func dropReplacedUniqueIndexes() error {
+	for _, index := range []struct {
+		model any
+		name  string
+	}{
+		{&Supplier{}, "uk_supplier_name_deleted"},
+		{&SupplierChannel{}, "uk_supplier_channel_id"},
+		{&ExternalQuotaData{}, "idx_external_quota_key"},
+		{&ExternalFlowData{}, "idx_external_flow"},
+	} {
+		if !DB.Migrator().HasIndex(index.model, index.name) {
+			continue
+		}
+		if err := DB.Migrator().DropIndex(index.model, index.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func DefaultSupplierBillMonth() string {
 	return time.Now().In(time.Local).AddDate(0, -1, 0).Format("2006-01")
@@ -321,23 +385,46 @@ func enrichSuppliers(suppliers []*Supplier) error {
 	}
 	type channelInfo struct {
 		SupplierID int
+		Platform   string
 		ChannelID  int
 		Models     string
 		Status     int
 	}
 	var channels []channelInfo
-	if err := DB.Table("supplier_channels").Select("supplier_channels.supplier_id, channels.id AS channel_id, channels.models, channels.status").Joins("JOIN channels ON channels.id = supplier_channels.channel_id").Where("supplier_channels.supplier_id IN ?", supplierIDs).Scan(&channels).Error; err != nil {
+	if err := DB.Table("supplier_channels").Select("supplier_channels.supplier_id, channels.id AS channel_id, channels.models, channels.status").Joins("JOIN channels ON channels.id = supplier_channels.channel_id AND supplier_channels.platform = ?", PlatformLocal).Where("supplier_channels.supplier_id IN ?", supplierIDs).Scan(&channels).Error; err != nil {
 		return err
+	}
+	channelIDs := make([]int, 0, len(channels))
+	for i := range channels {
+		channels[i].Platform = PlatformLocal
+		channelIDs = append(channelIDs, channels[i].ChannelID)
+	}
+	var externals []SupplierChannel
+	if err := DB.Where("supplier_id IN ? AND platform <> ?", supplierIDs, PlatformLocal).Find(&externals).Error; err != nil {
+		return err
+	}
+	if len(externals) > 0 {
+		catalog, err := loadExternalSupplierChannels("")
+		if err != nil {
+			return err
+		}
+		// No failure counts are synced, so an external channel is only enabled or not.
+		for _, binding := range externals {
+			info := channelInfo{SupplierID: binding.SupplierId, Platform: binding.Platform, ChannelID: binding.ChannelId, Status: common.ChannelStatusManuallyDisabled}
+			if channel := catalog[SupplierChannelRef{Platform: binding.Platform, ChannelId: binding.ChannelId}]; channel != nil {
+				info.Models = strings.Join(channel.Models, ",")
+				if channel.Enabled {
+					info.Status = common.ChannelStatusEnabled
+				}
+			}
+			channels = append(channels, info)
+		}
 	}
 	type healthMetric struct {
 		Count  int64
 		Failed int64
 	}
 	health := make(map[int]healthMetric)
-	channelIDs := make([]int, 0, len(channels))
-	for _, channel := range channels {
-		channelIDs = append(channelIDs, channel.ChannelID)
-	}
 	if len(channelIDs) > 0 {
 		var healthRows []struct {
 			ChannelID int
@@ -366,7 +453,10 @@ func enrichSuppliers(suppliers []*Supplier) error {
 					models[name] = struct{}{}
 				}
 			}
-			metric := health[channel.ChannelID]
+			var metric healthMetric
+			if channel.Platform == PlatformLocal {
+				metric = health[channel.ChannelID]
+			}
 			statuses = append(statuses, supplierChannelHealthStatus(channel.Status, metric.Count, metric.Failed))
 		}
 		supplier.ChannelCount = int64(len(infos))
@@ -476,7 +566,7 @@ func DeleteSupplier(id int, operatorIDs ...int) error {
 			return ErrSupplierNotFound
 		}
 		var n int64
-		if err := tx.Table("supplier_channels").Joins("JOIN channels ON channels.id = supplier_channels.channel_id").Where("supplier_channels.supplier_id = ?", id).Count(&n).Error; err != nil {
+		if err := boundSupplierChannels(tx).Where("supplier_channels.supplier_id = ?", id).Count(&n).Error; err != nil {
 			return err
 		}
 		if n > 0 {
@@ -537,26 +627,131 @@ func ListSuppliers(keyword, typeFilter string, enabled *bool, page, pageSize int
 	return rows, total, nil
 }
 
-func GetSupplierChannelRows(supplierID int, available bool) ([]map[string]any, error) {
-	q := DB.Table("channels").Select("channels.id, channels.name, channels.type, channels.status, channels.models, channels.response_time, channels.test_time").Order("channels.id DESC")
-	if available {
-		q = q.Where("NOT EXISTS (SELECT 1 FROM supplier_channels WHERE supplier_channels.channel_id = channels.id)")
-	} else {
-		q = q.Joins("JOIN supplier_channels ON supplier_channels.channel_id = channels.id AND supplier_channels.supplier_id = ?", supplierID)
+// boundSupplierChannels selects bindings whose local channel still exists; external bindings always count.
+func boundSupplierChannels(db *gorm.DB) *gorm.DB {
+	return db.Table("supplier_channels").
+		Joins("LEFT JOIN channels ON channels.id = supplier_channels.channel_id AND supplier_channels.platform = ?", PlatformLocal).
+		Where("supplier_channels.platform <> ? OR channels.id IS NOT NULL", PlatformLocal)
+}
+
+// externalSupplierChannel is a remote channel as synced: enabled ones from the capability targets,
+// disabled ones from the flow.
+type externalSupplierChannel struct {
+	Name    string
+	Enabled bool
+	Models  []string
+}
+
+// loadExternalSupplierChannels returns the channels of platform, or of every external platform
+// when platform is empty.
+func loadExternalSupplierChannels(platform string) (map[SupplierChannelRef]*externalSupplierChannel, error) {
+	var capabilities []ExternalChannelCapability
+	capabilityQuery := DB.Select("platform, remote_channel_id, remote_channel_name, model_name")
+	flowQuery := DB.Table("external_flow_data").
+		Select("platform, remote_channel_id, remote_channel_name, model_name, MAX(window_start) AS last_seen").
+		Where("remote_channel_id > 0")
+	if platform != "" {
+		capabilityQuery = capabilityQuery.Where("platform = ?", platform)
+		flowQuery = flowQuery.Where("platform = ?", platform)
 	}
-	var rows []struct {
-		Id           int
-		Name         string
-		Type         int
-		Status       int
-		Models       string
-		ResponseTime int
-		TestTime     int64
-	}
-	if err := q.Scan(&rows).Error; err != nil {
+	if err := capabilityQuery.Find(&capabilities).Error; err != nil {
 		return nil, err
 	}
-	result := make([]map[string]any, 0, len(rows))
+	var flows []struct {
+		Platform          string
+		RemoteChannelId   int
+		RemoteChannelName string
+		ModelName         string
+		LastSeen          int64
+	}
+	if err := flowQuery.Group("platform, remote_channel_id, remote_channel_name, model_name").Scan(&flows).Error; err != nil {
+		return nil, err
+	}
+	channels := make(map[SupplierChannelRef]*externalSupplierChannel)
+	for _, capability := range capabilities {
+		ref := SupplierChannelRef{Platform: capability.Platform, ChannelId: capability.RemoteChannelID}
+		channel := channels[ref]
+		if channel == nil {
+			channel = &externalSupplierChannel{Enabled: true}
+			channels[ref] = channel
+		}
+		if channel.Name == "" {
+			channel.Name = capability.RemoteChannelName
+		}
+		if !slices.Contains(channel.Models, capability.ModelName) {
+			channel.Models = append(channel.Models, capability.ModelName)
+		}
+	}
+	// A channel missing from the capability targets is disabled; it takes its latest flow name and models.
+	named := make(map[SupplierChannelRef]int64)
+	for _, flow := range flows {
+		ref := SupplierChannelRef{Platform: flow.Platform, ChannelId: flow.RemoteChannelId}
+		channel := channels[ref]
+		if channel == nil {
+			channel = &externalSupplierChannel{}
+			channels[ref] = channel
+		}
+		if channel.Enabled {
+			if channel.Name == "" {
+				channel.Name = flow.RemoteChannelName
+			}
+			continue
+		}
+		if flow.RemoteChannelName != "" && flow.LastSeen >= named[ref] {
+			channel.Name, named[ref] = flow.RemoteChannelName, flow.LastSeen
+		}
+		if flow.ModelName != "" && !slices.Contains(channel.Models, flow.ModelName) {
+			channel.Models = append(channel.Models, flow.ModelName)
+		}
+	}
+	for _, channel := range channels {
+		slices.Sort(channel.Models)
+	}
+	return channels, nil
+}
+
+func externalSupplierChannelRow(ref SupplierChannelRef, channel *externalSupplierChannel) map[string]any {
+	name, status, models := "#"+strconv.Itoa(ref.ChannelId), common.ChannelStatusManuallyDisabled, []string{}
+	if channel != nil {
+		if channel.Name != "" {
+			name = channel.Name
+		}
+		if channel.Enabled {
+			status = common.ChannelStatusEnabled
+		}
+		models = channel.Models
+	}
+	return map[string]any{"platform": ref.Platform, "id": ref.ChannelId, "name": name, "type": 0, "status": status, "service_status": supplierChannelHealthStatus(status, 0, 0), "models": strings.Join(models, ","), "model_count": len(models), "response_time": 0, "test_time": int64(0)}
+}
+
+type localSupplierChannel struct {
+	Id           int
+	Name         string
+	Type         int
+	Status       int
+	Models       string
+	ResponseTime int
+	TestTime     int64
+}
+
+const localSupplierChannelColumns = "channels.id, channels.name, channels.type, channels.status, channels.models, channels.response_time, channels.test_time"
+
+func localSupplierChannelRow(row localSupplierChannel, count, failed int64) map[string]any {
+	modelCount := 0
+	if strings.Trim(row.Models, ",") != "" {
+		modelCount = len(strings.Split(strings.Trim(row.Models, ","), ","))
+	}
+	return map[string]any{"platform": PlatformLocal, "id": row.Id, "name": row.Name, "type": row.Type, "status": row.Status, "service_status": supplierChannelHealthStatus(row.Status, count, failed), "models": row.Models, "model_count": modelCount, "response_time": row.ResponseTime, "test_time": row.TestTime}
+}
+
+// GetSupplierChannelRows lists a supplier's local channels with their 24-hour health, then its external ones.
+func GetSupplierChannelRows(supplierID int) ([]map[string]any, error) {
+	var rows []localSupplierChannel
+	if err := DB.Table("channels").Select(localSupplierChannelColumns).
+		Joins("JOIN supplier_channels ON supplier_channels.channel_id = channels.id AND supplier_channels.platform = ? AND supplier_channels.supplier_id = ?", PlatformLocal, supplierID).
+		Order("channels.id DESC").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
 	ids := make([]int, 0, len(rows))
 	for _, row := range rows {
 		ids = append(ids, row.Id)
@@ -567,7 +762,7 @@ func GetSupplierChannelRows(supplierID int, available bool) ([]map[string]any, e
 		Failed    int64
 	}
 	metrics := make(map[int]rowMetric)
-	if !available && len(ids) > 0 {
+	if len(ids) > 0 {
 		var data []rowMetric
 		start := time.Now().In(time.Local).Add(-24 * time.Hour).Unix()
 		if err := DB.Table("quota_data").Select("channel_id, COALESCE(SUM(count),0) AS count, COALESCE(SUM(failed_count),0) AS failed").Where("channel_id IN ? AND created_at >= ?", ids, start).Group("channel_id").Scan(&data).Error; err != nil {
@@ -577,50 +772,126 @@ func GetSupplierChannelRows(supplierID int, available bool) ([]map[string]any, e
 			metrics[metric.ChannelID] = metric
 		}
 	}
+	result := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		modelCount := 0
-		if strings.Trim(row.Models, ",") != "" {
-			modelCount = len(strings.Split(strings.Trim(row.Models, ","), ","))
-		}
 		metric := metrics[row.Id]
-		result = append(result, map[string]any{"id": row.Id, "name": row.Name, "type": row.Type, "status": row.Status, "service_status": supplierChannelHealthStatus(row.Status, metric.Count, metric.Failed), "models": row.Models, "model_count": modelCount, "response_time": row.ResponseTime, "test_time": row.TestTime})
+		result = append(result, localSupplierChannelRow(row, metric.Count, metric.Failed))
+	}
+	var externals []SupplierChannel
+	if err := DB.Where("supplier_id = ? AND platform <> ?", supplierID, PlatformLocal).Order("platform, channel_id").Find(&externals).Error; err != nil {
+		return nil, err
+	}
+	if len(externals) == 0 {
+		return result, nil
+	}
+	catalog, err := loadExternalSupplierChannels("")
+	if err != nil {
+		return nil, err
+	}
+	for _, binding := range externals {
+		ref := SupplierChannelRef{Platform: binding.Platform, ChannelId: binding.ChannelId}
+		result = append(result, externalSupplierChannelRow(ref, catalog[ref]))
 	}
 	return result, nil
 }
 
-func AddSupplierChannels(supplierID int, channelIDs []int, operatorIDs ...int) error {
+// GetAvailableSupplierChannelRows lists the channels of platform that no supplier has yet.
+func GetAvailableSupplierChannelRows(platform string) ([]map[string]any, error) {
+	platform = SupplierChannelRef{Platform: platform}.normalized().Platform
+	if platform == PlatformLocal {
+		var rows []localSupplierChannel
+		if err := DB.Table("channels").Select(localSupplierChannelColumns).
+			Where("NOT EXISTS (SELECT 1 FROM supplier_channels WHERE supplier_channels.platform = ? AND supplier_channels.channel_id = channels.id)", PlatformLocal).
+			Order("channels.id DESC").Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		result := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			result = append(result, localSupplierChannelRow(row, 0, 0))
+		}
+		return result, nil
+	}
+	catalog, err := loadExternalSupplierChannels(platform)
+	if err != nil {
+		return nil, err
+	}
+	var bound []int
+	if err := DB.Model(&SupplierChannel{}).Where("platform = ?", platform).Pluck("channel_id", &bound).Error; err != nil {
+		return nil, err
+	}
+	refs := make([]SupplierChannelRef, 0, len(catalog))
+	for ref := range catalog {
+		if !slices.Contains(bound, ref.ChannelId) {
+			refs = append(refs, ref)
+		}
+	}
+	slices.SortFunc(refs, func(a, b SupplierChannelRef) int { return cmp.Compare(b.ChannelId, a.ChannelId) })
+	result := make([]map[string]any, 0, len(refs))
+	for _, ref := range refs {
+		result = append(result, externalSupplierChannelRow(ref, catalog[ref]))
+	}
+	return result, nil
+}
+
+// AddSupplierChannels binds channels to a supplier; an external channel must be in its platform's synced data.
+func AddSupplierChannels(supplierID int, refs []SupplierChannelRef, labels map[string]string, operatorIDs ...int) error {
+	unique := make([]SupplierChannelRef, 0, len(refs))
+	localIDs := make([]int, 0, len(refs))
+	catalogs := make(map[string]map[SupplierChannelRef]*externalSupplierChannel)
+	for _, ref := range refs {
+		ref = ref.normalized()
+		if ref.ChannelId <= 0 || slices.Contains(unique, ref) {
+			continue
+		}
+		unique = append(unique, ref)
+		if ref.Platform == PlatformLocal {
+			localIDs = append(localIDs, ref.ChannelId)
+			continue
+		}
+		if catalogs[ref.Platform] == nil {
+			catalog, err := loadExternalSupplierChannels(ref.Platform)
+			if err != nil {
+				return err
+			}
+			catalogs[ref.Platform] = catalog
+		}
+	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var supplier Supplier
 		if err := tx.First(&supplier, supplierID).Error; err != nil {
 			return ErrSupplierNotFound
 		}
-		unique := make(map[int]struct{}, len(channelIDs))
-		for _, channelID := range channelIDs {
-			if channelID > 0 {
-				unique[channelID] = struct{}{}
-			}
-		}
-		ids := make([]int, 0, len(unique))
-		for channelID := range unique {
-			ids = append(ids, channelID)
-		}
-		if len(ids) > 0 {
-			var count int64
-			if err := tx.Model(&Channel{}).Where("id IN ?", ids).Count(&count).Error; err != nil {
+		names := make(map[SupplierChannelRef]string, len(unique))
+		if len(localIDs) > 0 {
+			var channels []Channel
+			if err := tx.Select("id, name").Where("id IN ?", localIDs).Find(&channels).Error; err != nil {
 				return err
 			}
-			if count != int64(len(ids)) {
+			if len(channels) != len(localIDs) {
 				return gorm.ErrRecordNotFound
 			}
+			for _, channel := range channels {
+				names[SupplierChannelRef{Platform: PlatformLocal, ChannelId: channel.Id}] = channel.Name
+			}
 		}
-		for _, channelID := range ids {
-			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&SupplierChannel{SupplierId: supplierID, ChannelId: channelID, CreatedAt: common.GetTimestamp()})
+		for _, ref := range unique {
+			if ref.Platform == PlatformLocal {
+				continue
+			}
+			channel := catalogs[ref.Platform][ref]
+			if channel == nil {
+				return gorm.ErrRecordNotFound
+			}
+			names[ref] = cmp.Or(channel.Name, "#"+strconv.Itoa(ref.ChannelId))
+		}
+		for _, ref := range unique {
+			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&SupplierChannel{SupplierId: supplierID, Platform: ref.Platform, ChannelId: ref.ChannelId, CreatedAt: common.GetTimestamp()})
 			if result.Error != nil {
 				return result.Error
 			}
 			if result.RowsAffected == 0 {
 				var owner SupplierChannel
-				if err := tx.Where("channel_id = ?", channelID).First(&owner).Error; err != nil {
+				if err := tx.Where("platform = ? AND channel_id = ?", ref.Platform, ref.ChannelId).First(&owner).Error; err != nil {
 					return err
 				}
 				if owner.SupplierId != supplierID {
@@ -632,50 +903,56 @@ func AddSupplierChannels(supplierID int, channelIDs []int, operatorIDs ...int) e
 		if len(operatorIDs) > 0 {
 			operatorID = operatorIDs[0]
 		}
-		var channels []Channel
-		if len(ids) > 0 {
-			if err := tx.Select("id, name").Where("id IN ?", ids).Find(&channels).Error; err != nil {
-				return err
-			}
+		channels := make([]map[string]any, 0, len(unique))
+		displayNames := make(map[string]string, len(unique))
+		for _, ref := range unique {
+			channels = append(channels, map[string]any{"platform": ref.Platform, "channel_id": ref.ChannelId, "channel_name": names[ref]})
+			displayNames[ref.Platform+":"+strconv.Itoa(ref.ChannelId)] = supplierChannelDisplayName(labels, ref.Platform, names[ref])
 		}
-		names := make(map[int]string, len(channels))
-		for _, channel := range channels {
-			names[channel.Id] = channel.Name
-		}
-		params, _ := common.Marshal(map[string]any{"channel_ids": ids, "channel_names": names})
+		params, _ := common.Marshal(map[string]any{"channels": channels, "channel_ids": localIDs, "channel_names": displayNames})
 		return AddSupplierOperationLog(tx, supplierID, operatorID, "channels.add", string(params), "success")
 	})
 }
 
-func RemoveSupplierChannel(supplierID, channelID int, operatorIDs ...int) error {
+func RemoveSupplierChannel(supplierID int, ref SupplierChannelRef, labels map[string]string, operatorIDs ...int) error {
+	ref = ref.normalized()
+	name := "#" + strconv.Itoa(ref.ChannelId)
+	if ref.Platform != PlatformLocal {
+		catalog, err := loadExternalSupplierChannels(ref.Platform)
+		if err != nil {
+			return err
+		}
+		if channel := catalog[ref]; channel != nil && channel.Name != "" {
+			name = channel.Name
+		}
+	}
 	return DB.Transaction(func(tx *gorm.DB) error {
-		var channel Channel
-		_ = tx.Select("id, name").First(&channel, channelID).Error
-		if err := tx.Where("supplier_id = ? AND channel_id = ?", supplierID, channelID).Delete(&SupplierChannel{}).Error; err != nil {
+		if ref.Platform == PlatformLocal {
+			var channel Channel
+			if err := tx.Select("id, name").First(&channel, ref.ChannelId).Error; err == nil {
+				name = channel.Name
+			}
+		}
+		if err := tx.Where("supplier_id = ? AND platform = ? AND channel_id = ?", supplierID, ref.Platform, ref.ChannelId).Delete(&SupplierChannel{}).Error; err != nil {
 			return err
 		}
 		operatorID := 0
 		if len(operatorIDs) > 0 {
 			operatorID = operatorIDs[0]
 		}
-		params, _ := common.Marshal(map[string]any{"channel_id": channelID, "channel_name": channel.Name})
+		params, _ := common.Marshal(map[string]any{"platform": ref.Platform, "channel_id": ref.ChannelId, "channel_name": supplierChannelDisplayName(labels, ref.Platform, name)})
 		return AddSupplierOperationLog(tx, supplierID, operatorID, "channels.remove", string(params), "success")
 	})
 }
 
 type supplierUsageRow struct {
 	SupplierId int
+	Platform   string
 	ChannelId  int
 	UserId     int
 	Username   string
 	ModelName  string
 	Quota      int64
-	Count      int64
-	Failed     int64
-	Input      int64
-	Completion int64
-	CacheRead  int64
-	UseTime    int64
 }
 
 func supplierMonthWindow(month string) (int64, int64, error) {
@@ -686,14 +963,126 @@ func supplierMonthWindow(month string) (int64, int64, error) {
 	return start.Unix(), start.AddDate(0, 1, 0).Unix(), nil
 }
 
-func supplierUsage(supplierID int, month string) ([]supplierUsageRow, error) {
-	start, end, err := supplierMonthWindow(month)
+// supplierUsage sums the charged quota of the suppliers' bound channels in [start, end), local from
+// quota_data and external from the hourly flow; byUser keeps the users for the allocation.
+func supplierUsage(supplierIDs []int, start, end int64, byUser bool) ([]supplierUsageRow, error) {
+	localSelect := "supplier_channels.supplier_id AS supplier_id, quota_data.channel_id AS channel_id, quota_data.model_name AS model_name"
+	localGroup := "supplier_channels.supplier_id, quota_data.channel_id, quota_data.model_name"
+	externalSelect := "supplier_channels.supplier_id AS supplier_id, external_flow_data.platform AS platform, external_flow_data.remote_channel_id AS channel_id, external_flow_data.model_name AS model_name"
+	externalGroup := "supplier_channels.supplier_id, external_flow_data.platform, external_flow_data.remote_channel_id, external_flow_data.model_name"
+	if byUser {
+		localSelect += ", quota_data.user_id AS user_id, quota_data.username AS username"
+		localGroup += ", quota_data.user_id, quota_data.username"
+		externalSelect += ", external_flow_data.local_user_id AS user_id, external_flow_data.remote_username AS username"
+		externalGroup += ", external_flow_data.local_user_id, external_flow_data.remote_username"
+	}
+	var rows []supplierUsageRow
+	if err := DB.Table("quota_data").Select(localSelect+", COALESCE(SUM(quota_data.quota),0) AS quota").
+		Joins("JOIN supplier_channels ON supplier_channels.channel_id = quota_data.channel_id AND supplier_channels.platform = ?", PlatformLocal).
+		Where("supplier_channels.supplier_id IN ? AND quota_data.created_at >= ? AND quota_data.created_at < ?", supplierIDs, start, end).
+		Where("LOWER(TRIM(COALESCE(quota_data.username, ''))) <> ?", supplierTestAccount).
+		Group(localGroup).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		rows[i].Platform = PlatformLocal
+	}
+	if byUser {
+		var err error
+		if rows, err = splitLocalIselfSupplierUsage(rows, start, end); err != nil {
+			return nil, err
+		}
+	}
+	var external []supplierUsageRow
+	if err := DB.Table("external_flow_data").Select(externalSelect+", COALESCE(SUM(external_flow_data.quota),0) AS quota").
+		Joins("JOIN supplier_channels ON supplier_channels.platform = external_flow_data.platform AND supplier_channels.channel_id = external_flow_data.remote_channel_id").
+		Where("supplier_channels.supplier_id IN ? AND external_flow_data.window_start >= ? AND external_flow_data.window_start < ?", supplierIDs, start, end).
+		Where("LOWER(TRIM(external_flow_data.remote_username)) <> ?", supplierTestAccount).
+		Group(externalGroup).Scan(&external).Error; err != nil {
+		return nil, err
+	}
+	rows = append(rows, external...)
+	// A fixed order keeps the remainder of a split on the same rows on every database.
+	slices.SortFunc(rows, func(a, b supplierUsageRow) int {
+		return cmp.Or(cmp.Compare(a.SupplierId, b.SupplierId), cmp.Compare(a.Platform, b.Platform), cmp.Compare(a.ChannelId, b.ChannelId),
+			cmp.Compare(a.ModelName, b.ModelName), cmp.Compare(a.UserId, b.UserId), cmp.Compare(a.Username, b.Username))
+	})
+	return rows, nil
+}
+
+// splitLocalIselfSupplierUsage moves this platform's iSelf usage per channel from the forwarding
+// account to the people it was made for; external usage arrives split by the sync.
+func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]supplierUsageRow, error) {
+	if len(rows) == 0 {
+		return rows, nil
+	}
+	usage, err := IselfHourlyUsages(PlatformLocal, start, end)
+	if err != nil || len(usage) == 0 {
+		return rows, err
+	}
+	type moveKey struct {
+		forwarder        int
+		applicant, model string
+		channel          int
+	}
+	moves := make(map[moveKey]int64)
+	order := make([]moveKey, 0)
+	applicants := make([]string, 0)
+	for _, row := range usage {
+		key := moveKey{int(row.ForwarderID), row.Applicant, row.ModelName, row.ChannelID}
+		if _, ok := moves[key]; !ok {
+			order = append(order, key)
+			applicants = append(applicants, row.Applicant)
+		}
+		moves[key] += row.Quota
+	}
+	owners, err := resolveIselfOwners(applicants)
 	if err != nil {
 		return nil, err
 	}
-	var rows []supplierUsageRow
-	err = DB.Table("quota_data").Select("supplier_channels.supplier_id AS supplier_id, quota_data.channel_id AS channel_id, quota_data.user_id AS user_id, quota_data.username AS username, quota_data.model_name AS model_name, COALESCE(SUM(quota_data.quota),0) AS quota, COALESCE(SUM(quota_data.count),0) AS count, COALESCE(SUM(quota_data.failed_count),0) AS failed, COALESCE(SUM(quota_data.input_tokens),0) AS input, COALESCE(SUM(quota_data.completion_tokens),0) AS completion, COALESCE(SUM(quota_data.cache_read_tokens),0) AS cache_read, COALESCE(SUM(quota_data.use_time_total),0) AS use_time").Joins("JOIN supplier_channels ON supplier_channels.channel_id = quota_data.channel_id AND supplier_channels.supplier_id = ?", supplierID).Where("quota_data.created_at >= ? AND quota_data.created_at < ?", start, end).Group("supplier_channels.supplier_id, quota_data.channel_id, quota_data.user_id, quota_data.username, quota_data.model_name").Scan(&rows).Error
-	return rows, err
+	type rowKey struct {
+		channel  int
+		model    string
+		user     int
+		username string
+	}
+	// A forwarding account renamed within the month has a row per name; the first one gives.
+	type accountKey struct {
+		channel int
+		model   string
+		user    int
+	}
+	rowAt := make(map[rowKey]int, len(rows))
+	forwarderAt := make(map[accountKey]int, len(rows))
+	for i, row := range rows {
+		rowAt[rowKey{row.ChannelId, row.ModelName, row.UserId, row.Username}] = i
+		if _, ok := forwarderAt[accountKey{row.ChannelId, row.ModelName, row.UserId}]; !ok {
+			forwarderAt[accountKey{row.ChannelId, row.ModelName, row.UserId}] = i
+		}
+	}
+	for _, key := range order {
+		owner, ok := owners[key.applicant]
+		if !ok || owner.UserID == key.forwarder || strings.EqualFold(owner.Username, supplierTestAccount) {
+			continue
+		}
+		i, ok := forwarderAt[accountKey{key.channel, key.model, key.forwarder}]
+		if !ok {
+			continue
+		}
+		moved := max(min(moves[key], rows[i].Quota), 0)
+		if moved == 0 {
+			continue
+		}
+		rows[i].Quota -= moved
+		target := rowKey{key.channel, key.model, owner.UserID, owner.Username}
+		if j, ok := rowAt[target]; ok {
+			rows[j].Quota += moved
+			continue
+		}
+		rowAt[target] = len(rows)
+		rows = append(rows, supplierUsageRow{SupplierId: rows[i].SupplierId, Platform: PlatformLocal, ChannelId: key.channel, UserId: owner.UserID, Username: owner.Username, ModelName: key.model, Quota: moved})
+	}
+	return slices.DeleteFunc(rows, func(row supplierUsageRow) bool { return row.Quota <= 0 }), nil
 }
 
 func estimateMicros(rows []supplierUsageRow) int64 {
@@ -840,7 +1229,7 @@ func GetSupplierSettlementRows(month string) ([]SupplierSettlementRow, error) {
 		SupplierId int
 		Count      int64
 	}
-	if err := DB.Table("supplier_channels").Select("supplier_channels.supplier_id, COUNT(channels.id) AS count").Joins("LEFT JOIN channels ON channels.id = supplier_channels.channel_id").Where("supplier_channels.supplier_id IN ?", ids).Group("supplier_channels.supplier_id").Scan(&counts).Error; err != nil {
+	if err := boundSupplierChannels(DB).Select("supplier_channels.supplier_id, COUNT(*) AS count").Where("supplier_channels.supplier_id IN ?", ids).Group("supplier_channels.supplier_id").Scan(&counts).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range counts {
@@ -850,8 +1239,8 @@ func GetSupplierSettlementRows(month string) ([]SupplierSettlementRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	var usageRows []supplierUsageRow
-	if err := DB.Table("quota_data").Select("supplier_channels.supplier_id AS supplier_id, quota_data.channel_id AS channel_id, quota_data.model_name AS model_name, COALESCE(SUM(quota_data.quota),0) AS quota").Joins("JOIN supplier_channels ON supplier_channels.channel_id = quota_data.channel_id").Where("supplier_channels.supplier_id IN ? AND quota_data.created_at >= ? AND quota_data.created_at < ?", ids, start, end).Group("supplier_channels.supplier_id, quota_data.channel_id, quota_data.model_name").Scan(&usageRows).Error; err != nil {
+	usageRows, err := supplierUsage(ids, start, end, false)
+	if err != nil {
 		return nil, err
 	}
 	usageBySupplier := make(map[int][]supplierUsageRow)
@@ -1101,7 +1490,42 @@ func ConfirmSupplierBill(supplierID, billID, expectedVersion, operatorID int) er
 		if bill.Status != SupplierBillDraft {
 			return ErrSupplierBillSettled
 		}
-		usage, err := supplierUsage(supplierID, bill.BillMonth)
+		start, end, err := supplierMonthWindow(bill.BillMonth)
+		if err != nil {
+			return err
+		}
+		// The month's last external hour is final once a sync an hour past the month end has succeeded.
+		var platforms []string
+		if err := tx.Model(&SupplierChannel{}).Where("supplier_id = ? AND platform <> ?", supplierID, PlatformLocal).Distinct("platform").Pluck("platform", &platforms).Error; err != nil {
+			return err
+		}
+		for _, platform := range platforms {
+			var state ExternalUsageSyncState
+			if err := tx.Where("platform = ?", platform).Limit(1).Find(&state).Error; err != nil {
+				return err
+			}
+			if state.LastSuccessEnd < end+3600 {
+				return ErrSupplierExternalBehind
+			}
+		}
+		// iSelf usage is charged to its applicants, so every hour of the month must be recorded.
+		var localBindings int64
+		if err := tx.Model(&SupplierChannel{}).Where("supplier_id = ? AND platform = ?", supplierID, PlatformLocal).Count(&localBindings).Error; err != nil {
+			return err
+		}
+		if localBindings > 0 {
+			platforms = append(platforms, PlatformLocal)
+		}
+		for _, platform := range platforms {
+			complete, err := iselfSplitComplete(tx, platform, start, end)
+			if err != nil {
+				return err
+			}
+			if !complete {
+				return ErrSupplierIselfBehind
+			}
+		}
+		usage, err := supplierUsage([]int{supplierID}, start, end, true)
 		if err != nil {
 			return err
 		}
@@ -1160,33 +1584,52 @@ func createSupplierAllocations(tx *gorm.DB, billID int, usage []supplierUsageRow
 	}
 	now := common.GetTimestamp()
 	channelIDs := make([]int, 0, len(parts))
+	external := false
 	for _, p := range parts {
-		channelIDs = append(channelIDs, p.row.ChannelId)
+		if p.row.Platform == PlatformLocal {
+			channelIDs = append(channelIDs, p.row.ChannelId)
+		} else {
+			external = true
+		}
 	}
-	var channels []Channel
-	if err := tx.Select("id, name").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
-		return err
+	names := make(map[SupplierChannelRef]string, len(parts))
+	if len(channelIDs) > 0 {
+		var channels []Channel
+		if err := tx.Select("id, name").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
+			return err
+		}
+		for _, channel := range channels {
+			names[SupplierChannelRef{Platform: PlatformLocal, ChannelId: channel.Id}] = channel.Name
+		}
 	}
-	names := make(map[int]string, len(channels))
-	for _, channel := range channels {
-		names[channel.Id] = channel.Name
+	if external {
+		catalog, err := loadExternalSupplierChannels("")
+		if err != nil {
+			return err
+		}
+		for ref, channel := range catalog {
+			names[ref] = channel.Name
+		}
 	}
 	for _, p := range parts {
-		channelName := names[p.row.ChannelId]
+		channelName := names[SupplierChannelRef{Platform: p.row.Platform, ChannelId: p.row.ChannelId}]
 		if channelName == "" {
 			channelName = "#" + strconv.Itoa(p.row.ChannelId)
 		}
 		estimated := decimal.NewFromInt(p.row.Quota).Div(decimal.NewFromFloat(common.QuotaPerUnit)).Mul(decimal.NewFromFloat(operation_setting.USDExchangeRate)).Mul(decimal.NewFromInt(supplierMicros)).IntPart()
-		if err := tx.Create(&SupplierBillAllocation{BillId: billID, ChannelId: p.row.ChannelId, ChannelName: channelName, UserId: p.row.UserId, Username: p.row.Username, ModelName: p.row.ModelName, QuotaMicros: p.row.Quota, EstimatedMicros: estimated, ActualMicros: p.floor, ShareMicros: decimal.NewFromInt(p.row.Quota).Mul(decimal.NewFromInt(supplierMicros)).Div(decimal.NewFromInt(sum)).IntPart(), CreatedAt: now}).Error; err != nil {
+		if err := tx.Create(&SupplierBillAllocation{BillId: billID, Platform: p.row.Platform, ChannelId: p.row.ChannelId, ChannelName: channelName, UserId: p.row.UserId, Username: p.row.Username, ModelName: p.row.ModelName, QuotaMicros: p.row.Quota, EstimatedMicros: estimated, ActualMicros: p.floor, ShareMicros: decimal.NewFromInt(p.row.Quota).Mul(decimal.NewFromInt(supplierMicros)).Div(decimal.NewFromInt(sum)).IntPart(), CreatedAt: now}).Error; err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// Allocations list this platform's channels first, like the bound channels.
+const supplierAllocationOrder = "CASE WHEN platform = '" + PlatformLocal + "' THEN 0 ELSE 1 END, platform, channel_id, model_name"
+
 func GetSupplierBillAllocations(billID int) ([]SupplierBillAllocation, error) {
 	var rows []SupplierBillAllocation
-	return rows, DB.Where("bill_id = ?", billID).Order("channel_id, model_name, user_id").Find(&rows).Error
+	return rows, DB.Where("bill_id = ?", billID).Order(supplierAllocationOrder + ", user_id").Find(&rows).Error
 }
 
 func supplierLogStatusCodeExpr() (string, bool) {
@@ -1322,17 +1765,18 @@ type SupplierBillDetail struct {
 }
 
 // aggregateAllocationsByChannelModel collapses the stored user+channel+model rows to one row per
-// bill+channel+model, summing the amounts. UserId/Username are left zero/empty on the result.
+// bill+platform+channel+model, summing the amounts. UserId/Username are left zero/empty on the result.
 func aggregateAllocationsByChannelModel(rows []SupplierBillAllocation) []SupplierBillAllocation {
 	type key struct {
 		billID    int
+		platform  string
 		channelID int
 		modelName string
 	}
 	order := make([]key, 0, len(rows))
 	merged := make(map[key]*SupplierBillAllocation, len(rows))
 	for _, row := range rows {
-		k := key{billID: row.BillId, channelID: row.ChannelId, modelName: row.ModelName}
+		k := key{billID: row.BillId, platform: row.Platform, channelID: row.ChannelId, modelName: row.ModelName}
 		existing, ok := merged[k]
 		if !ok {
 			copied := row
@@ -1375,7 +1819,7 @@ func GetSupplierBillDetail(supplierID int, month string) (*SupplierBillDetail, e
 		return nil, err
 	}
 	var rawAllocations []SupplierBillAllocation
-	if err := DB.Where("bill_id IN ?", ids).Order("channel_id, model_name").Find(&rawAllocations).Error; err != nil {
+	if err := DB.Where("bill_id IN ?", ids).Order(supplierAllocationOrder).Find(&rawAllocations).Error; err != nil {
 		return nil, err
 	}
 	// Allocations are stored per user + channel + model; the bill detail view is per channel + model,

@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/clickhouse"
 	"gorm.io/driver/mysql"
@@ -21,7 +22,7 @@ func newSupplierSQLite(t *testing.T, name string) func() {
 	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
 	DB = db
-	require.NoError(t, DB.AutoMigrate(&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}))
+	require.NoError(t, DB.AutoMigrate(&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}, &ExternalFlowData{}, &ExternalChannelCapability{}, &ExternalUsageSyncState{}, &User{}, &IselfHourlyUsage{}, &IselfHourlyFill{}))
 	return func() { DB, LOG_DB = previousDB, previousLog }
 }
 
@@ -31,8 +32,8 @@ func TestSupplierBillVersionAndAdjustmentRules(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open("file:supplier-billing-test?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
 	DB = db
-	require.NoError(t, DB.AutoMigrate(&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}))
-	require.NoError(t, DB.AutoMigrate(&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}))
+	require.NoError(t, DB.AutoMigrate(&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}, &ExternalFlowData{}, &ExternalChannelCapability{}, &ExternalUsageSyncState{}, &IselfHourlyUsage{}, &IselfHourlyFill{}))
+	require.NoError(t, DB.AutoMigrate(&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}, &ExternalFlowData{}, &ExternalChannelCapability{}, &ExternalUsageSyncState{}, &IselfHourlyUsage{}, &IselfHourlyFill{}))
 	require.True(t, DB.Migrator().HasTable(&QuotaData{}))
 
 	supplier := &Supplier{Name: "Azure Procurement", Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY"}
@@ -179,6 +180,209 @@ func TestSupplierAllocationSplitsByUser(t *testing.T) {
 	require.Equal(t, int64(4_000_000), detail.Allocations[0].QuotaMicros)
 }
 
+func TestSupplierSettlesExternalChannels(t *testing.T) {
+	restore := newSupplierSQLite(t, "supplier-external-channels")
+	defer restore()
+	checkExternalSupplierSettlement(t, "aitoken_jp", 5)
+}
+
+func TestSupplierChargesIselfUsageToApplicants(t *testing.T) {
+	restore := newSupplierSQLite(t, "supplier-iself-applicants")
+	defer restore()
+	checkIselfSupplierSettlement(t, "x1", 60, 300)
+}
+
+// checkIselfSupplierSettlement bills a channel on which the account gw<suffix> forwarded iSelf
+// requests: they are charged to al<suffix>, who they were made for, while a person without an
+// account stays with gw<suffix>, and the bill waits until every hour of the month is recorded.
+func checkIselfSupplierSettlement(t *testing.T, suffix string, channelID, userID int) {
+	start, end, err := supplierMonthWindow("2026-11")
+	require.NoError(t, err)
+	clean := func() {
+		require.NoError(t, DB.Where("platform = ? AND hour >= ? AND hour < ?", PlatformLocal, start, end).Delete(&IselfHourlyFill{}).Error)
+		require.NoError(t, DB.Where("platform = ? AND hour >= ? AND hour < ?", PlatformLocal, start, end).Delete(&IselfHourlyUsage{}).Error)
+	}
+	clean()
+	t.Cleanup(clean)
+	gateway := User{Id: userID, Username: "gw" + suffix, Password: "password-gw", AffCode: "aff-gw-" + suffix, Status: common.UserStatusEnabled}
+	alice := User{Id: userID + 1, Username: "al" + suffix, Password: "password-al", AffCode: "aff-al-" + suffix, Email: "al" + suffix + "@example.com", Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(&gateway).Error)
+	require.NoError(t, DB.Create(&alice).Error)
+	supplier := &Supplier{Name: "iSelf supplier " + suffix, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY"}
+	require.NoError(t, CreateSupplier(supplier))
+	require.NoError(t, DB.Create(&Channel{Id: channelID, Name: "iself-channel-" + suffix, Models: "model-i", Status: common.ChannelStatusEnabled}).Error)
+	require.NoError(t, AddSupplierChannels(supplier.Id, []SupplierChannelRef{{ChannelId: channelID}}, nil))
+	hour := start + 86400
+	require.NoError(t, DB.Create(&[]QuotaData{
+		{UserID: gateway.Id, Username: gateway.Username, ChannelID: channelID, ModelName: "model-i", Quota: 1_000_000, Count: 3, CreatedAt: hour},
+		{UserID: alice.Id, Username: alice.Username, ChannelID: channelID, ModelName: "model-i", Quota: 500_000, Count: 1, CreatedAt: hour},
+	}).Error)
+	require.NoError(t, ReplaceIselfHourlyUsage(PlatformLocal, hour, []IselfHourlyUsage{
+		{ForwarderID: int64(gateway.Id), Forwarder: gateway.Username, Applicant: alice.Username, ChannelID: channelID, ModelName: "model-i", Count: 2, Quota: 600_000},
+		{ForwarderID: int64(gateway.Id), Forwarder: gateway.Username, Applicant: "nobody" + suffix, ChannelID: channelID, ModelName: "model-i", Count: 1, Quota: 100_000},
+		{ForwarderID: int64(gateway.Id), Forwarder: gateway.Username, Applicant: alice.Username, ChannelID: channelID + 1, ModelName: "model-i", Count: 1, Quota: 5},
+	}))
+
+	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 100_000_000, RateMicros: supplierMicros}, 0, false)
+	require.NoError(t, err)
+	require.ErrorIs(t, ConfirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1), ErrSupplierIselfBehind)
+	fills := make([]IselfHourlyFill, 0, (end-start)/3600)
+	for h := start; h < end; h += 3600 {
+		if h != hour {
+			fills = append(fills, IselfHourlyFill{Platform: PlatformLocal, Hour: h})
+		}
+	}
+	require.NoError(t, DB.CreateInBatches(fills, 200).Error)
+	require.NoError(t, ConfirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
+
+	allocations, err := GetSupplierBillAllocations(bill.Id)
+	require.NoError(t, err)
+	byUser := map[string][2]int64{}
+	for _, allocation := range allocations {
+		byUser[allocation.Username] = [2]int64{allocation.QuotaMicros, allocation.ActualMicros}
+	}
+	// 1.1M of 1.5M quota is alice's: 73.333333 of 100, the remainder micro going to the larger fraction.
+	assert.Equal(t, map[string][2]int64{alice.Username: {1_100_000, 73_333_333}, gateway.Username: {400_000, 26_666_667}}, byUser)
+}
+
+// checkExternalSupplierSettlement binds this platform's channel `shared` and the external channel
+// `shared`+1 to one supplier and the external channel `shared` to another: a local and an external
+// channel with one id stay apart, external usage comes from the synced flow, and the admin
+// account's tests stay out of the bill.
+func checkExternalSupplierSettlement(t *testing.T, platform string, shared int) {
+	disabled := shared + 1
+	start, end, err := supplierMonthWindow("2026-11")
+	require.NoError(t, err)
+	hour := start + 86400
+	mixed := &Supplier{Name: "Mixed " + platform, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY"}
+	remote := &Supplier{Name: "Remote " + platform, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY"}
+	require.NoError(t, CreateSupplier(mixed))
+	require.NoError(t, CreateSupplier(remote))
+	require.NoError(t, DB.Create(&Channel{Id: shared, Name: "local-" + platform, Models: "model-a", Status: common.ChannelStatusEnabled}).Error)
+	// The platform lists `shared` as enabled; `disabled` only shows up in the flow.
+	require.NoError(t, DB.Create(&ExternalChannelCapability{Platform: platform, RemoteChannelID: shared, RemoteChannelName: "remote-enabled", ModelName: "model-a"}).Error)
+	require.NoError(t, DB.Create(&[]ExternalFlowData{
+		{Platform: platform, RemoteUserID: 1, LocalUserID: 12, RemoteUsername: "bob", RemoteChannelID: shared, ModelName: "model-a", WindowStart: hour, WindowEnd: hour + 3599, Count: 1, Quota: 1_000_000},
+		{Platform: platform, RemoteUserID: 1, LocalUserID: 12, RemoteUsername: "bob", RemoteChannelID: disabled, RemoteChannelName: "remote-disabled", ModelName: "model-b", WindowStart: hour, WindowEnd: hour + 3599, Count: 1, Quota: 1_000_000},
+		{Platform: platform, RemoteUserID: 1, LocalUserID: 12, RemoteUsername: "bob", RemoteChannelID: disabled, ModelName: "model-b", WindowStart: end, WindowEnd: end + 3599, Count: 1, Quota: 9_000_000},
+		{Platform: platform, RemoteUserID: 2, RemoteUsername: "Admin", RemoteChannelID: disabled, ModelName: "model-b", WindowStart: hour, WindowEnd: hour + 3599, Count: 1, Quota: 9_000_000},
+	}).Error)
+	require.NoError(t, DB.Create(&[]QuotaData{
+		{UserID: 11, Username: "alice", ChannelID: shared, ModelName: "model-a", Quota: 3_000_000, Count: 1, CreatedAt: hour},
+		{UserID: 1, Username: "admin", ChannelID: shared, ModelName: "model-a", Quota: 5_000_000, Count: 1, CreatedAt: hour},
+	}).Error)
+
+	available, err := GetAvailableSupplierChannelRows(platform)
+	require.NoError(t, err)
+	require.Len(t, available, 2)
+	assert.Equal(t, []any{disabled, "remote-disabled", "unavailable"}, []any{available[0]["id"], available[0]["name"], available[0]["service_status"]})
+	assert.Equal(t, []any{shared, "remote-enabled", "no_data"}, []any{available[1]["id"], available[1]["name"], available[1]["service_status"]})
+	require.ErrorIs(t, AddSupplierChannels(mixed.Id, []SupplierChannelRef{{Platform: platform, ChannelId: shared + 100}}, nil), gorm.ErrRecordNotFound)
+	require.NoError(t, AddSupplierChannels(mixed.Id, []SupplierChannelRef{{ChannelId: shared}, {Platform: strings.ToUpper(platform), ChannelId: disabled}}, map[string]string{platform: "Remote"}))
+	require.NoError(t, AddSupplierChannels(remote.Id, []SupplierChannelRef{{Platform: platform, ChannelId: shared}}, nil))
+	require.ErrorIs(t, AddSupplierChannels(remote.Id, []SupplierChannelRef{{Platform: platform, ChannelId: disabled}}, nil), ErrSupplierChannelConflict)
+	var added SupplierOperationLog
+	require.NoError(t, DB.Where("supplier_id = ? AND action = ?", mixed.Id, "channels.add").First(&added).Error)
+	assert.Contains(t, added.Params, "Remote / remote-disabled")
+
+	rows, err := GetSupplierChannelRows(mixed.Id)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, []any{PlatformLocal, shared}, []any{rows[0]["platform"], rows[0]["id"]})
+	assert.Equal(t, []any{platform, disabled, "remote-disabled", "model-b", "unavailable"}, []any{rows[1]["platform"], rows[1]["id"], rows[1]["name"], rows[1]["models"], rows[1]["service_status"]})
+	listed, _, err := ListSuppliers(platform, "", nil, 1, 10)
+	require.NoError(t, err)
+	statuses := map[int][2]any{}
+	for _, supplier := range listed {
+		statuses[supplier.Id] = [2]any{supplier.ChannelCount, supplier.ServiceStatus}
+	}
+	assert.Equal(t, [2]any{int64(2), "unavailable"}, statuses[mixed.Id])
+	assert.Equal(t, [2]any{int64(1), "no_data"}, statuses[remote.Id])
+
+	// mixed: alice 3M locally + bob 1M on the disabled channel; remote: bob 1M on the shared id.
+	settlement, err := GetSupplierSettlementRows("2026-11")
+	require.NoError(t, err)
+	estimates := map[int]int64{}
+	for _, row := range settlement {
+		estimates[row.SupplierId] = row.EstimatedMicros
+	}
+	assert.Equal(t, int64(58_400_000), estimates[mixed.Id])
+	assert.Equal(t, int64(14_600_000), estimates[remote.Id])
+
+	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: mixed.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 40_000_000, RateMicros: supplierMicros}, 0, false)
+	require.NoError(t, err)
+	require.ErrorIs(t, ConfirmSupplierBill(mixed.Id, bill.Id, bill.Version, 1), ErrSupplierExternalBehind)
+	require.NoError(t, DB.Create(&ExternalUsageSyncState{Platform: platform, LastSuccessEnd: end + 3600}).Error)
+	require.NoError(t, ConfirmSupplierBill(mixed.Id, bill.Id, bill.Version, 1))
+	allocations, err := GetSupplierBillAllocations(bill.Id)
+	require.NoError(t, err)
+	require.Len(t, allocations, 2)
+	byPlatform := map[string][]any{}
+	for _, allocation := range allocations {
+		byPlatform[allocation.Platform] = []any{allocation.ChannelId, allocation.ChannelName, allocation.UserId, allocation.Username, allocation.ActualMicros}
+	}
+	assert.Equal(t, []any{shared, "local-" + platform, 11, "alice", int64(30_000_000)}, byPlatform[PlatformLocal])
+	assert.Equal(t, []any{disabled, "remote-disabled", 12, "bob", int64(10_000_000)}, byPlatform[platform])
+	detail, err := GetSupplierBillDetail(mixed.Id, "2026-11")
+	require.NoError(t, err)
+	require.Len(t, detail.Allocations, 2)
+	assert.Equal(t, []string{PlatformLocal, platform}, []string{detail.Allocations[0].Platform, detail.Allocations[1].Platform})
+
+	require.NoError(t, RemoveSupplierChannel(mixed.Id, SupplierChannelRef{Platform: platform, ChannelId: disabled}, nil))
+	rows, err = GetSupplierChannelRows(mixed.Id)
+	require.NoError(t, err)
+	assert.Len(t, rows, 1)
+	require.ErrorContains(t, DeleteSupplier(remote.Id), "bound channels")
+}
+
+// Bindings made before external channels could be bound become this platform's, and a channel id
+// alone stops being unique, so an external channel may share the id of a local one.
+func TestSupplierChannelPlatformMigration(t *testing.T) {
+	type legacySupplierChannel struct {
+		Id         int
+		SupplierId int   `gorm:"not null;index:uk_supplier_channel,priority:1"`
+		ChannelId  int   `gorm:"not null;uniqueIndex:uk_supplier_channel_id"`
+		CreatedAt  int64 `gorm:"bigint"`
+	}
+	tests := []struct {
+		name string
+		dsn  string
+		open func(string) gorm.Dialector
+	}{
+		{name: "sqlite", dsn: "file:supplier-channel-migration?mode=memory&cache=shared", open: sqlite.Open},
+		{name: "mysql", dsn: os.Getenv("TEST_MYSQL_DSN"), open: mysql.Open},
+		{name: "postgresql", dsn: os.Getenv("TEST_POSTGRES_DSN"), open: func(dsn string) gorm.Dialector { return postgres.Open(dsn) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.dsn == "" {
+				t.Skipf("%s DSN not configured", tc.name)
+			}
+			db, err := gorm.Open(tc.open(tc.dsn), &gorm.Config{})
+			require.NoError(t, err)
+			previousDB := DB
+			DB = db
+			t.Cleanup(func() { DB = previousDB })
+			require.NoError(t, DB.Migrator().DropTable("supplier_channels"))
+			require.NoError(t, DB.AutoMigrate(&Supplier{}))
+			require.NoError(t, DB.Table("supplier_channels").AutoMigrate(&legacySupplierChannel{}))
+			require.NoError(t, DB.Table("supplier_channels").Create(&legacySupplierChannel{SupplierId: 1, ChannelId: 5, CreatedAt: 1}).Error)
+			for range 2 {
+				require.NoError(t, DB.AutoMigrate(&SupplierChannel{}))
+				require.NoError(t, dropReplacedUniqueIndexes())
+			}
+			assert.False(t, DB.Migrator().HasIndex(&SupplierChannel{}, "uk_supplier_channel_id"))
+			assert.True(t, DB.Migrator().HasIndex(&SupplierChannel{}, "uk_supplier_platform_channel"))
+			var rows []SupplierChannel
+			require.NoError(t, DB.Find(&rows).Error)
+			require.Len(t, rows, 1)
+			assert.Equal(t, [3]any{1, PlatformLocal, 5}, [3]any{rows[0].SupplierId, rows[0].Platform, rows[0].ChannelId})
+			assert.Error(t, DB.Create(&SupplierChannel{SupplierId: 2, Platform: PlatformLocal, ChannelId: 5}).Error)
+			assert.NoError(t, DB.Create(&SupplierChannel{SupplierId: 2, Platform: "aitoken_jp", ChannelId: 5}).Error)
+		})
+	}
+}
+
 func TestSupplierDatabaseMatrix(t *testing.T) {
 	tests := []struct {
 		name string
@@ -195,15 +399,20 @@ func TestSupplierDatabaseMatrix(t *testing.T) {
 			}
 			db, err := gorm.Open(tc.open(tc.dsn), &gorm.Config{})
 			require.NoError(t, err)
-			previousDB, previousLog, previousLogType := DB, LOG_DB, common.LogDatabaseType()
+			previousDB, previousLog, previousMainType, previousLogType := DB, LOG_DB, common.MainDatabaseType(), common.LogDatabaseType()
 			DB, LOG_DB = db, db
+			dbType := common.DatabaseTypePostgreSQL
 			if tc.name == "mysql" {
-				common.SetLogDatabaseType(common.DatabaseTypeMySQL)
-			} else {
-				common.SetLogDatabaseType(common.DatabaseTypePostgreSQL)
+				dbType = common.DatabaseTypeMySQL
 			}
-			t.Cleanup(func() { DB, LOG_DB = previousDB, previousLog; common.SetLogDatabaseType(previousLogType) })
-			models := []any{&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}, &Log{}}
+			common.SetDatabaseTypes(dbType, dbType)
+			initCol()
+			t.Cleanup(func() {
+				DB, LOG_DB = previousDB, previousLog
+				common.SetDatabaseTypes(previousMainType, previousLogType)
+				initCol()
+			})
+			models := []any{&Supplier{}, &SupplierChannel{}, &SupplierBill{}, &SupplierBillAdjustment{}, &SupplierBillAllocation{}, &SupplierOperationLog{}, &QuotaData{}, &Channel{}, &ExternalFlowData{}, &ExternalChannelCapability{}, &ExternalUsageSyncState{}, &User{}, &IselfHourlyUsage{}, &IselfHourlyFill{}, &Log{}}
 			require.NoError(t, DB.AutoMigrate(models...))
 			require.NoError(t, DB.AutoMigrate(models...))
 			runSuffix := strconv.FormatInt(time.Now().UnixNano(), 10)
@@ -233,8 +442,8 @@ func TestSupplierDatabaseMatrix(t *testing.T) {
 			require.NoError(t, DB.Create(&other).Error)
 			require.NoError(t, DB.Create(&Channel{Id: conflictChannelID, Name: "matrix-conflict-" + runSuffix, Models: "matrix-model", Status: common.ChannelStatusEnabled}).Error)
 			require.NoError(t, DB.Create(&SupplierChannel{SupplierId: other.Id, ChannelId: conflictChannelID}).Error)
-			require.ErrorIs(t, AddSupplierChannels(supplier.Id, []int{conflictChannelID}), ErrSupplierChannelConflict)
-			require.NoError(t, AddSupplierChannels(supplier.Id, []int{channelID}))
+			require.ErrorIs(t, AddSupplierChannels(supplier.Id, []SupplierChannelRef{{ChannelId: conflictChannelID}}, nil), ErrSupplierChannelConflict)
+			require.NoError(t, AddSupplierChannels(supplier.Id, []SupplierChannelRef{{ChannelId: channelID}}, nil))
 			var operationCount int64
 			require.NoError(t, DB.Model(&SupplierOperationLog{}).Where("supplier_id = ? AND action = ?", supplier.Id, "channels.add").Count(&operationCount).Error)
 			require.GreaterOrEqual(t, operationCount, int64(1))
@@ -265,6 +474,8 @@ func TestSupplierDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, detail.Allocations, 1)
 			require.Equal(t, bill.CNYAmountMicros, detail.Allocations[0].ActualMicros)
+			checkExternalSupplierSettlement(t, "jp"+runSuffix, channelID+10)
+			checkIselfSupplierSettlement(t, runSuffix, channelID+20, channelID+30)
 		})
 	}
 }
@@ -281,7 +492,7 @@ func TestSupplierReviewRegressionScenarios(t *testing.T) {
 
 	channel := &Channel{Id: 501, Name: "review-channel", Models: "same,same,other", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(channel).Error)
-	require.NoError(t, AddSupplierChannels(rebuilt.Id, []int{channel.Id}))
+	require.NoError(t, AddSupplierChannels(rebuilt.Id, []SupplierChannelRef{{ChannelId: channel.Id}}, nil))
 	rows, _, err := ListSuppliers("rebuild", "", nil, 1, 10)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
@@ -311,11 +522,11 @@ func TestSupplierReviewRegressionScenarios(t *testing.T) {
 
 	other := &Supplier{Name: "Other Supplier", Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY"}
 	require.NoError(t, CreateSupplier(other))
-	require.ErrorIs(t, AddSupplierChannels(other.Id, []int{channel.Id}), ErrSupplierChannelConflict)
+	require.ErrorIs(t, AddSupplierChannels(other.Id, []SupplierChannelRef{{ChannelId: channel.Id}}, nil), ErrSupplierChannelConflict)
 
 	deleted := &Channel{Id: 502, Name: "deleted-before-settle", Models: "gone", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(deleted).Error)
-	require.NoError(t, AddSupplierChannels(rebuilt.Id, []int{deleted.Id}))
+	require.NoError(t, AddSupplierChannels(rebuilt.Id, []SupplierChannelRef{{ChannelId: deleted.Id}}, nil))
 	require.NoError(t, DB.Unscoped().Delete(deleted).Error)
 	require.NoError(t, DB.Create(&QuotaData{ChannelID: deleted.Id, ModelName: "gone", Quota: 500000, CreatedAt: mustSupplierMonthTimestamp("2026-11")}).Error)
 	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: rebuilt.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 10_000_000, RateMicros: supplierMicros}, 1, false)

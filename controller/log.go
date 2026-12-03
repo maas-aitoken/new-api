@@ -144,6 +144,19 @@ func GetAllLogs(c *gin.Context) {
 	return
 }
 
+// externalUserLogQuery is the self log search of an external platform, or nil for this platform's.
+func externalUserLogQuery(c *gin.Context, filter model.LogFilter, pageInfo *common.PageInfo) *service.ExternalUserLogQuery {
+	platform := usagePlatformFromQuery(c)
+	if platform == model.PlatformLocal {
+		return nil
+	}
+	return &service.ExternalUserLogQuery{
+		Platform: platform, UserID: c.GetInt("id"), Page: pageInfo.GetPage(), PageSize: pageInfo.GetPageSize(),
+		Type: filter.Type, StartTimestamp: filter.StartTimestamp, EndTimestamp: filter.EndTimestamp,
+		ModelName: filter.ModelName, Group: filter.Group, RequestID: filter.RequestId, AutoRouted: filter.AutoRouted,
+	}
+}
+
 func GetUserLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	filter := logFilterFromQuery(c, false)
@@ -158,6 +171,18 @@ func GetUserLogs(c *gin.Context) {
 			return
 		}
 		filter.StartTimestamp = startTimestamp
+	}
+	if query := externalUserLogQuery(c, filter, pageInfo); query != nil {
+		logs, total, err := service.ListExternalUserLogs(c.Request.Context(), *query)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		model.FillLogVendors(logs)
+		pageInfo.SetTotal(int(total))
+		pageInfo.SetItems(logs)
+		common.ApiSuccess(c, pageInfo)
+		return
 	}
 	logs, total, err := model.GetUserLogs(c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
@@ -329,6 +354,16 @@ func GetLogsSelfStat(c *gin.Context) {
 	group := c.Query("group")
 	streamError, retry, ok := parseLogSpecialFilters(c, false)
 	if !ok || !validateLogSpecialFilterTimeRange(c, streamError, retry, startTimestamp, endTimestamp) {
+		return
+	}
+	filter := model.LogFilter{StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ModelName: modelName, Group: group, RequestId: c.Query("request_id"), AutoRouted: autoRoutedFromQuery(c)}
+	if query := externalUserLogQuery(c, filter, &common.PageInfo{}); query != nil {
+		stat, err := service.GetExternalUserLogStat(c.Request.Context(), *query)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, stat)
 		return
 	}
 	iselfOnly, _ := strconv.ParseBool(c.Query("iself"))

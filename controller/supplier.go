@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 )
@@ -181,17 +182,49 @@ func GetSupplier(c *gin.Context) {
 	}
 	common.ApiSuccess(c, supplierToJSON(*s))
 }
+
+type supplierPlatform struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+// supplierPlatforms lists this platform and the configured external ones with their labels.
+func supplierPlatforms() ([]supplierPlatform, map[string]string) {
+	platforms := []supplierPlatform{{Value: model.PlatformLocal}}
+	labels := make(map[string]string)
+	configs, err := service.LoadExternalPlatformConfigs()
+	if err != nil {
+		common.SysError(common.LogText("failed to load external platforms for suppliers: %s", err.Error()))
+		return platforms, labels
+	}
+	for _, config := range configs {
+		labels[config.Name] = config.Label
+		platforms = append(platforms, supplierPlatform{Value: config.Name, Label: model.SupplierPlatformLabel(labels, config.Name)})
+	}
+	return platforms, labels
+}
+
 func GetSupplierChannels(c *gin.Context) {
 	id, ok := supplierID(c)
 	if !ok {
 		return
 	}
-	rows, err := model.GetSupplierChannelRows(id, c.Query("available") == "true")
+	var rows []map[string]any
+	var err error
+	if c.Query("available") == "true" {
+		rows, err = model.GetAvailableSupplierChannelRows(c.Query("platform"))
+	} else {
+		rows, err = model.GetSupplierChannelRows(id)
+	}
 	if err != nil {
 		supplierError(c, err)
 		return
 	}
-	common.ApiSuccess(c, gin.H{"items": rows})
+	platforms, labels := supplierPlatforms()
+	for _, row := range rows {
+		row["platform_label"] = model.SupplierPlatformLabel(labels, row["platform"].(string))
+	}
+	common.ApiSuccess(c, gin.H{"items": rows, "platforms": platforms})
 }
 func AddSupplierChannels(c *gin.Context) {
 	id, ok := supplierID(c)
@@ -199,13 +232,20 @@ func AddSupplierChannels(c *gin.Context) {
 		return
 	}
 	var req struct {
+		Channels []model.SupplierChannelRef `json:"channels"`
+		// This platform's channel ids, as sent before external channels could be bound.
 		ChannelIds []int `json:"channel_ids"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		supplierError(c, err)
 		return
 	}
-	if err := model.AddSupplierChannels(id, req.ChannelIds, c.GetInt("id")); err != nil {
+	refs := req.Channels
+	for _, channelID := range req.ChannelIds {
+		refs = append(refs, model.SupplierChannelRef{Platform: model.PlatformLocal, ChannelId: channelID})
+	}
+	_, labels := supplierPlatforms()
+	if err := model.AddSupplierChannels(id, refs, labels, c.GetInt("id")); err != nil {
 		supplierError(c, err)
 		return
 	}
@@ -221,7 +261,8 @@ func RemoveSupplierChannel(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
-	if err := model.RemoveSupplierChannel(id, channelID, c.GetInt("id")); err != nil {
+	_, labels := supplierPlatforms()
+	if err := model.RemoveSupplierChannel(id, model.SupplierChannelRef{Platform: c.Query("platform"), ChannelId: channelID}, labels, c.GetInt("id")); err != nil {
 		supplierError(c, err)
 		return
 	}
@@ -287,6 +328,10 @@ func GetSupplierBillDetail(c *gin.Context) {
 	if err != nil {
 		supplierError(c, err)
 		return
+	}
+	_, labels := supplierPlatforms()
+	for i := range detail.Allocations {
+		detail.Allocations[i].PlatformLabel = model.SupplierPlatformLabel(labels, detail.Allocations[i].Platform)
 	}
 	common.ApiSuccess(c, supplierBillDetailToJSON(detail))
 }
@@ -396,6 +441,10 @@ func GetSupplierAllocations(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
+	_, labels := supplierPlatforms()
+	for i := range rows {
+		rows[i].PlatformLabel = model.SupplierPlatformLabel(labels, rows[i].Platform)
+	}
 	common.ApiSuccess(c, rows)
 }
 func GetSupplierMonitoring(c *gin.Context) {
@@ -403,7 +452,7 @@ func GetSupplierMonitoring(c *gin.Context) {
 	if !ok {
 		return
 	}
-	channels, err := model.GetSupplierChannelRows(id, false)
+	channels, err := model.GetSupplierChannelRows(id)
 	if err != nil {
 		supplierError(c, err)
 		return
@@ -436,8 +485,14 @@ func GetSupplierMonitoring(c *gin.Context) {
 		supplierError(c, errors.New("Invalid monitoring range"))
 		return
 	}
+	// External platforms sync no failures or latency, so only this platform's channels are monitored.
 	ids := make([]int, 0, len(channels))
+	externalChannels := 0
 	for _, channel := range channels {
+		if channel["platform"] != model.PlatformLocal {
+			externalChannels++
+			continue
+		}
 		ids = append(ids, channel["id"].(int))
 	}
 	result, err := model.QuerySupplierMonitoring(ids, rangeName, start, end)
@@ -445,5 +500,5 @@ func GetSupplierMonitoring(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
-	common.ApiSuccess(c, gin.H{"window": result.Range, "start": result.Start, "end": result.End, "success_rate": result.SuccessRate, "request_total": result.RequestTotal, "average_first_token_latency": result.AverageFirstTokenLatency, "rpm": result.RPM, "tpm": result.TPM, "cache_hit_rate": result.CacheHitRate, "success_trend": result.SuccessTrend, "request_trend": result.RequestTrend, "error_codes": result.ErrorCodes, "channels": result.Channels})
+	common.ApiSuccess(c, gin.H{"external_channels": externalChannels, "window": result.Range, "start": result.Start, "end": result.End, "success_rate": result.SuccessRate, "request_total": result.RequestTotal, "average_first_token_latency": result.AverageFirstTokenLatency, "rpm": result.RPM, "tpm": result.TPM, "cache_hit_rate": result.CacheHitRate, "success_trend": result.SuccessTrend, "request_trend": result.RequestTrend, "error_codes": result.ErrorCodes, "channels": result.Channels})
 }

@@ -8,19 +8,23 @@ import (
 	"gorm.io/gorm"
 )
 
+// PlatformLocal names this deployment beside the external platforms, which go by the names of
+// their sync configs.
+const PlatformLocal = "local"
+
 // ExternalQuotaData stores hourly usage from a remote new-api.
 type ExternalQuotaData struct {
 	ID                     int64   `json:"id" gorm:"primaryKey"`
-	Platform               string  `json:"platform" gorm:"type:varchar(32);not null;uniqueIndex:idx_external_quota_key,priority:1;index"`
-	RemoteUserID           int64   `json:"remote_user_id" gorm:"not null;uniqueIndex:idx_external_quota_key,priority:2;index"`
+	Platform               string  `json:"platform" gorm:"type:varchar(32);not null;uniqueIndex:idx_external_quota_row,priority:1;index"`
+	RemoteUserID           int64   `json:"remote_user_id" gorm:"not null;uniqueIndex:idx_external_quota_row,priority:2;index"`
 	RemoteUsername         string  `json:"remote_username" gorm:"type:varchar(128);not null;default:'';index"`
 	LocalUserID            int     `json:"local_user_id" gorm:"not null;default:0;index"`
-	ModelName              string  `json:"model_name" gorm:"type:varchar(191);not null;default:'';uniqueIndex:idx_external_quota_key,priority:3;index"`
-	CreatedAt              int64   `json:"created_at" gorm:"not null;uniqueIndex:idx_external_quota_key,priority:4;index"`
-	RemoteTokenID          int     `json:"remote_token_id" gorm:"not null;default:0;uniqueIndex:idx_external_quota_key,priority:5;index"`
-	RemoteChannelID        int     `json:"remote_channel_id" gorm:"not null;default:0;uniqueIndex:idx_external_quota_key,priority:6;index"`
+	ModelName              string  `json:"model_name" gorm:"type:varchar(191);not null;default:'';uniqueIndex:idx_external_quota_row,priority:3;index"`
+	CreatedAt              int64   `json:"created_at" gorm:"not null;uniqueIndex:idx_external_quota_row,priority:4;index"`
+	RemoteTokenID          int     `json:"remote_token_id" gorm:"not null;default:0;uniqueIndex:idx_external_quota_row,priority:5;index"`
+	RemoteChannelID        int     `json:"remote_channel_id" gorm:"not null;default:0;uniqueIndex:idx_external_quota_row,priority:6;index"`
 	RemoteChannelName      string  `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
-	NodeName               string  `json:"node_name" gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_external_quota_key,priority:7"`
+	NodeName               string  `json:"node_name" gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_external_quota_row,priority:7"`
 	TokenUsed              int64   `json:"token_used" gorm:"not null;default:0"`
 	Count                  int64   `json:"count" gorm:"not null;default:0"`
 	Quota                  int64   `json:"quota" gorm:"not null;default:0"`
@@ -37,6 +41,8 @@ type ExternalQuotaData struct {
 	FailedCount            int64   `json:"failed_count" gorm:"not null;default:0"`
 	LastCalledAt           int64   `json:"last_called_at" gorm:"not null;default:0"`
 	CostMultiplierSnapshot float64 `json:"cost_multiplier_snapshot" gorm:"type:decimal(20,8);not null;default:0"` // rate applied to the list price: 1 = charged by the remote, 0 = not priced yet
+	// Set on iSelf usage moved from its forwarding account to this person.
+	IselfApplicant string `json:"iself_applicant" gorm:"type:varchar(191);not null;default:'';uniqueIndex:idx_external_quota_row,priority:8"`
 }
 
 func (ExternalQuotaData) TableName() string { return "external_quota_data" }
@@ -77,22 +83,25 @@ func (ExternalChannelCapability) TableName() string { return "external_channel_c
 
 type ExternalFlowData struct {
 	ID              int64  `json:"id" gorm:"primaryKey"`
-	Platform        string `json:"platform" gorm:"type:varchar(32);not null;uniqueIndex:idx_external_flow,priority:1"`
-	RemoteUserID    int64  `json:"remote_user_id" gorm:"not null;uniqueIndex:idx_external_flow,priority:2"`
+	Platform        string `json:"platform" gorm:"type:varchar(32);not null;uniqueIndex:idx_external_flow_row,priority:1"`
+	RemoteUserID    int64  `json:"remote_user_id" gorm:"not null;uniqueIndex:idx_external_flow_row,priority:2"`
 	LocalUserID     int    `json:"local_user_id" gorm:"not null;default:0;index"`
 	RemoteUsername  string `json:"remote_username" gorm:"type:varchar(128);not null;default:''"`
-	RemoteTokenID   int    `json:"remote_token_id" gorm:"not null;uniqueIndex:idx_external_flow,priority:3"`
-	RemoteChannelID int    `json:"remote_channel_id" gorm:"not null;uniqueIndex:idx_external_flow,priority:4"`
-	ModelName       string `json:"model_name" gorm:"type:varchar(191);not null;uniqueIndex:idx_external_flow,priority:5"`
-	UseGroup        string `json:"use_group" gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_external_flow,priority:6"`
-	WindowStart     int64  `json:"window_start" gorm:"not null;uniqueIndex:idx_external_flow,priority:7"`
-	WindowEnd       int64  `json:"window_end" gorm:"not null;uniqueIndex:idx_external_flow,priority:8"`
+	RemoteTokenID   int    `json:"remote_token_id" gorm:"not null;uniqueIndex:idx_external_flow_row,priority:3"`
+	RemoteChannelID int    `json:"remote_channel_id" gorm:"not null;uniqueIndex:idx_external_flow_row,priority:4"`
+	ModelName       string `json:"model_name" gorm:"type:varchar(191);not null;uniqueIndex:idx_external_flow_row,priority:5"`
+	UseGroup        string `json:"use_group" gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_external_flow_row,priority:6"`
+	WindowStart     int64  `json:"window_start" gorm:"not null;uniqueIndex:idx_external_flow_row,priority:7"`
+	WindowEnd       int64  `json:"window_end" gorm:"not null;uniqueIndex:idx_external_flow_row,priority:8"`
 	TokenUsed       int64  `json:"token_used" gorm:"not null;default:0"`
 	Count           int64  `json:"count" gorm:"not null;default:0"`
 	Quota           int64  `json:"quota" gorm:"not null;default:0"`
 	ListQuotaDelta  int64  `json:"list_quota_delta" gorm:"not null;default:0"` // list price minus Quota
 	// Multiplier applied to the list price: 1 = charged by the remote, 0 = not priced yet.
-	CostMultiplier float64 `json:"cost_multiplier" gorm:"not null;default:0"`
+	CostMultiplier    float64 `json:"cost_multiplier" gorm:"not null;default:0"`
+	RemoteChannelName string  `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
+	// Set on iSelf usage moved from its forwarding account to this person.
+	IselfApplicant string `json:"iself_applicant" gorm:"type:varchar(191);not null;default:'';uniqueIndex:idx_external_flow_row,priority:9"`
 }
 
 func (ExternalFlowData) TableName() string { return "external_flow_data" }
@@ -247,6 +256,9 @@ func GetExternalFlowData(start, end int64, userID int, platform string) ([]*Flow
 		if item == nil {
 			item = &FlowQuotaData{UserID: row.LocalUserID, Username: row.RemoteUsername, TokenID: row.RemoteTokenID, ChannelID: row.RemoteChannelID, ModelName: row.ModelName, UseGroup: row.UseGroup}
 			grouped[key] = item
+		}
+		if item.ChannelName == "" {
+			item.ChannelName = row.RemoteChannelName
 		}
 		item.TokenUsed += int(row.TokenUsed)
 		item.Count += int(row.Count)

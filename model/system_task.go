@@ -27,6 +27,7 @@ const (
 	SystemTaskTypeAutoRouterRank       = "autorouter_rank"
 	SystemTaskTypeSSOUserSync          = "sso_user_sync"
 	SystemTaskTypeExternalUsageSync    = "external_usage_sync"
+	SystemTaskTypeIselfHourlyFill      = "iself_hourly_fill"
 	SystemTaskTypeSubscriptionUsage    = "subscription_usage_alert"
 	SystemTaskTypeResourcePoolAlert    = "resource_pool_alert"
 	SystemTaskTypeChannelQuotaAlert    = "channel_quota_alert"

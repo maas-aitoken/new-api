@@ -39,6 +39,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(autoRouterRankHandler{})
 	service.RegisterSystemTaskHandler(ssoUserSyncHandler{})
 	service.RegisterSystemTaskHandler(externalUsageSyncHandler{})
+	service.RegisterSystemTaskHandler(iselfHourlyFillHandler{})
 	service.RegisterSystemTaskHandler(subscriptionUsageAlertHandler{})
 	service.RegisterSystemTaskHandler(resourcePoolAlertHandler{})
 	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
@@ -118,6 +119,26 @@ func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.System
 		status = model.SystemTaskStatusFailed
 	}
 	finishSystemTaskHandler(task, runnerID, status, result, err)
+}
+
+// iselfHourlyFillHandler records this platform's hourly iSelf usage for supplier settlement.
+type iselfHourlyFillHandler struct{}
+
+func (iselfHourlyFillHandler) Type() string { return model.SystemTaskTypeIselfHourlyFill }
+
+func (iselfHourlyFillHandler) Enabled() bool { return true }
+
+func (iselfHourlyFillHandler) Interval() time.Duration { return 10 * time.Minute }
+
+func (iselfHourlyFillHandler) NewPayload() any { return nil }
+
+func (iselfHourlyFillHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	hours, err := model.FillLocalIselfHours(common.GetTimestamp())
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]any{"hours": hours}, err)
 }
 
 type externalUsageSyncHandler struct{}
