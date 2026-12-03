@@ -222,8 +222,14 @@ func (row attributedUsageRow) chartQuotaData() *QuotaData {
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) ([]*QuotaData, error) {
+	return GetQuotaDataByUserIdFiltered(userId, startTime, endTime, "", 0)
+}
+
+// GetQuotaDataByUserIdFiltered narrows the chart rows to one model and/or API key.
+func GetQuotaDataByUserIdFiltered(userId int, startTime int64, endTime int64, modelName string, tokenID int) ([]*QuotaData, error) {
 	rows, err := loadAttributedUsage(attributedUsageQuery{
-		Start: startTime, End: endTime, Scope: usageScope{UserID: userId}, ByModel: true, ByHour: true,
+		Start: startTime, End: endTime, ModelName: modelName, TokenID: tokenID,
+		Scope: usageScope{UserID: userId}, ByModel: true, ByHour: true,
 	})
 	if err != nil {
 		return nil, err

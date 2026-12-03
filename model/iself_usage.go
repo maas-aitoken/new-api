@@ -217,7 +217,8 @@ func (m iselfMove) metrics() UsageMetrics {
 
 // loadIselfMoves returns iSelf consumption recorded under another account than
 // the email's; selfID > 0 keeps only moves into or out of that account.
-func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfEmail string) ([]iselfMove, error) {
+// tokenID > 0 keeps only moves of that API key.
+func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfEmail string, tokenID int) ([]iselfMove, error) {
 	if !logsHaveIselfEmail() {
 		return nil, nil
 	}
@@ -253,6 +254,9 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 		Where(iselfEmailExpr + " <> ''")
 	if modelName = strings.TrimSpace(modelName); modelName != "" {
 		query = query.Where("logs.model_name = ?", modelName)
+	}
+	if tokenID > 0 {
+		query = query.Where("logs.token_id = ?", tokenID)
 	}
 	if selfID > 0 {
 		if selfEmail == "" {

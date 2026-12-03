@@ -108,9 +108,11 @@ type attributedUsageQuery struct {
 	Start     int64
 	End       int64
 	ModelName string
-	Scope     usageScope
-	ByModel   bool
-	ByHour    bool
+	// TokenID > 0 keeps only the usage of that API key.
+	TokenID int
+	Scope   usageScope
+	ByModel bool
+	ByHour  bool
 }
 
 type attributedUsageRow struct {
@@ -159,6 +161,9 @@ func loadAttributedUsage(q attributedUsageQuery) ([]attributedUsageRow, error) {
 	if modelName := strings.TrimSpace(q.ModelName); modelName != "" {
 		query = query.Where("quota_data.model_name = ?", modelName)
 	}
+	if q.TokenID > 0 {
+		query = query.Where("quota_data.token_id = ?", q.TokenID)
+	}
 	rows := make([]attributedUsageRow, 0)
 	err := q.Scope.Org.apply(query).
 		Select(strings.Join(selects, ", ") + ", " + usageUserAttributesSelect + ", " + usageMetricsSelect +
@@ -177,7 +182,7 @@ func loadAttributedUsage(q attributedUsageQuery) ([]attributedUsageRow, error) {
 		}
 		selfEmail = NormalizeEmail(email)
 	}
-	moves, err := loadIselfMoves(q.Start, q.End, q.ModelName, q.ByModel, q.ByHour, q.Scope.UserID, selfEmail)
+	moves, err := loadIselfMoves(q.Start, q.End, q.ModelName, q.ByModel, q.ByHour, q.Scope.UserID, selfEmail, q.TokenID)
 	if err != nil {
 		return nil, err
 	}
@@ -337,6 +342,8 @@ type UsageAnalyticsParams struct {
 	// UserIDs restricts to these accounts; nil means all.
 	UserIDs  []int
 	Platform string
+	// TokenID > 0 keeps only the usage of that API key (local platform).
+	TokenID int
 }
 
 // GetUsageAnalytics aggregates hourly quota data in [Start, End].
@@ -361,6 +368,9 @@ func GetUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResult, erro
 		}
 		if modelName := strings.TrimSpace(params.ModelName); modelName != "" {
 			query = query.Where("quota_data.model_name = ?", modelName)
+		}
+		if params.TokenID > 0 {
+			query = query.Where("quota_data.token_id = ?", params.TokenID)
 		}
 		if !scope.Org.IsZero() {
 			query = scope.Org.apply(query.Joins(usageUsersJoin))
@@ -388,7 +398,7 @@ func GetUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResult, erro
 		}
 	}
 	rows, err := loadAttributedUsage(attributedUsageQuery{
-		Start: params.Start, End: params.End, ModelName: params.ModelName, Scope: scope, ByModel: true,
+		Start: params.Start, End: params.End, ModelName: params.ModelName, TokenID: params.TokenID, Scope: scope, ByModel: true,
 	})
 	if err != nil {
 		return nil, err
@@ -559,6 +569,8 @@ type PeakTPMParams struct {
 	UserID int
 	// UserIDs restricts to these accounts; nil means all.
 	UserIDs []int
+	// TokenID > 0 keeps only the traffic of that API key.
+	TokenID int
 }
 
 // iselfAttributedLogFilter selects the logs of scoped accounts, minus iSelf
@@ -687,6 +699,9 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 		Where("created_at >= ? AND created_at <= ?", params.Start, params.End)
 	if modelName := strings.TrimSpace(params.ModelName); modelName != "" {
 		perMinute = perMinute.Where("model_name = ?", modelName)
+	}
+	if params.TokenID > 0 {
+		perMinute = perMinute.Where("token_id = ?", params.TokenID)
 	}
 	scope := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}
 	if !scope.IsZero() {
