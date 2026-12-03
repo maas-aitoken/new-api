@@ -16,6 +16,8 @@ type MinuteUsageParams struct {
 	UserID int
 	// TokenID > 0 keeps only the traffic of that API key.
 	TokenID int
+	// Iself keeps only the iSelf traffic made for UserID, whichever account recorded it.
+	Iself bool
 }
 
 // MinuteUsagePoint has the fields of a /api/data/self chart row, per minute.
@@ -44,7 +46,7 @@ func GetMinuteUsage(params MinuteUsageParams) ([]MinuteUsagePoint, error) {
 	}
 
 	// Columns are qualified: ClickHouse substitutes select aliases into WHERE.
-	query := LOG_DB.Table("logs").
+	query := logReadTableDB().
 		Where("logs.type = ?", LogTypeConsume).
 		Where("logs.created_at >= ? AND logs.created_at <= ?", params.Start, params.End)
 	if modelName := strings.TrimSpace(params.ModelName); modelName != "" {
@@ -54,7 +56,13 @@ func GetMinuteUsage(params MinuteUsageParams) ([]MinuteUsagePoint, error) {
 		query = query.Where("logs.token_id = ?", params.TokenID)
 	}
 	scope := usageScope{UserID: params.UserID}
-	if !scope.IsZero() {
+	if params.Iself {
+		condition, args, err := iselfOwnLogFilter(params.UserID)
+		if err != nil {
+			return nil, err
+		}
+		query = query.Where(condition, args...)
+	} else if !scope.IsZero() {
 		condition, args, err := iselfAttributedLogFilter(scope, params.Start, params.End, params.ModelName)
 		if err != nil {
 			return nil, err

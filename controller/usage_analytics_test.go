@@ -443,3 +443,38 @@ func TestExternalPeakTPMRejectsPersonalViews(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, recorder.Code)
 	}
 }
+
+// iSelf requests belong to no API key, so asking for both is a client error on every self entry point.
+func TestSelfUsageRejectsIselfWithToken(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	for _, test := range []struct {
+		name    string
+		path    string
+		handler gin.HandlerFunc
+	}{
+		{"analytics", "/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary", GetSelfUsageAnalytics},
+		{"minutely", "/api/data/self/minutely?start_timestamp=1&end_timestamp=7200", GetSelfMinuteUsage},
+		{"peak", "/api/data/peak-tpm/self?start_timestamp=1&end_timestamp=7200", GetSelfPeakTPM},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			both := serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=1&token_id=5")
+			assert.False(t, both.Success)
+			assert.Contains(t, both.Message, "iself cannot be combined with token_id")
+			// Either one alone is fine, and a value other than 1/true is no filter.
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=1").Success)
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&token_id=5").Success)
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=0&token_id=5").Success)
+		})
+	}
+}
+
+func TestSelfUsageAnalyticsIselfOnlyKeepsIselfUsage(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	// The fixture's own usage (alice, 2 requests) is not iSelf: nothing is logged for it.
+	payload := serveUsageAnalytics[usageAnalyticsResponse](t, GetSelfUsageAnalytics, 1,
+		"/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary&iself=1")
+	require.True(t, payload.Success, payload.Message)
+	require.NotNil(t, payload.Data.Summary)
+	assert.Zero(t, payload.Data.Summary.RequestCount)
+	assert.Zero(t, payload.Data.Summary.Quota)
+}

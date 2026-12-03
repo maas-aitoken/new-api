@@ -115,6 +115,8 @@ type attributedUsageQuery struct {
 	Recorded bool
 	// TokenID > 0 keeps only the usage of that API key.
 	TokenID int
+	// Iself keeps only the iSelf usage made for Scope.UserID, whichever account recorded it.
+	Iself bool
 }
 
 type attributedUsageRow struct {
@@ -138,6 +140,9 @@ type attributedUsageRow struct {
 // loadAttributedUsage aggregates quota data per account and moves iSelf
 // consumption to the email's account at read time; stored rows are unchanged.
 func loadAttributedUsage(q attributedUsageQuery) ([]attributedUsageRow, error) {
+	if q.Iself {
+		return loadIselfUsageRows(q)
+	}
 	keys := []string{"quota_data.user_id", "quota_data.username"}
 	selects := []string{"quota_data.user_id AS user_id", "quota_data.username AS username"}
 	if q.ByModel {
@@ -351,6 +356,8 @@ type UsageAnalyticsParams struct {
 	Platform string
 	// TokenID > 0 keeps only the usage of that API key (local platform).
 	TokenID int
+	// Iself keeps only the iSelf usage made for UserID (local platform).
+	Iself bool
 }
 
 // GetUsageAnalytics aggregates hourly quota data in [Start, End].
@@ -405,7 +412,7 @@ func GetUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResult, erro
 		}
 	}
 	rows, err := loadAttributedUsage(attributedUsageQuery{
-		Start: params.Start, End: params.End, ModelName: params.ModelName, TokenID: params.TokenID, Scope: scope, ByModel: true,
+		Start: params.Start, End: params.End, ModelName: params.ModelName, TokenID: params.TokenID, Iself: params.Iself, Scope: scope, ByModel: true,
 	})
 	if err != nil {
 		return nil, err
@@ -578,6 +585,8 @@ type PeakTPMParams struct {
 	UserIDs []int
 	// TokenID > 0 keeps only the traffic of that API key.
 	TokenID int
+	// Iself keeps only the iSelf traffic made for UserID, whichever account recorded it.
+	Iself bool
 }
 
 // iselfAttributedLogFilter selects the logs of scoped accounts, minus iSelf
@@ -718,7 +727,13 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 		perMinute = perMinute.Where("token_id = ?", params.TokenID)
 	}
 	scope := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}
-	if !scope.IsZero() {
+	if params.Iself {
+		condition, args, err := iselfOwnLogFilter(params.UserID)
+		if err != nil {
+			return nil, err
+		}
+		perMinute = perMinute.Where(condition, args...)
+	} else if !scope.IsZero() {
 		condition, args, err := iselfAttributedLogFilter(scope, params.Start, params.End, params.ModelName)
 		if err != nil {
 			return nil, err
