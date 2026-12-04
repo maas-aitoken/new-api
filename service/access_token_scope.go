@@ -108,7 +108,7 @@ var accessTokenStaticResources = []AccessTokenResource{
 	{Resource: "log", LabelKey: "Usage Logs", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View all users' usage logs, statistics, and tasks."),
 	}},
-	{Resource: "finance", LabelKey: "Finance ratios", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
+	{Resource: "finance", LabelKey: "Supplier management", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
 		accessTokenView("Read settled supplier bills split by user and model."),
 	}},
 	{Resource: "redemption", LabelKey: "Redemption codes", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
