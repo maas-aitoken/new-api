@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -138,21 +139,65 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 	assert.Equal(t, []quotaIncreaseNotice{want, want}, notices)
 }
 
-// The raise takes row locks and reads the DB time inside its transaction, so it needs a
-// database with more than one connection.
-func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
+// useQuotaTierTestDB swaps in a database with more than one connection: subscription billing
+// takes row locks and reads the DB time inside its transactions.
+func useQuotaTierTestDB(t *testing.T, name string) *gorm.DB {
+	t.Helper()
 	previousDB := model.DB
-	db, err := gorm.Open(sqlite.Open("file:raise_used_up_quota_tiers?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(4)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionUsageAlert{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{},
+		&model.SubscriptionPreConsumeRecord{}, &model.SubscriptionUsageAlert{}))
 	model.DB = db
 	t.Cleanup(func() {
 		model.DB = previousDB
 		_ = sqlDB.Close()
 	})
+	return db
+}
+
+// The relay info keeps the applied preference because the consume log records it.
+func TestQuotaTierBillsSubscriptionWhateverThePreference(t *testing.T) {
+	db := useQuotaTierTestDB(t, "quota_tier_billing_preference")
+	t.Cleanup(func() { operation_setting.SetQuotaTierEnabled(false) })
+	require.NoError(t, db.Create(&model.User{Id: 61, Username: "wallet-fan", AffCode: "wallet-fan", Status: common.UserStatusEnabled, Quota: 1000}).Error)
+	require.NoError(t, db.Create(&model.SubscriptionPlan{Id: 1, Title: "v1", Enabled: true, TotalAmount: 500,
+		DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1}).Error)
+	now := time.Now().Unix()
+	sub := &model.UserSubscription{UserId: 61, PlanId: 1, AmountTotal: 500, Status: "active", StartTime: now - 3600, EndTime: now + 86400, Source: "admin"}
+	require.NoError(t, db.Create(sub).Error)
+
+	for _, tc := range []struct {
+		tiers                bool
+		source, appliedPref  string
+		walletLeft, usedLeft int64
+	}{
+		{false, BillingSourceWallet, "wallet_only", 990, 0},
+		{true, BillingSourceSubscription, "subscription_first", 990, 10},
+	} {
+		operation_setting.SetQuotaTierEnabled(tc.tiers)
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{UserId: 61, RequestId: fmt.Sprintf("preference-tiers-%v", tc.tiers), IsPlayground: true,
+			OriginModelName: "m", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+		_, apiErr := NewBillingSession(ctx, info, 10)
+		require.Nil(t, apiErr)
+		assert.Equal(t, tc.source, info.BillingSource, "tiers on: %v", tc.tiers)
+		assert.Equal(t, tc.appliedPref, info.UserSetting.BillingPreference)
+		var user model.User
+		require.NoError(t, db.First(&user, 61).Error)
+		assert.EqualValues(t, tc.walletLeft, user.Quota)
+		require.NoError(t, db.First(sub, sub.Id).Error)
+		assert.Equal(t, tc.usedLeft, sub.AmountUsed)
+	}
+}
+
+func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
+	db := useQuotaTierTestDB(t, "raise_used_up_quota_tiers")
+	var err error
 	setQuotaIncreaseNotifyEnv(t, "https://cloud.example.com/notify", "")
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeCNY
 	operation_setting.SetQuotaTierEnabled(true)
