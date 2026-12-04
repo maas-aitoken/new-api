@@ -186,6 +186,125 @@ func TestSupplierSettlesExternalChannels(t *testing.T) {
 	checkExternalSupplierSettlement(t, "aitoken_jp", 5)
 }
 
+func TestSupplierFinanceRatios(t *testing.T) {
+	restore := newSupplierSQLite(t, "supplier-finance-ratios")
+	defer restore()
+	checkSupplierFinanceRatios(t, "x1")
+	for name, want := range map[string]string{
+		"claude-sonnet-4.5": "claude-sonnet-4-5", "Claude-Haiku-4.5": "Claude-Haiku-4-5", "claude-opus-4.8x": "claude-opus-4-8",
+		"claude-3.5-sonnet": "claude-3.5-sonnet", "gpt-5.5": "gpt-5.5", " ": "unknown",
+	} {
+		assert.Equal(t, want, SupplierBillModelName(name), name)
+	}
+}
+
+// checkSupplierFinanceRatios reads settled bills back in Cloud's finance ratios shape: per user
+// email (else the account name) with the current organization, model names as Cloud bills them,
+// iSelf apart, one cost_diff row per corrected month and the rounding remainder as finance-diff,
+// both on the configured account, whose organization is filled in.
+func checkSupplierFinanceRatios(t *testing.T, suffix string) {
+	account := "fin" + suffix + "@example.com"
+	t.Setenv("SUPPLIER_COST_DIFF_ACCOUNT", account)
+	alice := User{Username: "fal" + suffix, Email: "fal" + suffix + "@example.com", Password: "password-fal", AffCode: "fin-al-" + suffix, Status: common.UserStatusEnabled, SecondaryOrganization: "Org Two", TertiaryOrganization: "Org Three", Team: "Team A"}
+	bob := User{Username: "fbob" + suffix, Password: "password-fbob", AffCode: "fin-bob-" + suffix, Status: common.UserStatusEnabled}
+	owner := User{Username: "fin" + suffix, Email: strings.ToUpper(account), Password: "password-fin", AffCode: "fin-owner-" + suffix, Status: common.UserStatusEnabled, SecondaryOrganization: "Finance", TertiaryOrganization: "Ledger", Team: "Close"}
+	require.NoError(t, DB.Create(&[]*User{&alice, &bob, &owner}).Error)
+	code := func(value string) *string { return &value }
+
+	cnySupplier := &Supplier{Name: "Finance CNY " + suffix, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY", FinanceCode: code(" Fin-CNY" + suffix + " ")}
+	require.NoError(t, CreateSupplier(cnySupplier))
+	require.Equal(t, "fin-cny"+suffix, *cnySupplier.FinanceCode)
+	require.ErrorIs(t, CreateSupplier(&Supplier{Name: "Finance copy " + suffix, Currency: "CNY", FinanceCode: code("fin-cny" + suffix)}), ErrSupplierFinanceCodeUsed)
+	require.ErrorIs(t, CreateSupplier(&Supplier{Name: "Finance bad " + suffix, Currency: "CNY", FinanceCode: code("fin cny")}), ErrSupplierFinanceCode)
+	usdSupplier := &Supplier{Name: "Finance USD " + suffix, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "USD", FinanceCode: code("fin-usd" + suffix)}
+	require.NoError(t, CreateSupplier(usdSupplier))
+	// Suppliers without a code do not collide, and clearing a code stores NULL again.
+	plain := &Supplier{Name: "Finance plain " + suffix, Currency: "CNY"}
+	require.NoError(t, CreateSupplier(plain))
+	require.NoError(t, CreateSupplier(&Supplier{Name: "Finance plain two " + suffix, Currency: "CNY", FinanceCode: code(" ")}))
+	plain.FinanceCode = code("fin-usd" + suffix)
+	require.ErrorIs(t, UpdateSupplier(plain), ErrSupplierFinanceCodeUsed)
+	plain.FinanceCode = code("fin-tmp" + suffix)
+	require.NoError(t, UpdateSupplier(plain))
+	plain.FinanceCode = code("")
+	require.NoError(t, UpdateSupplier(plain))
+	var stored Supplier
+	require.NoError(t, DB.First(&stored, plain.Id).Error)
+	assert.Nil(t, stored.FinanceCode)
+
+	// November, CNY: an older settled version is ignored; amounts are CNY micros summing to the bill.
+	old := SupplierBill{SupplierId: cnySupplier.Id, BillMonth: "2026-11", Version: 1, Status: SupplierBillSuperseded, Currency: "CNY", AmountMicros: 1_000_000, RateMicros: supplierMicros, CNYAmountMicros: 1_000_000}
+	november := SupplierBill{SupplierId: cnySupplier.Id, BillMonth: "2026-11", Version: 2, Status: SupplierBillSettled, Currency: "CNY", AmountMicros: 100_000_000, RateMicros: supplierMicros, CNYAmountMicros: 100_000_000}
+	// August, USD: 100 USD entered at 7.1, allocated as 710 CNY.
+	august := SupplierBill{SupplierId: usdSupplier.Id, BillMonth: "2026-08", Version: 1, Status: SupplierBillSettled, Currency: "USD", AmountMicros: 100_000_000, RateMicros: 7_100_000, CNYAmountMicros: 710_000_000}
+	require.NoError(t, DB.Create(&[]*SupplierBill{&old, &november, &august}).Error)
+	require.NoError(t, DB.Create(&[]SupplierBillAllocation{
+		{BillId: old.Id, UserId: alice.Id, Username: alice.Username, ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 1_000_000},
+		{BillId: november.Id, UserId: alice.Id, Username: alice.Username, ModelName: "claude-opus-4.8x", Source: SupplierSourceDirect, ActualMicros: 33_333_333},
+		{BillId: november.Id, UserId: alice.Id, Username: alice.Username, ModelName: "claude-opus-4-8", Source: SupplierSourceDirect, ActualMicros: 10_000_000},
+		{BillId: november.Id, Platform: "aitoken_jp", UserId: alice.Id, Username: alice.Username, ModelName: "claude-opus-4.8x", Source: SupplierSourceIself, ActualMicros: 20_000_000},
+		{BillId: november.Id, UserId: bob.Id, Username: bob.Username, ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 26_666_667},
+		{BillId: november.Id, Platform: "aitoken_jp", Username: "remote-carol" + suffix, ModelName: "", Source: SupplierSourceDirect, ActualMicros: 10_000_000},
+		{BillId: august.Id, UserId: alice.Id, Username: alice.Username, ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 236_666_667},
+		{BillId: august.Id, UserId: bob.Id, Username: bob.Username, ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 236_666_667},
+		{BillId: august.Id, Username: "remote-dan" + suffix, ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 236_665_666},
+		{BillId: august.Id, UserId: alice.Id, Username: alice.Username, ModelName: "gpt-4o", Source: SupplierSourceDirect, ActualMicros: 1_000},
+	}).Error)
+	require.NoError(t, DB.Create(&[]SupplierBillAdjustment{
+		{BillId: november.Id, FeeMonth: "2026-10", Type: SupplierAdjustmentCharge, Currency: "CNY", AmountMicros: 12_000_000, RateMicros: supplierMicros, CNYAmountMicros: 12_000_000, Reason: "underbilled"},
+		{BillId: november.Id, FeeMonth: "2026-10", Type: SupplierAdjustmentCredit, Currency: "CNY", AmountMicros: 2_000_000, RateMicros: supplierMicros, CNYAmountMicros: 2_000_000, Reason: "refund"},
+		{BillId: november.Id, FeeMonth: "2026-09", Type: SupplierAdjustmentCredit, Currency: "CNY", AmountMicros: 5_000_000, RateMicros: supplierMicros, CNYAmountMicros: 5_000_000, Reason: "refund"},
+		{BillId: november.Id, FeeMonth: "2026-08", Type: SupplierAdjustmentCharge, Currency: "USD", AmountMicros: 1_000_000, RateMicros: 7_100_000, CNYAmountMicros: 7_100_000, Reason: "usd invoice"},
+		{BillId: august.Id, FeeMonth: "2026-07", Type: SupplierAdjustmentCharge, Currency: "CNY", AmountMicros: 7_100_000, RateMicros: supplierMicros, CNYAmountMicros: 7_100_000, Reason: "cny invoice"},
+	}).Error)
+
+	got, err := GetSupplierFinanceRatios("2026-11", "FIN-CNY"+suffix)
+	require.NoError(t, err)
+	assert.Equal(t, &SupplierFinanceRatios{Month: "2026-11", Channel: "fin-cny" + suffix, Currency: "CNY", Data: []SupplierFinanceUserCost{
+		{User: alice.Email, SecondaryOrganization: "Org Two", TertiaryOrganization: "Org Three", Team: "Team A", Models: []SupplierFinanceModelCost{
+			{Model: "claude-opus-4-8", Cost: 43.333333, Source: "direct"}, {Model: "claude-opus-4-8", Cost: 20, Source: "iself"},
+		}},
+		{User: bob.Username, Models: []SupplierFinanceModelCost{{Model: "gpt-5", Cost: 26.666667, Source: "direct"}}},
+		{User: account, SecondaryOrganization: "Finance", TertiaryOrganization: "Ledger", Team: "Close", Models: []SupplierFinanceModelCost{
+			{Model: "cost-diff", Cost: 7.1, Source: "cost_diff", Remark: "调整2026-08月差值"},
+			{Model: "cost-diff", Cost: -5, Source: "cost_diff", Remark: "调整2026-09月差值"},
+			{Model: "cost-diff", Cost: 10, Source: "cost_diff", Remark: "调整2026-10月差值"},
+		}},
+		{User: "remote-carol" + suffix, Models: []SupplierFinanceModelCost{{Model: "unknown", Cost: 10, Source: "direct"}}},
+	}}, got)
+
+	// Before 2026-09 amounts have 2 decimals: a row rounding to 0 is dropped and the cent left over
+	// against the 100 USD bill is the account's finance-diff.
+	got, err = GetSupplierFinanceRatios("2026-08", "fin-usd"+suffix)
+	require.NoError(t, err)
+	assert.Equal(t, &SupplierFinanceRatios{Month: "2026-08", Channel: "fin-usd" + suffix, Currency: "USD", Data: []SupplierFinanceUserCost{
+		{User: alice.Email, SecondaryOrganization: "Org Two", TertiaryOrganization: "Org Three", Team: "Team A", Models: []SupplierFinanceModelCost{{Model: "gpt-5", Cost: 33.33, Source: "direct"}}},
+		{User: bob.Username, Models: []SupplierFinanceModelCost{{Model: "gpt-5", Cost: 33.33, Source: "direct"}}},
+		{User: account, SecondaryOrganization: "Finance", TertiaryOrganization: "Ledger", Team: "Close", Models: []SupplierFinanceModelCost{
+			{Model: "cost-diff", Cost: 1, Source: "cost_diff", Remark: "调整2026-07月差值"},
+			{Model: "finance-diff", Cost: 0.01, Source: "diff"},
+		}},
+		{User: "remote-dan" + suffix, Models: []SupplierFinanceModelCost{{Model: "gpt-5", Cost: 33.33, Source: "direct"}}},
+	}}, got)
+
+	// No settled bill, or no supplier with the code: no rows.
+	for _, query := range []struct{ month, channel, currency string }{
+		{"2026-10", "fin-cny" + suffix, "CNY"}, {"2026-11", "fin-usd" + suffix, "USD"}, {"2026-11", "fin-none" + suffix, "CNY"},
+	} {
+		got, err = GetSupplierFinanceRatios(query.month, query.channel)
+		require.NoError(t, err)
+		assert.Equal(t, &SupplierFinanceRatios{Month: query.month, Channel: query.channel, Currency: query.currency, Data: []SupplierFinanceUserCost{}}, got)
+	}
+	_, err = GetSupplierFinanceRatios("2026-13", "fin-cny"+suffix)
+	assert.ErrorIs(t, err, ErrSupplierFinanceMonth)
+	_, err = GetSupplierFinanceRatios("2026-11", " ")
+	assert.ErrorIs(t, err, ErrSupplierFinanceChannel)
+	// Differences are never dropped silently.
+	t.Setenv("SUPPLIER_COST_DIFF_ACCOUNT", "")
+	_, err = GetSupplierFinanceRatios("2026-11", "fin-cny"+suffix)
+	assert.ErrorIs(t, err, ErrSupplierCostDiffUnset)
+}
+
 func TestSupplierChargesIselfUsageToApplicants(t *testing.T) {
 	// Registered first, so the DB is restored after the check's own cleanup has run on it.
 	t.Cleanup(newSupplierSQLite(t, "supplier-iself-applicants"))
@@ -481,6 +600,7 @@ func TestSupplierDatabaseMatrix(t *testing.T) {
 			require.Equal(t, bill.CNYAmountMicros, detail.Allocations[0].ActualMicros)
 			checkExternalSupplierSettlement(t, "jp"+runSuffix, channelID+10)
 			checkIselfSupplierSettlement(t, runSuffix, channelID+20, channelID+30)
+			checkSupplierFinanceRatios(t, runSuffix)
 		})
 	}
 }
@@ -543,7 +663,8 @@ func TestSupplierReviewRegressionScenarios(t *testing.T) {
 	require.Equal(t, "partial", SupplierServiceStatusFromChannels([]string{"normal", "partial"}))
 	require.Equal(t, "unavailable", SupplierServiceStatusFromChannels([]string{"normal", "unavailable"}))
 	require.Equal(t, "no_data", SupplierServiceStatusFromChannels([]string{"no_data"}))
-	require.Equal(t, time.Now().In(time.Local).AddDate(0, -1, 0).Format("2006-01"), DefaultSupplierBillMonth())
+	now := time.Now().In(time.Local)
+	require.Equal(t, time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local).AddDate(0, -1, 0).Format("2006-01"), DefaultSupplierBillMonth())
 }
 
 func TestSupplierMonitoringClickHouseErrorCodes(t *testing.T) {

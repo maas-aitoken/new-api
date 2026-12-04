@@ -2,6 +2,8 @@ package controller
 
 import (
 	"errors"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,7 @@ type supplierRequest struct {
 	Contact          string  `json:"contact"`
 	SettlementMethod string  `json:"settlement_method"`
 	Currency         string  `json:"currency"`
+	FinanceCode      string  `json:"finance_code"`
 	DefaultRate      float64 `json:"default_rate"`
 	Description      string  `json:"description"`
 	Enabled          *bool   `json:"enabled"`
@@ -61,7 +64,11 @@ func supplierFloat(micros int64) float64 {
 	return decimal.NewFromInt(micros).Div(decimal.NewFromInt(1_000_000)).InexactFloat64()
 }
 func supplierToJSON(s model.Supplier) gin.H {
-	return gin.H{"id": s.Id, "name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "default_rate": supplierFloat(s.DefaultRateMicros), "enabled": s.Enabled, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "channel_count": s.ChannelCount, "model_count": s.ModelCount, "service_status": s.ServiceStatus, "created_time": s.CreatedTime, "updated_time": s.UpdatedTime}
+	financeCode := ""
+	if s.FinanceCode != nil {
+		financeCode = *s.FinanceCode
+	}
+	return gin.H{"id": s.Id, "name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": financeCode, "default_rate": supplierFloat(s.DefaultRateMicros), "enabled": s.Enabled, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "channel_count": s.ChannelCount, "model_count": s.ModelCount, "service_status": s.ServiceStatus, "created_time": s.CreatedTime, "updated_time": s.UpdatedTime}
 }
 func supplierBillToJSON(b model.SupplierBill) gin.H {
 	return gin.H{"id": b.Id, "supplier_id": b.SupplierId, "bill_month": b.BillMonth, "version": b.Version, "status": b.Status, "currency": b.Currency, "amount": supplierFloat(b.AmountMicros), "rate": supplierFloat(b.RateMicros), "cny_amount": supplierFloat(b.CNYAmountMicros), "estimated_snapshot": supplierFloat(b.EstimatedSnapshotMicros), "remark": b.Remark, "settled_at": b.SettledAt, "settled_by": b.SettledBy, "superseded_by": b.SupersededBy, "created_at": b.CreatedAt, "updated_at": b.UpdatedAt}
@@ -112,7 +119,7 @@ func CreateSupplier(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
-	s := model.Supplier{Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
+	s := model.Supplier{Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, FinanceCode: &req.FinanceCode, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
 	if err := model.CreateSupplier(&s, c.GetInt("id")); err != nil {
 		supplierError(c, err)
 		return
@@ -126,7 +133,7 @@ func UpdateSupplier(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
-	s := model.Supplier{Id: req.Id, Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
+	s := model.Supplier{Id: req.Id, Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, FinanceCode: &req.FinanceCode, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
 	if err := model.UpdateSupplier(&s, c.GetInt("id")); err != nil {
 		supplierError(c, err)
 		return
@@ -447,6 +454,60 @@ func GetSupplierAllocations(c *gin.Context) {
 	}
 	common.ApiSuccess(c, rows)
 }
+
+// supplierFinanceRatiosRequest is the part of Cloud's finance ratios request the reply depends on.
+type supplierFinanceRatiosRequest struct {
+	Month   string `json:"month"`
+	Channel string `json:"channel"`
+}
+
+// supplierFinanceRatiosError is a Kratos error body; code is also the HTTP status.
+type supplierFinanceRatiosError struct {
+	Code     int               `json:"code"`
+	Reason   string            `json:"reason"`
+	Message  string            `json:"message"`
+	Metadata map[string]string `json:"metadata"`
+}
+
+func writeSupplierFinanceRatios(c *gin.Context, status int, body any) {
+	data, err := common.Marshal(body)
+	if err != nil {
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	c.Data(status, "application/json", data)
+}
+
+func writeSupplierFinanceRatiosError(c *gin.Context, status int, reason, message string) {
+	writeSupplierFinanceRatios(c, status, supplierFinanceRatiosError{Code: status, Reason: reason, Message: message, Metadata: map[string]string{}})
+}
+
+// GetSupplierFinanceRatios replies like Cloud's Kratos finance ratios API (no console envelope,
+// Kratos error bodies), so its callers only change the address and the credential.
+func GetSupplierFinanceRatios(c *gin.Context) {
+	var req supplierFinanceRatiosRequest
+	if err := common.DecodeJson(io.LimitReader(c.Request.Body, 64<<10), &req); err != nil && !errors.Is(err, io.EOF) {
+		writeSupplierFinanceRatiosError(c, http.StatusBadRequest, "CODEC", "body unmarshal "+err.Error())
+		return
+	}
+	month := strings.TrimSpace(req.Month)
+	if month == "" {
+		month = model.DefaultSupplierBillMonth()
+	}
+	ratios, err := model.GetSupplierFinanceRatios(month, req.Channel)
+	switch {
+	case errors.Is(err, model.ErrSupplierFinanceMonth), errors.Is(err, model.ErrSupplierFinanceChannel):
+		writeSupplierFinanceRatiosError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+	case errors.Is(err, model.ErrSupplierCostDiffUnset):
+		writeSupplierFinanceRatiosError(c, http.StatusInternalServerError, "COST_DIFF_ACCOUNT_UNSET", err.Error())
+	case err != nil:
+		common.SysError(common.LogText("finance ratios failed: %v", err))
+		writeSupplierFinanceRatiosError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
+	default:
+		writeSupplierFinanceRatios(c, http.StatusOK, ratios)
+	}
+}
+
 func GetSupplierMonitoring(c *gin.Context) {
 	id, ok := supplierID(c)
 	if !ok {

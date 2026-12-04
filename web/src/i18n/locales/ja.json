@@ -8027,6 +8027,8 @@
     "Request a quota increase from the overview.": "概要から利用枠の増加を申請します。",
     "View aggregate user statistics.": "ユーザーの集計統計を表示します。",
     "View all usage available to your administrator account.": "管理者アカウントで閲覧できるすべての使用量を表示します。",
+    "Finance ratios": "財務按分",
+    "Read settled supplier bills split by user and model.": "確定済みの仕入先請求書をユーザー・モデル別に按分して読み取ります。",
     "View resource pools and their usage.": "リソースプールと使用量を表示します。",
     "View the model catalog and model square performance.": "モデル一覧とモデル広場の性能データを表示します。",
     "Manage resource pool sources and members.": "リソースプールのソースとメンバーを管理します。",

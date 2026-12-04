@@ -507,6 +507,8 @@ func SetApiRouter(router *gin.Engine) {
 			supplierRoute.DELETE("/:id/bills/adjustments/:adjustment_id", controller.DeleteSupplierAdjustment)
 			supplierRoute.POST("/:id/bills/:bill_id/confirm", controller.ConfirmSupplierBill)
 		}
+		// Settled supplier bills split by user, in Cloud's finance ratios format; tokens need finance:read (administrators only).
+		apiRouter.POST("/finance/monthly-ratios", middleware.AdminAuth(), controller.GetSupplierFinanceRatios)
 
 		modelsRoute := apiRouter.Group("/models")
 		modelsRoute.Use(middleware.AdminAuth())

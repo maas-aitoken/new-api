@@ -288,6 +288,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/suppliers/:id/bills/adjustments/:adjustment_id": accessTokenSessionRule,
 	"POST /api/suppliers/:id/bills/:bill_id/confirm":             accessTokenSessionRule,
 
+	// router/api-router.go: /api/finance, read by finance systems with an administrator's token.
+	"POST /api/finance/monthly-ratios": accessTokenScopeRule("finance:read"),
+
 	// router/api-router.go: /api/redemption
 	"GET /api/redemption/":           accessTokenScopeRule("redemption:read"),
 	"GET /api/redemption/search":     accessTokenScopeRule("redemption:read"),

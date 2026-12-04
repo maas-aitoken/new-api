@@ -8027,6 +8027,8 @@
     "Request a quota increase from the overview.": "在概覽中申請提高額度。",
     "View aggregate user statistics.": "檢視使用者彙總統計。",
     "View all usage available to your administrator account.": "檢視管理員帳戶可存取的全部用量。",
+    "Finance ratios": "財務拆分",
+    "Read settled supplier bills split by user and model.": "讀取已出帳的供應商帳單依使用者與模型的拆分。",
     "View resource pools and their usage.": "檢視資源池及其用量。",
     "View the model catalog and model square performance.": "檢視模型目錄及模型廣場效能資料。",
     "Manage resource pool sources and members.": "管理資源池來源和成員。",

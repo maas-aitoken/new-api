@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -59,7 +60,12 @@ var (
 	ErrSupplierChannelConflict = errors.New("One or more channels are already assigned to another supplier")
 	ErrSupplierExternalBehind  = errors.New("External platform usage has not been synced through the end of the bill month")
 	ErrSupplierIselfBehind     = errors.New("iSelf usage of the bill month has not been split by person yet")
+	ErrSupplierFinanceCode     = errors.New("Finance code must be up to 64 lowercase letters, digits, dots, underscores or hyphens")
+	ErrSupplierFinanceCodeUsed = errors.New("Finance code already exists")
 )
+
+// A finance code is the name downstream finance systems ask for, like a Cloud channel group.
+var supplierFinanceCodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 type Supplier struct {
 	Id                       int            `json:"id"`
@@ -71,6 +77,7 @@ type Supplier struct {
 	Contact                  string         `json:"contact,omitempty" gorm:"size:128"`
 	SettlementMethod         string         `json:"settlement_method" gorm:"size:32;not null"`
 	Currency                 string         `json:"currency" gorm:"size:8;not null"`
+	FinanceCode              *string        `json:"finance_code" gorm:"type:varchar(64);uniqueIndex:uk_supplier_finance_code"` // NULL when unset; names the supplier to the finance ratios API
 	DefaultRateMicros        int64          `json:"-" gorm:"not null"`
 	Enabled                  bool           `json:"enabled" gorm:"not null"`
 	ParticipatesInSettlement bool           `json:"participates_in_settlement" gorm:"not null"`
@@ -279,8 +286,10 @@ func dropReplacedUniqueIndexes() error {
 	return nil
 }
 
+// DefaultSupplierBillMonth is last month, counted from the 1st so that the 31st cannot land in this month.
 func DefaultSupplierBillMonth() string {
-	return time.Now().In(time.Local).AddDate(0, -1, 0).Format("2006-01")
+	now := time.Now().In(time.Local)
+	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local).AddDate(0, -1, 0).Format("2006-01")
 }
 
 func parseSupplierMonth(month string) (time.Time, error) {
@@ -319,6 +328,17 @@ func normalizeSupplier(s *Supplier) error {
 	if s.DefaultRateMicros <= 0 {
 		s.DefaultRateMicros = supplierMicros * 730 / 100
 	}
+	if s.FinanceCode != nil {
+		code := strings.ToLower(strings.TrimSpace(*s.FinanceCode))
+		switch {
+		case code == "":
+			s.FinanceCode = nil
+		case !supplierFinanceCodePattern.MatchString(code):
+			return ErrSupplierFinanceCode
+		default:
+			s.FinanceCode = &code
+		}
+	}
 	s.ParticipatesInSettlement = s.Type != SupplierTypeInternal && s.SettlementMethod != SupplierSettlementInternal
 	return nil
 }
@@ -351,6 +371,15 @@ func CreateSupplier(s *Supplier, operatorIDs ...int) error {
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
+		if s.FinanceCode != nil {
+			var used int64
+			if err := tx.Model(&Supplier{}).Where("finance_code = ?", *s.FinanceCode).Count(&used).Error; err != nil {
+				return err
+			}
+			if used > 0 {
+				return ErrSupplierFinanceCodeUsed
+			}
+		}
 		if err := tx.Create(s).Error; err != nil {
 			return err
 		}
@@ -358,7 +387,7 @@ func CreateSupplier(s *Supplier, operatorIDs ...int) error {
 		if len(operatorIDs) > 0 {
 			operatorID = operatorIDs[0]
 		}
-		params, _ := common.Marshal(map[string]any{"after": map[string]any{"name": s.Name, "type": s.Type, "currency": s.Currency, "settlement_method": s.SettlementMethod}})
+		params, _ := common.Marshal(map[string]any{"after": map[string]any{"name": s.Name, "type": s.Type, "currency": s.Currency, "settlement_method": s.SettlementMethod, "finance_code": s.FinanceCode}})
 		return AddSupplierOperationLog(tx, s.Id, operatorID, "create", string(params), "success")
 	})
 }
@@ -527,11 +556,22 @@ func UpdateSupplier(s *Supplier, operatorIDs ...int) error {
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		before, _ := common.Marshal(map[string]any{"name": saved.Name, "type": saved.Type, "website": saved.Website, "owner": saved.Owner, "contact": saved.Contact, "settlement_method": saved.SettlementMethod, "currency": saved.Currency, "description": saved.Description})
-		if err := tx.Model(&Supplier{}).Where("id = ?", s.Id).Updates(map[string]any{"name": s.Name, "name_key": s.NameKey, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "default_rate_micros": s.DefaultRateMicros, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "updated_time": now}).Error; err != nil {
+		var financeCode any
+		if s.FinanceCode != nil {
+			financeCode = *s.FinanceCode
+			var used int64
+			if err := tx.Model(&Supplier{}).Where("finance_code = ? AND id <> ?", *s.FinanceCode, s.Id).Count(&used).Error; err != nil {
+				return err
+			}
+			if used > 0 {
+				return ErrSupplierFinanceCodeUsed
+			}
+		}
+		before, _ := common.Marshal(map[string]any{"name": saved.Name, "type": saved.Type, "website": saved.Website, "owner": saved.Owner, "contact": saved.Contact, "settlement_method": saved.SettlementMethod, "currency": saved.Currency, "finance_code": saved.FinanceCode, "description": saved.Description})
+		if err := tx.Model(&Supplier{}).Where("id = ?", s.Id).Updates(map[string]any{"name": s.Name, "name_key": s.NameKey, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": financeCode, "default_rate_micros": s.DefaultRateMicros, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "updated_time": now}).Error; err != nil {
 			return err
 		}
-		after, _ := common.Marshal(map[string]any{"name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "description": s.Description})
+		after, _ := common.Marshal(map[string]any{"name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": s.FinanceCode, "description": s.Description})
 		operatorID := 0
 		if len(operatorIDs) > 0 {
 			operatorID = operatorIDs[0]
