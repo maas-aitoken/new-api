@@ -32,6 +32,8 @@ const (
 	SupplierBillSuperseded     = "superseded"
 	SupplierAdjustmentCharge   = "charge"
 	SupplierAdjustmentCredit   = "credit"
+	SupplierSourceDirect       = "direct"
+	SupplierSourceIself        = "iself"
 )
 
 const supplierMicros int64 = 1_000_000
@@ -165,6 +167,7 @@ type SupplierBillAllocation struct {
 	UserId          int    `json:"user_id" gorm:"not null;default:0;index"`
 	Username        string `json:"username" gorm:"size:64;not null;default:''"`
 	ModelName       string `json:"model_name" gorm:"size:128;not null;default:''"`
+	Source          string `json:"source" gorm:"type:varchar(16);not null;default:'direct'"` // iself: iSelf usage charged to the person it was made for
 	QuotaMicros     int64  `json:"quota_micros" gorm:"not null"`
 	ShareMicros     int64  `json:"share_micros" gorm:"not null"`
 	EstimatedMicros int64  `json:"estimated_micros" gorm:"not null"`
@@ -952,6 +955,7 @@ type supplierUsageRow struct {
 	UserId     int
 	Username   string
 	ModelName  string
+	Source     string
 	Quota      int64
 }
 
@@ -973,8 +977,9 @@ func supplierUsage(supplierIDs []int, start, end int64, byUser bool) ([]supplier
 	if byUser {
 		localSelect += ", quota_data.user_id AS user_id, quota_data.username AS username"
 		localGroup += ", quota_data.user_id, quota_data.username"
-		externalSelect += ", external_flow_data.local_user_id AS user_id, external_flow_data.remote_username AS username"
-		externalGroup += ", external_flow_data.local_user_id, external_flow_data.remote_username"
+		// A person's own usage and the iSelf usage moved to them stay apart.
+		externalSelect += ", external_flow_data.local_user_id AS user_id, external_flow_data.remote_username AS username, external_flow_data.iself_applicant AS source"
+		externalGroup += ", external_flow_data.local_user_id, external_flow_data.remote_username, external_flow_data.iself_applicant"
 	}
 	var rows []supplierUsageRow
 	if err := DB.Table("quota_data").Select(localSelect+", COALESCE(SUM(quota_data.quota),0) AS quota").
@@ -985,7 +990,7 @@ func supplierUsage(supplierIDs []int, start, end int64, byUser bool) ([]supplier
 		return nil, err
 	}
 	for i := range rows {
-		rows[i].Platform = PlatformLocal
+		rows[i].Platform, rows[i].Source = PlatformLocal, SupplierSourceDirect
 	}
 	if byUser {
 		var err error
@@ -1001,17 +1006,25 @@ func supplierUsage(supplierIDs []int, start, end int64, byUser bool) ([]supplier
 		Group(externalGroup).Scan(&external).Error; err != nil {
 		return nil, err
 	}
+	for i := range external {
+		// Source holds the iSelf applicant here, empty for the person's own usage.
+		if external[i].Source == "" {
+			external[i].Source = SupplierSourceDirect
+		} else {
+			external[i].Source = SupplierSourceIself
+		}
+	}
 	rows = append(rows, external...)
 	// A fixed order keeps the remainder of a split on the same rows on every database.
 	slices.SortFunc(rows, func(a, b supplierUsageRow) int {
 		return cmp.Or(cmp.Compare(a.SupplierId, b.SupplierId), cmp.Compare(a.Platform, b.Platform), cmp.Compare(a.ChannelId, b.ChannelId),
-			cmp.Compare(a.ModelName, b.ModelName), cmp.Compare(a.UserId, b.UserId), cmp.Compare(a.Username, b.Username))
+			cmp.Compare(a.ModelName, b.ModelName), cmp.Compare(a.UserId, b.UserId), cmp.Compare(a.Username, b.Username), cmp.Compare(a.Source, b.Source))
 	})
 	return rows, nil
 }
 
 // splitLocalIselfSupplierUsage moves this platform's iSelf usage per channel from the forwarding
-// account to the people it was made for; external usage arrives split by the sync.
+// account to iself rows of the people it was made for; external usage arrives split by the sync.
 func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]supplierUsageRow, error) {
 	if len(rows) == 0 {
 		return rows, nil
@@ -1045,6 +1058,7 @@ func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]
 		model    string
 		user     int
 		username string
+		source   string
 	}
 	// A forwarding account renamed within the month has a row per name; the first one gives.
 	type accountKey struct {
@@ -1055,7 +1069,7 @@ func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]
 	rowAt := make(map[rowKey]int, len(rows))
 	forwarderAt := make(map[accountKey]int, len(rows))
 	for i, row := range rows {
-		rowAt[rowKey{row.ChannelId, row.ModelName, row.UserId, row.Username}] = i
+		rowAt[rowKey{row.ChannelId, row.ModelName, row.UserId, row.Username, row.Source}] = i
 		if _, ok := forwarderAt[accountKey{row.ChannelId, row.ModelName, row.UserId}]; !ok {
 			forwarderAt[accountKey{row.ChannelId, row.ModelName, row.UserId}] = i
 		}
@@ -1074,13 +1088,13 @@ func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]
 			continue
 		}
 		rows[i].Quota -= moved
-		target := rowKey{key.channel, key.model, owner.UserID, owner.Username}
+		target := rowKey{key.channel, key.model, owner.UserID, owner.Username, SupplierSourceIself}
 		if j, ok := rowAt[target]; ok {
 			rows[j].Quota += moved
 			continue
 		}
 		rowAt[target] = len(rows)
-		rows = append(rows, supplierUsageRow{SupplierId: rows[i].SupplierId, Platform: PlatformLocal, ChannelId: key.channel, UserId: owner.UserID, Username: owner.Username, ModelName: key.model, Quota: moved})
+		rows = append(rows, supplierUsageRow{SupplierId: rows[i].SupplierId, Platform: PlatformLocal, ChannelId: key.channel, UserId: owner.UserID, Username: owner.Username, ModelName: key.model, Source: SupplierSourceIself, Quota: moved})
 	}
 	return slices.DeleteFunc(rows, func(row supplierUsageRow) bool { return row.Quota <= 0 }), nil
 }
@@ -1617,7 +1631,8 @@ func createSupplierAllocations(tx *gorm.DB, billID int, usage []supplierUsageRow
 			channelName = "#" + strconv.Itoa(p.row.ChannelId)
 		}
 		estimated := decimal.NewFromInt(p.row.Quota).Div(decimal.NewFromFloat(common.QuotaPerUnit)).Mul(decimal.NewFromFloat(operation_setting.USDExchangeRate)).Mul(decimal.NewFromInt(supplierMicros)).IntPart()
-		if err := tx.Create(&SupplierBillAllocation{BillId: billID, Platform: p.row.Platform, ChannelId: p.row.ChannelId, ChannelName: channelName, UserId: p.row.UserId, Username: p.row.Username, ModelName: p.row.ModelName, QuotaMicros: p.row.Quota, EstimatedMicros: estimated, ActualMicros: p.floor, ShareMicros: decimal.NewFromInt(p.row.Quota).Mul(decimal.NewFromInt(supplierMicros)).Div(decimal.NewFromInt(sum)).IntPart(), CreatedAt: now}).Error; err != nil {
+		source := cmp.Or(p.row.Source, SupplierSourceDirect)
+		if err := tx.Create(&SupplierBillAllocation{BillId: billID, Platform: p.row.Platform, ChannelId: p.row.ChannelId, ChannelName: channelName, UserId: p.row.UserId, Username: p.row.Username, ModelName: p.row.ModelName, Source: source, QuotaMicros: p.row.Quota, EstimatedMicros: estimated, ActualMicros: p.floor, ShareMicros: decimal.NewFromInt(p.row.Quota).Mul(decimal.NewFromInt(supplierMicros)).Div(decimal.NewFromInt(sum)).IntPart(), CreatedAt: now}).Error; err != nil {
 			return err
 		}
 	}
@@ -1629,7 +1644,7 @@ const supplierAllocationOrder = "CASE WHEN platform = '" + PlatformLocal + "' TH
 
 func GetSupplierBillAllocations(billID int) ([]SupplierBillAllocation, error) {
 	var rows []SupplierBillAllocation
-	return rows, DB.Where("bill_id = ?", billID).Order(supplierAllocationOrder + ", user_id").Find(&rows).Error
+	return rows, DB.Where("bill_id = ?", billID).Order(supplierAllocationOrder + ", user_id, source").Find(&rows).Error
 }
 
 func supplierLogStatusCodeExpr() (string, bool) {
@@ -1765,7 +1780,7 @@ type SupplierBillDetail struct {
 }
 
 // aggregateAllocationsByChannelModel collapses the stored user+channel+model rows to one row per
-// bill+platform+channel+model, summing the amounts. UserId/Username are left zero/empty on the result.
+// bill+platform+channel+model, summing the amounts. UserId/Username/Source are left zero/empty on the result.
 func aggregateAllocationsByChannelModel(rows []SupplierBillAllocation) []SupplierBillAllocation {
 	type key struct {
 		billID    int
@@ -1783,6 +1798,7 @@ func aggregateAllocationsByChannelModel(rows []SupplierBillAllocation) []Supplie
 			copied.Id = 0
 			copied.UserId = 0
 			copied.Username = ""
+			copied.Source = ""
 			merged[k] = &copied
 			order = append(order, k)
 			continue

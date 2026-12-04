@@ -187,8 +187,8 @@ func TestSupplierSettlesExternalChannels(t *testing.T) {
 }
 
 func TestSupplierChargesIselfUsageToApplicants(t *testing.T) {
-	restore := newSupplierSQLite(t, "supplier-iself-applicants")
-	defer restore()
+	// Registered first, so the DB is restored after the check's own cleanup has run on it.
+	t.Cleanup(newSupplierSQLite(t, "supplier-iself-applicants"))
 	checkIselfSupplierSettlement(t, "x1", 60, 300)
 }
 
@@ -239,10 +239,12 @@ func checkIselfSupplierSettlement(t *testing.T, suffix string, channelID, userID
 	require.NoError(t, err)
 	byUser := map[string][2]int64{}
 	for _, allocation := range allocations {
-		byUser[allocation.Username] = [2]int64{allocation.QuotaMicros, allocation.ActualMicros}
+		byUser[allocation.Username+"/"+allocation.Source] = [2]int64{allocation.QuotaMicros, allocation.ActualMicros}
 	}
-	// 1.1M of 1.5M quota is alice's: 73.333333 of 100, the remainder micro going to the larger fraction.
-	assert.Equal(t, map[string][2]int64{alice.Username: {1_100_000, 73_333_333}, gateway.Username: {400_000, 26_666_667}}, byUser)
+	// alice's own 0.5M and the 0.6M made for her stay apart; the remainder micro goes to the larger fraction.
+	assert.Equal(t, map[string][2]int64{
+		alice.Username + "/direct": {500_000, 33_333_333}, alice.Username + "/iself": {600_000, 40_000_000}, gateway.Username + "/direct": {400_000, 26_666_667},
+	}, byUser)
 }
 
 // checkExternalSupplierSettlement binds this platform's channel `shared` and the external channel
@@ -266,6 +268,8 @@ func checkExternalSupplierSettlement(t *testing.T, platform string, shared int) 
 		{Platform: platform, RemoteUserID: 1, LocalUserID: 12, RemoteUsername: "bob", RemoteChannelID: disabled, RemoteChannelName: "remote-disabled", ModelName: "model-b", WindowStart: hour, WindowEnd: hour + 3599, Count: 1, Quota: 1_000_000},
 		{Platform: platform, RemoteUserID: 1, LocalUserID: 12, RemoteUsername: "bob", RemoteChannelID: disabled, ModelName: "model-b", WindowStart: end, WindowEnd: end + 3599, Count: 1, Quota: 9_000_000},
 		{Platform: platform, RemoteUserID: 2, RemoteUsername: "Admin", RemoteChannelID: disabled, ModelName: "model-b", WindowStart: hour, WindowEnd: hour + 3599, Count: 1, Quota: 9_000_000},
+		// iSelf usage the sync moved from a forwarding account to bob.
+		{Platform: platform, RemoteUserID: 3, LocalUserID: 12, RemoteUsername: "bob", IselfApplicant: "bob", RemoteChannelID: disabled, ModelName: "model-b", WindowStart: hour, WindowEnd: hour + 3599, Count: 1, Quota: 1_000_000},
 	}).Error)
 	require.NoError(t, DB.Create(&[]QuotaData{
 		{UserID: 11, Username: "alice", ChannelID: shared, ModelName: "model-a", Quota: 3_000_000, Count: 1, CreatedAt: hour},
@@ -299,14 +303,14 @@ func checkExternalSupplierSettlement(t *testing.T, platform string, shared int) 
 	assert.Equal(t, [2]any{int64(2), "unavailable"}, statuses[mixed.Id])
 	assert.Equal(t, [2]any{int64(1), "no_data"}, statuses[remote.Id])
 
-	// mixed: alice 3M locally + bob 1M on the disabled channel; remote: bob 1M on the shared id.
+	// mixed: alice 3M locally + bob 1M and 1M of iSelf on the disabled channel; remote: bob 1M on the shared id.
 	settlement, err := GetSupplierSettlementRows("2026-11")
 	require.NoError(t, err)
 	estimates := map[int]int64{}
 	for _, row := range settlement {
 		estimates[row.SupplierId] = row.EstimatedMicros
 	}
-	assert.Equal(t, int64(58_400_000), estimates[mixed.Id])
+	assert.Equal(t, int64(73_000_000), estimates[mixed.Id])
 	assert.Equal(t, int64(14_600_000), estimates[remote.Id])
 
 	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: mixed.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 40_000_000, RateMicros: supplierMicros}, 0, false)
@@ -316,13 +320,14 @@ func checkExternalSupplierSettlement(t *testing.T, platform string, shared int) 
 	require.NoError(t, ConfirmSupplierBill(mixed.Id, bill.Id, bill.Version, 1))
 	allocations, err := GetSupplierBillAllocations(bill.Id)
 	require.NoError(t, err)
-	require.Len(t, allocations, 2)
+	require.Len(t, allocations, 3)
 	byPlatform := map[string][]any{}
 	for _, allocation := range allocations {
-		byPlatform[allocation.Platform] = []any{allocation.ChannelId, allocation.ChannelName, allocation.UserId, allocation.Username, allocation.ActualMicros}
+		byPlatform[allocation.Platform+"/"+allocation.Source] = []any{allocation.ChannelId, allocation.ChannelName, allocation.UserId, allocation.Username, allocation.ActualMicros}
 	}
-	assert.Equal(t, []any{shared, "local-" + platform, 11, "alice", int64(30_000_000)}, byPlatform[PlatformLocal])
-	assert.Equal(t, []any{disabled, "remote-disabled", 12, "bob", int64(10_000_000)}, byPlatform[platform])
+	assert.Equal(t, []any{shared, "local-" + platform, 11, "alice", int64(24_000_000)}, byPlatform[PlatformLocal+"/direct"])
+	assert.Equal(t, []any{disabled, "remote-disabled", 12, "bob", int64(8_000_000)}, byPlatform[platform+"/direct"])
+	assert.Equal(t, []any{disabled, "remote-disabled", 12, "bob", int64(8_000_000)}, byPlatform[platform+"/iself"])
 	detail, err := GetSupplierBillDetail(mixed.Id, "2026-11")
 	require.NoError(t, err)
 	require.Len(t, detail.Allocations, 2)
