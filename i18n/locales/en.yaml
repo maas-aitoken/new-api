@@ -124,3 +124,17 @@ channel.upstream_update_added_models: "Added model examples (showing {{.Shown}}/
 channel.upstream_update_removed_models: "Removed model examples (showing {{.Shown}}/{{.Total}}): {{.Models}}"
 channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}/{{.Total}}): {{.Ids}}"
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
+
+# Usage API (GET /api/usage/analytics) errors returned to scripts
+usage_api.invalid_user: "Invalid user"
+usage_api.invalid_scope: "scope must be self or team"
+usage_api.invalid_start: "Invalid start_timestamp, a Unix timestamp in seconds is required"
+usage_api.invalid_end: "Invalid end_timestamp, a Unix timestamp in seconds is required"
+usage_api.invalid_range: "The start time must be before the end time and not in the future"
+usage_api.range_too_long: "The time range cannot exceed {{.Days}} days"
+usage_api.unknown_platform: "Unknown platform, available: {{.Platforms}}"
+usage_api.org_requires_team: "org and department require scope=team"
+usage_api.all_users_required: "The access token lacks the \"All users · View\" permission"
+usage_api.no_team: "No permission to view other users' usage"
+usage_api.org_forbidden: "The business unit or department does not exist or is outside your permissions"
+usage_api.failed: "Failed to load usage, please try again later"

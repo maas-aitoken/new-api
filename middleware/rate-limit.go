@@ -260,6 +260,14 @@ func userRedisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, key
 	}
 }
 
+// UsageAPIRateLimit limits the usage API per user, after authentication.
+func UsageAPIRateLimit() func(c *gin.Context) {
+	if common.UsageAPIRateLimitNum <= 0 {
+		return defNext
+	}
+	return userRateLimitFactory(common.UsageAPIRateLimitNum, common.UsageAPIRateLimitDuration, "UA")
+}
+
 // SearchRateLimit returns a per-user rate limiter for search endpoints.
 // Configurable via SEARCH_RATE_LIMIT_ENABLE / SEARCH_RATE_LIMIT / SEARCH_RATE_LIMIT_DURATION.
 func SearchRateLimit() func(c *gin.Context) {

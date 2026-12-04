@@ -1,8 +1,12 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/samber/lo"
 )
 
 type externalUsageAnalyticsRow struct {
@@ -39,9 +43,11 @@ const externalUsageMetricsSelect = "COALESCE(SUM(external_quota_data.count), 0) 
 	"COALESCE(SUM(external_quota_data.tracked_count), 0) AS tracked_count, " +
 	"COALESCE(MAX(external_quota_data.last_called_at), 0) AS last_called_at"
 
+// The organization is the local account's, as on this platform's own user rows.
 const externalUsageUserAttributesSelect = "COALESCE(MAX(users.display_name), '') AS display_name, " +
 	"COALESCE(MAX(users.avatar), '') AS avatar, COALESCE(MAX(users.email), '') AS email, " +
-	"COALESCE(MAX(users.status), 0) AS user_status"
+	"COALESCE(MAX(users.status), 0) AS user_status, COALESCE(MAX(users.secondary_organization), '') AS business_unit, " +
+	"COALESCE(MAX(users.tertiary_organization), '') AS department, COALESCE(MAX(users.team), '') AS team"
 
 func getExternalUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResult, error) {
 	platform := strings.ToLower(strings.TrimSpace(params.Platform))
@@ -111,21 +117,19 @@ func getExternalUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResu
 		case UsageAnalyticsGroupModel:
 			item.ModelName = &row.ModelName
 			item.UserCount = &row.UserCount
-		case UsageAnalyticsGroupUser:
+		case UsageAnalyticsGroupUser, UsageAnalyticsGroupUserModel:
 			item.UserID = &row.UserID
 			item.Username = &row.Username
 			item.DisplayName = &row.DisplayName
 			item.Avatar = &row.Avatar
 			item.Email = &row.Email
 			item.UserStatus = &row.UserStatus
-		case UsageAnalyticsGroupUserModel:
-			item.UserID = &row.UserID
-			item.Username = &row.Username
-			item.ModelName = &row.ModelName
-			item.DisplayName = &row.DisplayName
-			item.Avatar = &row.Avatar
-			item.Email = &row.Email
-			item.UserStatus = &row.UserStatus
+			item.BusinessUnit = &row.BusinessUnit
+			item.Department = &row.Department
+			item.Team = &row.Team
+			if params.GroupBy == UsageAnalyticsGroupUserModel {
+				item.ModelName = &row.ModelName
+			}
 		case UsageAnalyticsGroupModelChannel:
 			item.ModelName = &row.ModelName
 			item.ChannelID = &row.ChannelID
@@ -139,6 +143,110 @@ func getExternalUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResu
 		result.Rows = append(result.Rows, item)
 	}
 	return result, nil
+}
+
+// UsageReportUser is one person's usage with the models it went to.
+type UsageReportUser struct {
+	UsageAnalyticsRow
+	Models []UsageAnalyticsRow
+}
+
+// UsageReport is the usage page in one piece: totals, per model and per person.
+type UsageReport struct {
+	Summary UsageAnalyticsSummary
+	// Models carry UserCount, the people who used them.
+	Models []UsageAnalyticsRow
+	Users  []UsageReportUser
+}
+
+// GetUsageReport sums the user x model usage of several platforms ("local" or external names).
+// A person is one account on every platform, with the attributes of the first platform listing
+// it; user counts are distinct people. Everything is ordered by quota, highest first.
+func GetUsageReport(params UsageAnalyticsParams, platforms []string) (*UsageReport, error) {
+	type person struct {
+		userID   int
+		username string
+	}
+	type modelUsage struct {
+		row    UsageAnalyticsRow
+		people map[person]bool
+	}
+	type personUsage struct {
+		row    UsageAnalyticsRow
+		models map[string]*UsageAnalyticsRow
+	}
+	report := &UsageReport{}
+	models := make(map[string]*modelUsage)
+	people := make(map[person]*personUsage)
+	activePeople := make(map[person]bool)
+	for _, platform := range platforms {
+		query := params
+		query.GroupBy, query.Platform = UsageAnalyticsGroupUserModel, platform
+		result, err := GetUsageAnalytics(query)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range result.Rows {
+			// Accounts are matched by id; rows without a local account by name.
+			who := person{userID: lo.FromPtr(row.UserID)}
+			if who.userID == 0 {
+				who.username = lo.FromPtr(row.Username)
+			}
+			modelName := lo.FromPtr(row.ModelName)
+			report.Summary.UsageMetrics.add(row.UsageMetrics)
+
+			m, ok := models[modelName]
+			if !ok {
+				m = &modelUsage{row: UsageAnalyticsRow{ModelName: &modelName}, people: make(map[person]bool)}
+				models[modelName] = m
+			}
+			m.row.UsageMetrics.add(row.UsageMetrics)
+
+			p, ok := people[who]
+			if !ok {
+				p = &personUsage{row: row, models: make(map[string]*UsageAnalyticsRow)}
+				p.row.UsageMetrics, p.row.Platform, p.row.ModelName = UsageMetrics{}, nil, nil
+				people[who] = p
+			}
+			p.row.UsageMetrics.add(row.UsageMetrics)
+			personModel, ok := p.models[modelName]
+			if !ok {
+				personModel = &UsageAnalyticsRow{ModelName: &modelName}
+				p.models[modelName] = personModel
+			}
+			personModel.UsageMetrics.add(row.UsageMetrics)
+
+			if row.RequestCount > 0 {
+				m.people[who] = true
+				activePeople[who] = true
+			}
+		}
+	}
+	report.Summary.ActiveUsers = int64(len(activePeople))
+
+	byQuota := func(a, b UsageAnalyticsRow) int {
+		return cmp.Or(cmp.Compare(b.Quota, a.Quota), cmp.Compare(lo.FromPtr(a.ModelName), lo.FromPtr(b.ModelName)),
+			cmp.Compare(lo.FromPtr(a.Username), lo.FromPtr(b.Username)), cmp.Compare(lo.FromPtr(a.UserID), lo.FromPtr(b.UserID)))
+	}
+	for _, m := range models {
+		userCount := int64(len(m.people))
+		m.row.UserCount = &userCount
+		report.Models = append(report.Models, m.row)
+		if m.row.RequestCount > 0 {
+			report.Summary.ModelCount++
+		}
+	}
+	slices.SortFunc(report.Models, byQuota)
+	for _, p := range people {
+		user := UsageReportUser{UsageAnalyticsRow: p.row}
+		for _, row := range p.models {
+			user.Models = append(user.Models, *row)
+		}
+		slices.SortFunc(user.Models, byQuota)
+		report.Users = append(report.Users, user)
+	}
+	slices.SortFunc(report.Users, func(a, b UsageReportUser) int { return byQuota(a.UsageAnalyticsRow, b.UsageAnalyticsRow) })
+	return report, nil
 }
 
 func MergeUsageAnalyticsResults(results ...*UsageAnalyticsResult) *UsageAnalyticsResult {

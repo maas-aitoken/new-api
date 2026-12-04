@@ -7,8 +7,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -382,4 +384,187 @@ func TestExternalPeakTPMRejectsPersonalViews(t *testing.T) {
 		test.handler(ctx)
 		assert.Equal(t, http.StatusNotFound, recorder.Code)
 	}
+}
+
+// The usage API returns the page's figures in the display currency, across platforms, within the
+// caller's scope.
+func TestGetUsageAPIAnalytics(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ExternalQuotaData{}))
+	general := operation_setting.GetGeneralSetting()
+	previousDisplay, previousRate := general.QuotaDisplayType, operation_setting.USDExchangeRate
+	general.QuotaDisplayType, operation_setting.USDExchangeRate = operation_setting.QuotaDisplayTypeCNY, 7.3
+	t.Cleanup(func() { general.QuotaDisplayType, operation_setting.USDExchangeRate = previousDisplay, previousRate })
+	t.Setenv("EXTERNAL_PLATFORMS_CONFIG", `[{"name":"jp","label":"maas-jp","base_url":"https://jp.example.internal","admin_token":"test-only"}]`)
+	// Scripts get the errors in DEFAULT_LANGUAGE when they state no language.
+	require.NoError(t, i18n.Init())
+	previousLanguage := common.DefaultLanguage
+	common.DefaultLanguage = "zh-CN"
+	t.Cleanup(func() { common.DefaultLanguage = previousLanguage })
+
+	require.NoError(t, model.DB.Create(&[]model.User{
+		{Id: 1, Username: "alice", Password: "password-a", AffCode: "aff-a", Status: common.UserStatusEnabled,
+			SecondaryOrganization: "BU-A", TertiaryOrganization: "Ops"},
+		{Id: 2, Username: "bob", Password: "password-b", AffCode: "aff-b", Status: common.UserStatusEnabled,
+			SecondaryOrganization: "BU-A", TertiaryOrganization: "Ops"},
+		{Id: 3, Username: "carol", Email: "carol@example.com", Password: "password-c", AffCode: "aff-c", Status: common.UserStatusEnabled,
+			SecondaryOrganization: "BU-B", TertiaryOrganization: "Sales"},
+		{Id: 4, Username: "dave", Password: "password-d", AffCode: "aff-d", Status: common.UserStatusEnabled},
+	}).Error)
+	// bob: 300 at half the list price here (5 requests, one interrupted, one failed), 50 on jp.
+	require.NoError(t, model.DB.Model(&model.QuotaData{}).Where("user_id = ?", 2).Updates(map[string]any{
+		"list_quota_delta": 300, "tracked_count": 4, "stream_error_count": 1, "failed_count": 1}).Error)
+	require.NoError(t, model.DB.Create(&[]model.ExternalQuotaData{
+		{Platform: "jp", LocalUserID: 2, RemoteUsername: "bob", ModelName: "gpt-a", CreatedAt: 3600, Count: 1, Quota: 50, TokenUsed: 10},
+		{Platform: "jp", LocalUserID: 3, RemoteUsername: "carol", ModelName: "gpt-c", CreatedAt: 3600, Count: 4, Quota: 1000, TokenUsed: 20},
+	}).Error)
+	_, _, err := model.ReplaceUserDataScope(1, []int{2}, nil, 99)
+	require.NoError(t, err)
+
+	type call struct {
+		userID, role int
+		// Non-nil serves the request as an access token with these permissions.
+		scopes []string
+		query  string
+	}
+	serve := func(t *testing.T, request call) (int, map[string]any) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", request.userID)
+		ctx.Set("role", request.role)
+		if request.scopes != nil {
+			ctx.Set("use_access_token", true)
+			ctx.Set("access_token_scopes", request.scopes)
+		}
+		// 100 minutes unless the query comes first with its own range.
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/usage/analytics?"+request.query+"&start_timestamp=1&end_timestamp=6001", nil)
+		GetUsageAPIAnalytics(ctx)
+		var payload map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		return recorder.Code, payload
+	}
+
+	type usageAPIResponse struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			Currency string           `json:"currency"`
+			Summary  map[string]any   `json:"summary"`
+			Models   []map[string]any `json:"models"`
+			Users    []map[string]any `json:"users"`
+		} `json:"data"`
+	}
+	decode := func(t *testing.T, payload map[string]any) usageAPIResponse {
+		raw, err := common.Marshal(payload)
+		require.NoError(t, err)
+		var response usageAPIResponse
+		require.NoError(t, common.Unmarshal(raw, &response))
+		return response
+	}
+	emails := func(users []map[string]any) []any {
+		list := []any{}
+		for _, user := range users {
+			list = append(list, user["email"])
+		}
+		return list
+	}
+
+	t.Run("self", func(t *testing.T) {
+		code, payload := serve(t, call{userID: 1, role: common.RoleCommonUser})
+		require.Equal(t, http.StatusOK, code, payload["message"])
+		response := decode(t, payload)
+		assert.Equal(t, "CNY", response.Data.Currency)
+		assert.Nil(t, response.Data.Users)
+		assert.NotContains(t, response.Data.Summary, "user_count")
+		require.Len(t, response.Data.Models, 1)
+		row := response.Data.Models[0]
+		assert.Equal(t, "gpt-a", row["model_name"])
+		assert.NotContains(t, row, "user_count")
+		// 100 quota / 500000 × 7.3.
+		assert.Equal(t, 0.00146, row["amount"])
+		assert.Equal(t, 0.00146, row["list_amount"])
+		assert.Equal(t, 0.02, row["avg_rpm"])
+		assert.Equal(t, 0.4, row["avg_tpm"])
+		assert.Equal(t, 0.00146, response.Data.Summary["amount"])
+	})
+
+	t.Run("team across platforms", func(t *testing.T) {
+		code, payload := serve(t, call{userID: 1, role: common.RoleCommonUser, query: "scope=team"})
+		require.Equal(t, http.StatusOK, code, payload["message"])
+		response := decode(t, payload)
+		assert.Equal(t, float64(8), response.Data.Summary["request_count"])
+		assert.Equal(t, float64(2), response.Data.Summary["user_count"])
+		// alice used gpt-a here, bob on jp.
+		require.Len(t, response.Data.Models, 2)
+		assert.Equal(t, []any{"gpt-b", float64(1)}, []any{response.Data.Models[0]["model_name"], response.Data.Models[0]["user_count"]})
+		assert.Equal(t, []any{"gpt-a", float64(2), 0.00219},
+			[]any{response.Data.Models[1]["model_name"], response.Data.Models[1]["user_count"], response.Data.Models[1]["amount"]})
+
+		require.Equal(t, []any{"bob", "alice"}, emails(response.Data.Users), "accounts without email go by username")
+		bob := response.Data.Users[0]
+		assert.Equal(t, []any{"BU-A", "Ops", ""}, []any{bob["org"], bob["department"], bob["team"]})
+		assert.Equal(t, float64(6), bob["request_count"])
+		assert.Equal(t, 0.00511, bob["amount"])
+		// List price 600 here + 50 on jp.
+		assert.Equal(t, 0.00949, bob["list_amount"])
+		for _, field := range []string{"user_id", "username", "display_name"} {
+			assert.NotContains(t, bob, field)
+		}
+		models := bob["models"].([]any)
+		require.Len(t, models, 2)
+		assert.Equal(t, []any{"gpt-b", 0.00438}, []any{models[0].(map[string]any)["model_name"], models[0].(map[string]any)["amount"]})
+		assert.Equal(t, []any{"gpt-a", 0.00073}, []any{models[1].(map[string]any)["model_name"], models[1].(map[string]any)["amount"]})
+	})
+
+	for _, tt := range []struct {
+		name    string
+		request call
+		code    int
+		users   []any
+		// message, when set, is the expected error text.
+		message string
+	}{
+		{name: "one platform by label", request: call{userID: 1, role: common.RoleCommonUser, query: "scope=team&platform=MAAS-JP"},
+			code: http.StatusOK, users: []any{"bob"}},
+		{name: "this deployment", request: call{userID: 1, role: common.RoleCommonUser, query: "scope=team&platform=maas"},
+			code: http.StatusOK, users: []any{"bob", "alice"}},
+		{name: "visible department", request: call{userID: 1, role: common.RoleCommonUser, query: "scope=team&org=BU-A&department=Ops"},
+			code: http.StatusOK, users: []any{"bob", "alice"}},
+		{name: "department outside the scope", request: call{userID: 1, role: common.RoleCommonUser, query: "scope=team&department=Sales"},
+			code: http.StatusForbidden},
+		{name: "business unit outside the scope", request: call{userID: 1, role: common.RoleCommonUser, query: "scope=team&org=BU-B"},
+			code: http.StatusForbidden},
+		{name: "visible business unit", request: call{userID: 1, role: common.RoleCommonUser, query: "scope=team&org=BU-A"},
+			code: http.StatusOK, users: []any{"bob", "alice"}},
+		{name: "no team", request: call{userID: 4, role: common.RoleCommonUser, query: "scope=team"}, code: http.StatusForbidden,
+			message: "没有查看其他人用量的权限"},
+		{name: "admin token without all users", request: call{userID: 4, role: common.RoleAdminUser, scopes: []string{"usage:read"}, query: "scope=team"},
+			code: http.StatusForbidden},
+		{name: "admin token with all users", request: call{userID: 4, role: common.RoleAdminUser, scopes: []string{"usage_all:read"}, query: "scope=team"},
+			code: http.StatusOK, users: []any{"carol@example.com", "bob", "alice"}},
+		{name: "self rejects organization filters", request: call{userID: 1, role: common.RoleCommonUser, query: "department=Ops"}, code: http.StatusBadRequest},
+		{name: "unknown scope", request: call{userID: 1, role: common.RoleCommonUser, query: "scope=all"}, code: http.StatusBadRequest},
+		{name: "unknown platform", request: call{userID: 1, role: common.RoleCommonUser, query: "platform=us"}, code: http.StatusBadRequest,
+			message: "平台不存在，可选：all, maas, maas-jp"},
+		{name: "more than 60 days", request: call{userID: 1, role: common.RoleCommonUser, query: "end_timestamp=5184002"}, code: http.StatusBadRequest,
+			message: "时间跨度不能超过 60 天"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code, payload := serve(t, tt.request)
+			require.Equal(t, tt.code, code, payload["message"])
+			if tt.code != http.StatusOK {
+				assert.Equal(t, false, payload["success"])
+				if tt.message != "" {
+					assert.Equal(t, tt.message, payload["message"])
+				}
+				return
+			}
+			assert.Equal(t, tt.users, emails(decode(t, payload).Data.Users))
+		})
+	}
+
+	// carol is known only from jp; her department comes from her local account.
+	_, payload := serve(t, call{userID: 4, role: common.RoleAdminUser, query: "scope=team"})
+	carol := decode(t, payload).Data.Users[0]
+	assert.Equal(t, []any{"carol@example.com", "BU-B", "Sales"}, []any{carol["email"], carol["org"], carol["department"]})
 }
