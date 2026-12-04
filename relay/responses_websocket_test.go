@@ -303,6 +303,74 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 	assert.ErrorContains(t, apiErr, "upstream route changed")
 }
 
+func TestResponsesWSEnforcesTokenModelChannels(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}))
+	higherPriority := &model.Channel{Name: "ws-unlocked", Key: "sk-1", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5.1,gpt-4o", Priority: common.GetPointer(int64(20))}
+	lockedTarget := &model.Channel{Name: "ws-locked", Key: "sk-2", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5.1", Priority: common.GetPointer(int64(1))}
+	higherPriority.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	lockedTarget.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	for _, ch := range []*model.Channel{higherPriority, lockedTarget} {
+		require.NoError(t, database.Create(ch).Error)
+		for _, m := range ch.GetModels() {
+			require.NoError(t, database.Create(&model.Ability{ChannelId: ch.Id, Model: m, Group: "default", Enabled: true, Priority: ch.Priority}).Error)
+		}
+	}
+	previousCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() {
+		defer func() { common.MemoryCacheEnabled = previousCache }()
+		ids := []int{higherPriority.Id, lockedTarget.Id}
+		require.NoError(t, database.Where("channel_id IN ?", ids).Delete(&model.Ability{}).Error)
+		require.NoError(t, database.Where("id IN ?", ids).Delete(&model.Channel{}).Error)
+		model.InitChannelCache()
+	})
+	model.InitChannelCache()
+
+	newWSContext := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyTokenModelChannels, map[string][]int{"gpt-5.1": {lockedTarget.Id}})
+		return c
+	}
+
+	c := newWSContext()
+	selected, apiErr := selectResponsesWSChannel(c, "gpt-5.1-high", &service.RetryParam{Ctx: c, ModelName: "gpt-5.1-high", TokenGroup: "default"})
+	require.Nil(t, apiErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, lockedTarget.Id, selected.Id)
+
+	// A session opened on unlocked gpt-4o (higherPriority) cannot switch to locked gpt-5.1 on the wrong channel.
+	session := &responsesWSSession{
+		lockedChannelID: higherPriority.Id,
+		lockedGroup:     "default",
+		lockedModel:     "gpt-4o",
+		lockedKey:       "sk-1",
+		lockedContext: map[constant.ContextKey]any{
+			constant.ContextKeyChannelBaseUrl:        higherPriority.GetBaseURL(),
+			constant.ContextKeyChannelHeaderOverride: higherPriority.GetHeaderOverride(),
+		},
+	}
+	cSwitch := newWSContext()
+	apiErr = session.restoreConnectionContext(cSwitch, "gpt-5.1")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.ErrorContains(t, apiErr, "locked channels")
+
+	// Removing gpt-5.1 from the locked channel causes initial WS selection to fail with 503 instead of falling back to higherPriority.
+	require.NoError(t, database.Where("channel_id = ? AND model = ?", lockedTarget.Id, "gpt-5.1").Delete(&model.Ability{}).Error)
+	require.NoError(t, database.Model(lockedTarget).Update("models", "").Error)
+	model.InitChannelCache()
+
+	cRemoved := newWSContext()
+	selected, apiErr = selectResponsesWSChannel(cRemoved, "gpt-5.1", &service.RetryParam{Ctx: cRemoved, ModelName: "gpt-5.1", TokenGroup: "default"})
+	require.NotNil(t, apiErr)
+	assert.Nil(t, selected)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+}
+
 func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)

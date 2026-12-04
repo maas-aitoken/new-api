@@ -550,7 +550,7 @@ func (token *Token) Update() (err error) {
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
 		"allow_user_quota_query", "auto_preference", "scene", "description",
-		"routing_mode", "project_members",
+		"routing_mode", "project_members", "model_channels",
 		"user_id").Updates(token).Error
 }
 

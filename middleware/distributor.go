@@ -332,23 +332,19 @@ func Distribute() func(c *gin.Context) {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectGroup string
 			allowedChannels := usableChannelIDs(c, modelRequest.Model, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
-			if raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels)); ok {
-				if lockMap, ok := raw.(map[string][]int); ok {
-					if locked := lockMap[modelRequest.Model]; len(locked) > 0 {
-						restricted := make([]int, 0, len(allowedChannels))
-						for _, id := range allowedChannels {
-							if slices.Contains(locked, id) {
-								restricted = append(restricted, id)
-							}
-						}
-						if len(restricted) == 0 {
-							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorLockedChannelUnavailable), types.ErrorCodeModelNotFound)
-							return
-						}
-						constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: restricted})
-						allowedChannels = restricted
+			if locked, hasLock := service.TokenLockedChannels(c, modelRequest.Model); hasLock {
+				restricted := make([]int, 0, len(allowedChannels))
+				for _, id := range allowedChannels {
+					if slices.Contains(locked, id) {
+						restricted = append(restricted, id)
 					}
 				}
+				if len(restricted) == 0 {
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorLockedChannelUnavailable), types.ErrorCodeModelNotFound)
+					return
+				}
+				constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: restricted})
+				allowedChannels = restricted
 			}
 			if capabilityGate != nil {
 				narrowed := capabilityGate.FilterChannels(c, modelRequest.Model, allowedChannels)

@@ -1503,6 +1503,77 @@ func TestDistributeTokenPinChecksChannelModels(t *testing.T) {
 	}
 }
 
+func TestDistributeTokenModelChannelsHonorsReasoningSuffixAndRemoval(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}, &model.ChannelModelCapability{}, &model.Model{}))
+	preferred := &model.Channel{
+		Name:     "high-priority-unlocked",
+		Key:      "sk-1",
+		Status:   common.ChannelStatusEnabled,
+		Type:     constant.ChannelTypeOpenAI,
+		Group:    "default",
+		Models:   "gpt-5",
+		Priority: common.GetPointer(int64(20)),
+	}
+	locked := &model.Channel{
+		Name:     "locked-target",
+		Key:      "sk-2",
+		Status:   common.ChannelStatusEnabled,
+		Type:     constant.ChannelTypeOpenAI,
+		Group:    "default",
+		Models:   "gpt-5",
+		Priority: common.GetPointer(int64(1)),
+	}
+	for _, ch := range []*model.Channel{preferred, locked} {
+		require.NoError(t, ch.Insert())
+	}
+	previousCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousCache })
+	model.InitChannelCache()
+
+	run := func(modelName string) (int, int) {
+		gin.SetMode(gin.TestMode)
+		var selectedID int
+		engine := gin.New()
+		engine.POST("/v1/chat/completions", func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUserId, 7)
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenRoutingMode, common.TokenRoutingModeFixed)
+			common.SetContextKey(c, constant.ContextKeyTokenModelChannels, map[string][]int{"gpt-5": {locked.Id}})
+			c.Next()
+		}, Distribute(), func(c *gin.Context) {
+			selectedID = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+			c.Status(http.StatusNoContent)
+		})
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, modelName)))
+		req.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(recorder, req)
+		return recorder.Code, selectedID
+	}
+
+	status, selectedID := run("gpt-5")
+	require.Equal(t, http.StatusNoContent, status)
+	assert.Equal(t, locked.Id, selectedID)
+
+	status, selectedID = run("gpt-5-high")
+	require.Equal(t, http.StatusNoContent, status)
+	assert.Equal(t, locked.Id, selectedID, "reasoning suffix must not escape the base model lock")
+
+	// Removing gpt-5 from the locked channel rejects both exact and suffixed requests instead of falling back to preferred.
+	locked.Models = "gpt-4o"
+	require.NoError(t, locked.Update())
+	require.NoError(t, locked.UpdateAbilities(nil))
+	model.InitChannelCache()
+
+	status, _ = run("gpt-5")
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	status, _ = run("gpt-5-high")
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+}
+
 // useTieredExpressions 给 expressions 里的模型配上分档计费表达式。
 func useTieredExpressions(t *testing.T, expressions map[string]string) {
 	t.Helper()
