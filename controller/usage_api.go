@@ -60,6 +60,8 @@ type usageAPIUser struct {
 }
 
 type usageAPIReport struct {
+	// Month is the bill month; bills only.
+	Month          string          `json:"month,omitempty"`
 	StartTimestamp int64           `json:"start_timestamp"`
 	EndTimestamp   int64           `json:"end_timestamp"`
 	Currency       string          `json:"currency"`
@@ -69,9 +71,8 @@ type usageAPIReport struct {
 	Users *[]usageAPIUser `json:"users,omitempty"`
 }
 
-// usageDisplayAmount converts quota to the console's display currency.
-func usageDisplayAmount(quota int64) float64 {
-	displayType := operation_setting.GetQuotaDisplayType()
+// usageAmount converts quota to the given display type; TOKENS is quota itself.
+func usageAmount(quota int64, displayType string) float64 {
 	if displayType == operation_setting.QuotaDisplayTypeTokens {
 		return float64(quota)
 	}
@@ -92,23 +93,30 @@ func usageDisplayAmount(quota int64) float64 {
 	return decimal.NewFromInt(quota).Div(decimal.NewFromFloat(perUnit)).Mul(decimal.NewFromFloat(rate)).Round(6).InexactFloat64()
 }
 
-func newUsageAPIMetrics(m model.UsageMetrics, minutes float64) usageAPIMetrics {
-	return usageAPIMetrics{
+// newUsageAPIMetrics derives the page's figures; for bills, amount is the bill share and list amount is in CNY.
+func newUsageAPIMetrics(row model.UsageReportRow, minutes float64, bill bool) usageAPIMetrics {
+	m := row.UsageMetrics
+	metrics := usageAPIMetrics{
 		RequestCount: m.RequestCount,
-		Amount:       usageDisplayAmount(m.Quota),
-		ListAmount:   usageDisplayAmount(m.ListQuota),
+		Amount:       usageAmount(m.Quota, operation_setting.GetQuotaDisplayType()),
+		ListAmount:   usageAmount(m.ListQuota, operation_setting.GetQuotaDisplayType()),
 		TotalTokens:  m.TokenUsed,
 		InputTokens:  m.InputTokens,
 		OutputTokens: m.CompletionTokens,
 		AvgRPM:       decimal.NewFromFloat(float64(m.RequestCount) / minutes).Round(2).InexactFloat64(),
 		AvgTPM:       decimal.NewFromFloat(float64(m.TokenUsed) / minutes).Round(2).InexactFloat64(),
 	}
+	if bill {
+		metrics.Amount = decimal.NewFromInt(row.ActualMicros).Shift(-6).InexactFloat64()
+		metrics.ListAmount = usageAmount(m.ListQuota, operation_setting.QuotaDisplayTypeCNY)
+	}
+	return metrics
 }
 
-func newUsageAPIModels(rows []model.UsageAnalyticsRow, minutes float64, team bool) []usageAPIModel {
+func newUsageAPIModels(rows []model.UsageReportRow, minutes float64, team, bill bool) []usageAPIModel {
 	models := make([]usageAPIModel, 0, len(rows))
 	for _, row := range rows {
-		item := usageAPIModel{ModelName: *row.ModelName, usageAPIMetrics: newUsageAPIMetrics(row.UsageMetrics, minutes)}
+		item := usageAPIModel{ModelName: *row.ModelName, usageAPIMetrics: newUsageAPIMetrics(row, minutes, bill)}
 		if team {
 			item.UserCount = row.UserCount
 		}
@@ -150,20 +158,131 @@ func usageAPIFailed(c *gin.Context, err error) {
 	usageAPIError(c, http.StatusInternalServerError, i18n.MsgUsageAPIFailed)
 }
 
-// GetUsageAPIAnalytics serves the usage page's data to scripts holding an access token:
-// scope=self (default) is the caller's own usage, scope=team everyone the caller may see on the
-// page's "All" view, optionally one business unit or department of it.
-func GetUsageAPIAnalytics(c *gin.Context) {
+// usageAPIAudience is who and which platforms one usage API call covers.
+type usageAPIAudience struct {
+	params       model.UsageAnalyticsParams
+	platforms    []string
+	allPlatforms bool
+	team         bool
+}
+
+// parseUsageAPIAudience checks scope (self, or team = the page's "All" view), platform, org and
+// department against what the caller may see; on failure it has already answered (ok false).
+func parseUsageAPIAudience(c *gin.Context) (audience usageAPIAudience, ok bool) {
 	userID := c.GetInt("id")
 	if userID <= 0 {
 		usageAPIError(c, http.StatusUnauthorized, i18n.MsgUsageAPIInvalidUser)
-		return
+		return audience, false
 	}
 	scope := c.DefaultQuery("scope", "self")
 	if scope != "self" && scope != "team" {
 		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidScope)
-		return
+		return audience, false
 	}
+
+	// This deployment's usage does not depend on the external platform configuration.
+	rawPlatform := strings.TrimSpace(c.Query("platform"))
+	var configs []service.ExternalPlatformConfig
+	if !strings.EqualFold(rawPlatform, usageAPILocalPlatform) && !strings.EqualFold(rawPlatform, "local") {
+		var err error
+		if configs, err = service.LoadExternalPlatformConfigs(); err != nil {
+			usageAPIFailed(c, err)
+			return audience, false
+		}
+	}
+	platformNames, platformLabels, ok := usageAPIPlatforms(rawPlatform, configs)
+	if !ok {
+		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIUnknownPlatform,
+			map[string]any{"Platforms": strings.Join(append([]string{"all"}, platformLabels...), ", ")})
+		return audience, false
+	}
+	audience.platforms = platformNames
+	audience.allPlatforms = rawPlatform == "" || strings.EqualFold(rawPlatform, "all")
+
+	org := model.UsageOrgFilter{BusinessUnit: c.Query("org"), Department: c.Query("department")}
+	audience.team = scope == "team"
+	if !audience.team {
+		if !org.IsZero() {
+			usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIOrgRequiresTeam)
+			return audience, false
+		}
+		audience.params.UserID = userID
+		return audience, true
+	}
+	// An administrator's token reaches everyone only with the "All users" permission.
+	if c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") && c.GetInt("role") >= common.RoleAdminUser {
+		granted, _ := c.Get("access_token_scopes")
+		scopes, _ := granted.([]string)
+		if !service.AccessTokenScopeGranted(scopes, "usage_all:read") {
+			usageAPIError(c, http.StatusForbidden, i18n.MsgUsageAPIAllUsersRequired)
+			return audience, false
+		}
+	}
+	viewer, _, err := usageViewerScope(c)
+	if err != nil {
+		usageAPIFailed(c, err)
+		return audience, false
+	}
+	if viewer.UserIDs != nil && len(viewer.UserIDs) <= 1 {
+		usageAPIError(c, http.StatusForbidden, i18n.MsgUsageAPINoTeam)
+		return audience, false
+	}
+	if !org.IsZero() {
+		options, err := model.GetUsageOrgOptions(viewer.UserIDs)
+		if err != nil {
+			usageAPIFailed(c, err)
+			return audience, false
+		}
+		if !slices.ContainsFunc(options, func(option model.UsageOrgOption) bool {
+			return org.Matches(option.BusinessUnit, option.Department, option.Team)
+		}) {
+			usageAPIError(c, http.StatusForbidden, i18n.MsgUsageAPIOrgForbidden)
+			return audience, false
+		}
+	}
+	audience.params.Org, audience.params.UserIDs = org, viewer.UserIDs
+	return audience, true
+}
+
+// writeUsageAPIReport answers with the report over [start, end]; month is set for bills.
+func writeUsageAPIReport(c *gin.Context, report *model.UsageReport, audience usageAPIAudience, start, end int64, month string) {
+	bill := month != ""
+	minutes := max(float64(end-start)/60, 1)
+	data := usageAPIReport{
+		Month:          month,
+		StartTimestamp: start,
+		EndTimestamp:   end,
+		Currency:       operation_setting.GetQuotaDisplayType(),
+		Summary: usageAPISummary{usageAPIMetrics: newUsageAPIMetrics(model.UsageReportRow{
+			UsageAnalyticsRow: model.UsageAnalyticsRow{UsageMetrics: report.Summary.UsageMetrics},
+			ActualMicros:      report.SummaryActualMicros,
+		}, minutes, bill)},
+		Models: newUsageAPIModels(report.Models, minutes, audience.team, bill),
+	}
+	if bill {
+		data.Currency = operation_setting.QuotaDisplayTypeCNY
+	}
+	if audience.team {
+		data.Summary.UserCount = &report.Summary.ActiveUsers
+		users := make([]usageAPIUser, 0, len(report.Users))
+		for _, user := range report.Users {
+			email := lo.FromPtr(user.Email)
+			if email == "" {
+				email = lo.FromPtr(user.Username)
+			}
+			users = append(users, usageAPIUser{
+				Email: email, Org: lo.FromPtr(user.BusinessUnit), Department: lo.FromPtr(user.Department), Team: lo.FromPtr(user.Team),
+				usageAPIMetrics: newUsageAPIMetrics(user.UsageReportRow, minutes, bill),
+				Models:          newUsageAPIModels(user.Models, minutes, false, bill),
+			})
+		}
+		data.Users = &users
+	}
+	common.ApiSuccess(c, data)
+}
+
+// GetUsageAPIAnalytics serves the usage page's estimated cost between two timestamps.
+func GetUsageAPIAnalytics(c *gin.Context) {
 	start, err := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	if err != nil || start <= 0 {
 		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidStart)
@@ -187,94 +306,46 @@ func GetUsageAPIAnalytics(c *gin.Context) {
 		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIRangeTooLong, map[string]any{"Days": usageAPIMaxDays})
 		return
 	}
-
-	// This deployment's usage does not depend on the external platform configuration.
-	var configs []service.ExternalPlatformConfig
-	if rawPlatform := strings.TrimSpace(c.Query("platform")); !strings.EqualFold(rawPlatform, usageAPILocalPlatform) && !strings.EqualFold(rawPlatform, "local") {
-		if configs, err = service.LoadExternalPlatformConfigs(); err != nil {
-			usageAPIFailed(c, err)
-			return
-		}
-	}
-	platformNames, platformLabels, ok := usageAPIPlatforms(c.Query("platform"), configs)
+	audience, ok := parseUsageAPIAudience(c)
 	if !ok {
-		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIUnknownPlatform,
-			map[string]any{"Platforms": strings.Join(append([]string{"all"}, platformLabels...), ", ")})
 		return
 	}
-
-	params := model.UsageAnalyticsParams{Start: start, End: end}
-	org := model.UsageOrgFilter{BusinessUnit: c.Query("org"), Department: c.Query("department")}
-	team := scope == "team"
-	if !team {
-		if !org.IsZero() {
-			usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIOrgRequiresTeam)
-			return
-		}
-		params.UserID = userID
-	} else {
-		// An administrator's token reaches everyone only with the "All users" permission.
-		if c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") && c.GetInt("role") >= common.RoleAdminUser {
-			granted, _ := c.Get("access_token_scopes")
-			scopes, _ := granted.([]string)
-			if !service.AccessTokenScopeGranted(scopes, "usage_all:read") {
-				usageAPIError(c, http.StatusForbidden, i18n.MsgUsageAPIAllUsersRequired)
-				return
-			}
-		}
-		viewer, _, err := usageViewerScope(c)
-		if err != nil {
-			usageAPIFailed(c, err)
-			return
-		}
-		if viewer.UserIDs != nil && len(viewer.UserIDs) <= 1 {
-			usageAPIError(c, http.StatusForbidden, i18n.MsgUsageAPINoTeam)
-			return
-		}
-		if !org.IsZero() {
-			options, err := model.GetUsageOrgOptions(viewer.UserIDs)
-			if err != nil {
-				usageAPIFailed(c, err)
-				return
-			}
-			if !slices.ContainsFunc(options, func(option model.UsageOrgOption) bool {
-				return org.Matches(option.BusinessUnit, option.Department, option.Team)
-			}) {
-				usageAPIError(c, http.StatusForbidden, i18n.MsgUsageAPIOrgForbidden)
-				return
-			}
-		}
-		params.Org, params.UserIDs = org, viewer.UserIDs
-	}
-
-	report, err := model.GetUsageReport(params, platformNames)
+	audience.params.Start, audience.params.End = start, end
+	report, err := model.GetUsageReport(audience.params, audience.platforms)
 	if err != nil {
 		usageAPIFailed(c, err)
 		return
 	}
-	minutes := max(float64(end-start)/60, 1)
-	data := usageAPIReport{
-		StartTimestamp: start,
-		EndTimestamp:   end,
-		Currency:       operation_setting.GetQuotaDisplayType(),
-		Summary:        usageAPISummary{usageAPIMetrics: newUsageAPIMetrics(report.Summary.UsageMetrics, minutes)},
-		Models:         newUsageAPIModels(report.Models, minutes, team),
+	writeUsageAPIReport(c, report, audience, start, end, "")
+}
+
+// GetUsageAPIBills serves a bill month's (month=YYYY-MM) shares of the settled supplier bills in CNY,
+// shaped like GetUsageAPIAnalytics; until every supplier of the month is billed it answers "not billed".
+func GetUsageAPIBills(c *gin.Context) {
+	month := strings.TrimSpace(c.Query("month"))
+	start, end, err := model.UsageBillMonthWindow(month)
+	if err != nil {
+		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidMonth)
+		return
 	}
-	if team {
-		data.Summary.UserCount = &report.Summary.ActiveUsers
-		users := make([]usageAPIUser, 0, len(report.Users))
-		for _, user := range report.Users {
-			email := lo.FromPtr(user.Email)
-			if email == "" {
-				email = lo.FromPtr(user.Username)
-			}
-			users = append(users, usageAPIUser{
-				Email: email, Org: lo.FromPtr(user.BusinessUnit), Department: lo.FromPtr(user.Department), Team: lo.FromPtr(user.Team),
-				usageAPIMetrics: newUsageAPIMetrics(user.UsageMetrics, minutes),
-				Models:          newUsageAPIModels(user.Models, minutes, false),
-			})
-		}
-		data.Users = &users
+	audience, ok := parseUsageAPIAudience(c)
+	if !ok {
+		return
 	}
-	common.ApiSuccess(c, data)
+	settled, err := model.UsageBillMonthSettled(month)
+	if err != nil {
+		usageAPIFailed(c, err)
+		return
+	}
+	if !settled {
+		// Not the caller's mistake: the bills are still being entered.
+		usageAPIError(c, http.StatusOK, i18n.MsgUsageAPIUnbilled, map[string]any{"Month": month})
+		return
+	}
+	report, err := model.GetUsageBillReport(audience.params, audience.platforms, month, audience.allPlatforms)
+	if err != nil {
+		usageAPIFailed(c, err)
+		return
+	}
+	writeUsageAPIReport(c, report, audience, start, end, month)
 }

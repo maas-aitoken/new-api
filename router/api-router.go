@@ -361,6 +361,8 @@ func SetApiRouter(router *gin.Engine) {
 			}
 			// The usage page's data for scripts; limited per user, since one call can scan 60 days.
 			usageRoute.GET("/analytics", middleware.UserAuth(), middleware.UsageAPIRateLimit(), controller.GetUsageAPIAnalytics)
+			// The actual cost of a billed month, from the settled supplier bills.
+			usageRoute.GET("/bills", middleware.UserAuth(), middleware.UsageAPIRateLimit(), controller.GetUsageAPIBills)
 		}
 
 		redemptionRoute := apiRouter.Group("/redemption")

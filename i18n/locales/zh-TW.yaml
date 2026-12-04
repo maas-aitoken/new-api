@@ -139,3 +139,5 @@ usage_api.all_users_required: "存取令牌缺少「全部使用者 · 查看」
 usage_api.no_team: "沒有查看其他人用量的權限"
 usage_api.org_forbidden: "該事業部或部門不存在，或不在你的查看範圍內"
 usage_api.failed: "查詢用量失敗，請稍後重試"
+usage_api.invalid_month: "month 參數無效，格式為 YYYY-MM，例如 2026-11"
+usage_api.unbilled: "{{.Month}} 未出帳"

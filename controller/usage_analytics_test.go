@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -638,5 +639,124 @@ func TestUsageDataScopeFlagsTheSelfFilters(t *testing.T) {
 		require.True(t, scope.Success)
 		require.NotNil(t, scope.Data.SelfFilters)
 		assert.True(t, *scope.Data.SelfFilters)
+	}
+}
+
+// The bills API answers "未出账" until every supplier with usage in the month is settled, then the
+// settled shares per person and model in CNY, with bill adjustments on the cost-diff account.
+func TestGetUsageAPIBills(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ExternalQuotaData{}, &model.ExternalFlowData{}, &model.Supplier{}, &model.SupplierChannel{},
+		&model.SupplierBill{}, &model.SupplierBillAdjustment{}, &model.SupplierBillAllocation{}, &model.SupplierOperationLog{}))
+	require.NoError(t, i18n.Init())
+	previousLanguage, previousRate := common.DefaultLanguage, operation_setting.USDExchangeRate
+	common.DefaultLanguage, operation_setting.USDExchangeRate = "zh-CN", 7.3
+	t.Cleanup(func() { common.DefaultLanguage, operation_setting.USDExchangeRate = previousLanguage, previousRate })
+	t.Setenv("EXTERNAL_PLATFORMS_CONFIG", "")
+	t.Setenv("SUPPLIER_COST_DIFF_ACCOUNT", "alice")
+
+	require.NoError(t, model.DB.Create(&[]model.User{
+		{Id: 1, Username: "alice", Email: "alice@example.com", Password: "password-a", AffCode: "aff-a", Status: common.UserStatusEnabled,
+			SecondaryOrganization: "BU-A", TertiaryOrganization: "Ops"},
+		{Id: 2, Username: "bob", Email: "bob@example.com", Password: "password-b", AffCode: "aff-b", Status: common.UserStatusEnabled,
+			SecondaryOrganization: "BU-A", TertiaryOrganization: "Ops"},
+		{Id: 4, Username: "dave", Password: "password-d", AffCode: "aff-d", Status: common.UserStatusEnabled},
+	}).Error)
+	_, _, err := model.ReplaceUserDataScope(1, []int{2}, nil, 99)
+	require.NoError(t, err)
+	monthStart, _, err := model.UsageBillMonthWindow("2026-11")
+	require.NoError(t, err)
+	hour := monthStart + 10*86400
+	require.NoError(t, model.DB.Create(&[]model.QuotaData{
+		{UserID: 1, Username: "alice", ModelName: "gpt-a", ChannelID: 10, CreatedAt: hour, Count: 2, Quota: 1000000, TokenUsed: 100},
+		{UserID: 2, Username: "bob", ModelName: "gpt-b", ChannelID: 10, CreatedAt: hour, Count: 3, Quota: 2000000, TokenUsed: 300},
+		{UserID: 2, Username: "bob", ModelName: "gpt-c", ChannelID: 11, CreatedAt: hour, Count: 1, Quota: 500000, TokenUsed: 50},
+	}).Error)
+	bills := make([]model.SupplierBill, 0, 2)
+	for i, channelID := range []int{10, 11} {
+		supplier := &model.Supplier{Name: fmt.Sprintf("Fixture supplier %d", i), Type: model.SupplierTypeThirdParty,
+			SettlementMethod: model.SupplierSettlementMonthly, Currency: "CNY"}
+		require.NoError(t, model.CreateSupplier(supplier))
+		require.NoError(t, model.DB.Create(&model.SupplierChannel{SupplierId: supplier.Id, ChannelId: channelID}).Error)
+		bill := model.SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Version: 1, Status: model.SupplierBillSettled, Currency: "CNY"}
+		require.NoError(t, model.DB.Create(&bill).Error)
+		bills = append(bills, bill)
+	}
+	require.NoError(t, model.DB.Create(&[]model.SupplierBillAllocation{
+		{BillId: bills[0].Id, ChannelId: 10, UserId: 1, Username: "alice", ModelName: "gpt-a", Source: model.SupplierSourceDirect, ActualMicros: 10_000_000},
+		{BillId: bills[0].Id, ChannelId: 10, UserId: 2, Username: "bob", ModelName: "gpt-b", Source: model.SupplierSourceDirect, ActualMicros: 20_000_000},
+		{BillId: bills[1].Id, ChannelId: 11, UserId: 2, Username: "bob", ModelName: "gpt-c", Source: model.SupplierSourceDirect, ActualMicros: 5_000_000},
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.SupplierBillAdjustment{BillId: bills[0].Id, FeeMonth: "2026-10", Type: model.SupplierAdjustmentCharge,
+		Currency: "CNY", AmountMicros: 1_000_000, CNYAmountMicros: 1_000_000, Reason: "late invoice"}).Error)
+
+	serve := func(t *testing.T, userID int, query string) (int, map[string]any) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", userID)
+		ctx.Set("role", common.RoleCommonUser)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/usage/bills?"+query, nil)
+		GetUsageAPIBills(ctx)
+		var payload map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		return recorder.Code, payload
+	}
+	amounts := func(rows []any) map[string]any {
+		values := map[string]any{}
+		for _, row := range rows {
+			item := row.(map[string]any)
+			values[fmt.Sprint(cmp.Or(item["email"], item["model_name"]))] = item["amount"]
+		}
+		return values
+	}
+
+	// The second supplier is still a draft.
+	require.NoError(t, model.DB.Model(&model.SupplierBill{}).Where("id = ?", bills[1].Id).Update("status", model.SupplierBillDraft).Error)
+	code, payload := serve(t, 1, "month=2026-11&scope=team")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, map[string]any{"success": false, "message": "2026-11 未出账"}, payload)
+	require.NoError(t, model.DB.Model(&model.SupplierBill{}).Where("id = ?", bills[1].Id).Update("status", model.SupplierBillSettled).Error)
+
+	code, payload = serve(t, 1, "month=2026-11&scope=team")
+	require.Equal(t, http.StatusOK, code, payload["message"])
+	data := payload["data"].(map[string]any)
+	assert.Equal(t, []any{"2026-11", "CNY"}, []any{data["month"], data["currency"]})
+	summary := data["summary"].(map[string]any)
+	assert.Equal(t, []any{float64(36), float64(6), float64(2)}, []any{summary["amount"], summary["request_count"], summary["user_count"]})
+	users := data["users"].([]any)
+	require.Len(t, users, 2)
+	bob := users[0].(map[string]any)
+	assert.Equal(t, []any{"bob@example.com", float64(25), 36.5}, []any{bob["email"], bob["amount"], bob["list_amount"]})
+	assert.Equal(t, map[string]any{"gpt-b": float64(20), "gpt-c": float64(5)}, amounts(bob["models"].([]any)))
+	alice := users[1].(map[string]any)
+	assert.Equal(t, map[string]any{"gpt-a": float64(10), "cost-diff": float64(1)}, amounts(alice["models"].([]any)))
+	assert.Equal(t, map[string]any{"gpt-b": float64(20), "gpt-a": float64(10), "gpt-c": float64(5), "cost-diff": float64(1)},
+		amounts(data["models"].([]any)))
+
+	for _, tt := range []struct {
+		name    string
+		userID  int
+		query   string
+		code    int
+		amount  any
+		message string
+	}{
+		{name: "self", userID: 1, query: "month=2026-11", code: http.StatusOK, amount: float64(11)},
+		{name: "one platform leaves adjustments out", userID: 1, query: "month=2026-11&scope=team&platform=maas", code: http.StatusOK, amount: float64(35)},
+		{name: "department", userID: 1, query: "month=2026-11&scope=team&org=BU-A&department=Ops", code: http.StatusOK, amount: float64(36)},
+		{name: "no team", userID: 4, query: "month=2026-11&scope=team", code: http.StatusForbidden, message: "没有查看其他人用量的权限"},
+		{name: "month without bills", userID: 1, query: "month=2026-12", code: http.StatusOK, message: "2026-12 未出账"},
+		{name: "invalid month", userID: 1, query: "month=2026-13", code: http.StatusBadRequest, message: "month 参数无效，格式为 YYYY-MM，例如 2026-11"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code, payload := serve(t, tt.userID, tt.query)
+			require.Equal(t, tt.code, code, payload["message"])
+			if tt.message != "" {
+				assert.Equal(t, false, payload["success"])
+				assert.Equal(t, tt.message, payload["message"])
+				return
+			}
+			assert.Equal(t, tt.amount, payload["data"].(map[string]any)["summary"].(map[string]any)["amount"])
+		})
 	}
 }

@@ -112,6 +112,8 @@ const (
 	MsgUsageAPINoTeam           = "usage_api.no_team"
 	MsgUsageAPIOrgForbidden     = "usage_api.org_forbidden"
 	MsgUsageAPIFailed           = "usage_api.failed"
+	MsgUsageAPIInvalidMonth     = "usage_api.invalid_month"
+	MsgUsageAPIUnbilled         = "usage_api.unbilled"
 )
 
 // Low-quota notices, in the recipient's saved language

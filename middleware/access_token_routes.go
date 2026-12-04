@@ -344,6 +344,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 
 	// router/api-router.go: /api/usage. An administrator's scope=team also needs usage_all:read, checked by the handler.
 	"GET /api/usage/analytics": accessTokenScopeRule("usage:read"),
+	"GET /api/usage/bills":     accessTokenScopeRule("usage:read"),
 
 	// router/api-router.go: /api/group, /api/prefill_group
 	"GET /api/group/":               accessTokenScopeRule("group:read"),
