@@ -198,7 +198,9 @@ type AutoCandidates struct {
 // classified reports that the route's model came from a correct classification, so
 // the next classified instruction may continue it instead of ranking again.
 func rememberAutoRoute(c *gin.Context, instruction autorouter.Instruction, result *autorouter.Result, classified bool) {
-	if result == nil || instruction.Auxiliary {
+	// A compaction follows the routes it would write; recording it would only
+	// replace the compacted instruction's decision with the compaction's own.
+	if result == nil || instruction.Compaction {
 		return
 	}
 	cache := getAutoRouterCache()
@@ -251,13 +253,16 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 			instruction = autorouter.ExtractInstruction(body)
 		}
 	}
-	if instruction.Auxiliary {
-		routeInput["auxiliary"] = true
+	// 留痕里的输入和 jev 判断的输入同一个形状，没法选路、不调 jev 时也记下提取出的指令。
+	state := autorouter.BuildState(instruction.Text, instruction.Previous, setting.MaxRunes, setting.PreviousMaxRunes)
+	if instruction.Text != "" && otelRuntime.RecordsContent(nil) {
+		for key, value := range state {
+			routeInput[key] = value
+		}
 	}
 	protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
 	trace.Request = autorouter.RequestTrace{
 		Protocol:      protocol,
-		Auxiliary:     instruction.Auxiliary,
 		Agent:         instruction.Agent,
 		HumanTurns:    instruction.HumanTurns,
 		Session:       instruction.Session != "",
@@ -275,10 +280,16 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 		// 用 overridable 判是因为它是 available 的超集，只有它也找不到才是真的没有。
 		trace.Judgment = autorouter.JudgmentUnroutable
 		trace.Unroutable = policy.ExplainUnroutable(routing.Why)
-	case instruction.Auxiliary:
-		trace.Judgment = autorouter.JudgmentAuxiliary
-	case instruction.Text == "" && instruction.Session != "":
+	case instruction.Compaction && instruction.Session != "", instruction.Text == "" && instruction.Session != "":
+		// A compaction summarizes the conversation for the model that holds it,
+		// and a sub-agent without readable text works for the session's latest
+		// instruction: both follow the session's route. A compaction without a
+		// session is classified by the instruction it compacts, whose cached
+		// route keeps the model.
 		trace.Judgment = autorouter.JudgmentSession
+		if instruction.Compaction {
+			trace.Judgment = autorouter.JudgmentCompaction
+		}
 		sessionKey := autoRouterCacheKey("s", tokenID, instruction.Session)
 		if entry, found, _ := cache.Get(sessionKey); found {
 			serves := available
@@ -292,13 +303,7 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 			}
 		}
 	case instruction.Text != "":
-		state := autorouter.BuildState(instruction.Text, instruction.Previous, setting.MaxRunes, setting.PreviousMaxRunes)
 		trace.Request.Truncated = state["current_task"] != instruction.Text || (instruction.Previous != "" && state["previous_task"] != instruction.Previous)
-		if otelRuntime.RecordsContent(nil) {
-			for key, value := range state {
-				routeInput[key] = value
-			}
-		}
 		decisionKey := autoRouterCacheKey("d", tokenID, autorouter.QuestionsVersion, state["current_task"], state["previous_task"])
 		routeKey := autoRouterCacheKey("r", tokenID, instruction.Session, instruction.Text)
 

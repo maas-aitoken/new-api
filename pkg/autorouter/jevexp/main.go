@@ -185,9 +185,6 @@ func addObservation(byText map[string]*item, obs *observation) string {
 		body = encoded
 	}
 	instruction := autorouter.ExtractInstruction(body)
-	if instruction.Auxiliary {
-		return "auxiliary"
-	}
 	if instruction.Text == "" {
 		return "no_human_text"
 	}

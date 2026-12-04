@@ -80,7 +80,7 @@ describe('parsePreferenceWeights', () => {
 test('serializePreferenceWeights writes every preference in a fixed order', () => {
   const weights = parsePreferenceWeights('{}')
   expect(serializePreferenceWeights(weights)).toBe(
-    '{"capability":{"quality":0.6,"cost":0,"capacity":0.2,"success":0.2},"balanced":{"quality":0.4,"cost":0.2,"capacity":0.2,"success":0.2},"cost":{"quality":0.2,"cost":0.4,"capacity":0.2,"success":0.2}}'
+    '{"capability":{"quality":0.6,"cost":0,"capacity":0.2,"success":0.2,"latency":0.15},"balanced":{"quality":0.4,"cost":0.2,"capacity":0.2,"success":0.2,"latency":0.15},"cost":{"quality":0.2,"cost":0.4,"capacity":0.2,"success":0.2,"latency":0.15}}'
   )
 })
 

@@ -1126,7 +1126,16 @@ test('a channel-capacity comparison omits historical request counts and explains
   expect(
     screen.queryByRole('columnheader', { name: 'Requests' })
   ).not.toBeInTheDocument()
-  expect(screen.getByRole('columnheader', { name: 'Samples' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'Samples' })
+  ).not.toBeInTheDocument()
+  expect(screen.getByRole('columnheader', { name: 'TTFT' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'TTFT score' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('columnheader', { name: 'TTFT penalty' })
+  ).not.toBeInTheDocument()
   expect(
     screen.getByText(
       'Capacity is the lowest remaining fraction of configured RPM, TPM and in-flight limits. Scheduler and affinity use their concrete channel; native estimates use first-attempt probabilities. No effective limit or estimate means full capacity; an exhausted pool means none.'
@@ -1134,7 +1143,7 @@ test('a channel-capacity comparison omits historical request counts and explains
   ).toBeVisible()
 })
 
-test('a historical request-share comparison keeps its request and outcome evidence', async () => {
+test('a historical request-share comparison keeps its request evidence', async () => {
   const historical = structuredClone(routed) as RouteLog
   const band = historical.detail?.result?.pick?.band
   if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
@@ -1145,15 +1154,68 @@ test('a historical request-share comparison keeps its request and outcome eviden
 
   await screen.findByText('Chosen')
   expect(screen.getByRole('columnheader', { name: 'Requests' })).toBeVisible()
-  expect(screen.getByRole('columnheader', { name: 'Samples' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'Samples' })
+  ).not.toBeInTheDocument()
   const chosenRow = screen.getByText('Chosen').closest('tr') as HTMLElement
   expect(within(chosenRow).getByText('0')).toBeVisible()
-  expect(within(chosenRow).getByText('20')).toBeVisible()
   expect(
     screen.getByText(
-      'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes; Samples shows the evidence strength.'
+      'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes.'
     )
   ).toBeVisible()
+})
+
+test('a comparison with measured TTFT shows each model’s time', async () => {
+  const measured = structuredClone(routed) as RouteLog
+  const band = measured.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].ttft_ms = 800
+  band[0].ttft_samples = 20
+  band[1].ttft_ms = 1600
+  band[1].ttft_samples = 20
+  if (!measured.detail?.result?.pick) throw new Error('the fixture has no pick')
+  measured.detail.result.pick.ttft_reference_ms = 800
+  measured.detail.result.pick.ttft_penalty = 0.15
+  mockLog(measured)
+  renderDrawer({})
+
+  await screen.findByText('Chosen')
+  const chosenRow = screen.getByText('Chosen').closest('tr') as HTMLElement
+  expect(within(chosenRow).getByText('0.8 s')).toBeVisible()
+  const otherRow = screen.getByText('haiku').closest('tr') as HTMLElement
+  expect(within(otherRow).getByText('1.6 s')).toBeVisible()
+  expect(within(otherRow).queryByText('0.6000')).not.toBeInTheDocument()
+  expect(
+    screen.getByText(
+      'TTFT score is the fastest TTFT 0.8 s divided by each model’s own; a model loses (1 - score) times the latency weight 0.1500.'
+    )
+  ).toBeVisible()
+})
+
+test('a model with no measured TTFT sorts last in both directions like the dash it shows', async () => {
+  const user = userEvent.setup()
+  const unmeasured = structuredClone(routed) as RouteLog
+  const band = unmeasured.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].ttft_ms = 2400
+  band[1].ttft_ms = 0
+  mockLog(unmeasured)
+  renderDrawer({})
+
+  const models = () =>
+    screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.querySelector('span.font-mono')?.textContent)
+
+  await screen.findByText('Chosen')
+  const otherRow = screen.getByText('haiku').closest('tr') as HTMLElement
+  expect(within(otherRow).getByText('-')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'TTFT' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+  await user.click(screen.getByRole('button', { name: 'TTFT: Descending' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
 })
 
 test('a compacted current comparison states its retained count and omitted probability', async () => {

@@ -37,12 +37,13 @@ type Policy struct {
 	ContinuationTaskChange float64
 	// TaskScores maps a task type to the quality score of its models. A decision
 	// that routes by a ranking scores every scored, servable model by quality, cost,
-	// capacity and success; models without a score are only a fallback in TaskModels order.
+	// capacity, success and measured TTFT; models without a score are only a fallback
+	// in TaskModels order.
 	TaskScores map[string]map[string]float64
 	// Preference names the capability/cost balance chosen by this request's key.
 	Preference string
 	// DimensionWeights holds the preference's configured strengths; pickModels
-	// normalizes the four dimensions and leaves Temperature independent.
+	// normalizes the configured dimensions and leaves Latency and Temperature independent.
 	DimensionWeights DimensionWeights
 	// Adaptive 表示质量和成本权重由任务难度决定（均衡偏好），DimensionWeights 只提供容量和成功率。
 	Adaptive bool
@@ -118,10 +119,10 @@ func (d *Decision) Classified() bool {
 //
 // A valid decision whose task type is unknown routes by no ranking, so it
 // keeps the previous route or takes the defaults, like a request without a
-// valid decision. A larger model benefit at or above UpgradeBenefit still
-// sets its effort: the model is chosen that way, the effort goes one rung up
-// as UpgradeBenefit describes, and inherited is false because the effort came
-// from the decision.
+// valid decision. A larger model benefit at or above UpgradeBenefit raises
+// the effort one rung only while the route keeps the previous model; a
+// decision that routes to a new model never gets that extra rung, because
+// the new model itself is already the benefit's answer.
 //
 // candidates.Available judges a model against the request exactly as the client
 // sent it; the inherited fallbacks use it because they leave the client's
@@ -191,13 +192,10 @@ func SelectRoute(decision *Decision, previous *Route, policy Policy, candidates 
 			trace.Effort.Floored = true
 		}
 	}
-	// 提升按上一轮算：沿用上一轮的模型时要比上一轮的档位高一档，难度给的档位已经到了就不再加；
-	// 没有沿用时比难度给的档位高一档。
-	if upgrade {
-		raiseFrom := effort
-		if keep {
-			raiseFrom = previous.Effort
-		}
+	// 提升只在沿用上一轮模型时发生：比上一轮的档位高一档，难度给的档位已经到了就不再加。
+	// jev 判断出新路由模型时不升档，避免新模型刚选中就被强行拔到更高推理档位拖慢响应。
+	if upgrade && keep {
+		raiseFrom := previous.Effort
 		if rank := slices.Index(effortLadder, raiseFrom); rank >= 0 && rank < len(effortLadder)-1 && rank+1 > slices.Index(effortLadder, effort) {
 			effort = effortLadder[rank+1]
 			trace.Effort.Upgraded = true

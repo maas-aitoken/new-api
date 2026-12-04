@@ -86,8 +86,10 @@ type AutoRouterSetting struct {
 	// PreferenceWeights maps a preference to the utility formula strengths.
 	// Temperature remains in the stored shape for compatibility and is ignored
 	// by deterministic model selection. A preference missing from the map uses its built-in policy.
-	// The balanced preference only uses capacity and success: task difficulty sets its
-	// quality and cost weights, so its stored quality and cost are ignored.
+	// The balanced preference only uses capacity, success and latency: task difficulty
+	// sets its quality and cost weights, so its stored quality and cost are ignored.
+	// Latency is an absolute strength outside the normalized share; a preference
+	// without it uses autorouter.DefaultLatencyWeight.
 	PreferenceWeights autorouter.PreferenceWeights `json:"preference_weights"`
 	// RouteLogMode decides which auto requests leave a routing log: off, decisions
 	// (a request that called the classifier, or found no model at all) or all.
@@ -228,6 +230,10 @@ func (s *AutoRouterSetting) preferenceWeights(preference string) autorouter.Dime
 		Capacity:    scoreWeight(weights.Capacity),
 		Success:     scoreWeight(weights.Success),
 		Temperature: scoreWeight(weights.Temperature),
+	}
+	if weights.Latency != nil {
+		latency := scoreWeight(*weights.Latency)
+		bounded.Latency = &latency
 	}
 	if bounded.Quality+bounded.Cost+bounded.Capacity+bounded.Success == 0 {
 		defaults := DefaultPreferenceWeights[preference]

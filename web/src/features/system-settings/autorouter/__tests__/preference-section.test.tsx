@@ -97,12 +97,12 @@ test('a stored adaptive default is shown as balanced, the preference the server 
 })
 
 test.each(['balanced', 'cost'])(
-  'with %s as the default the fixed preferences edit four weights and balanced edits only capacity and success',
+  'with %s as the default the fixed preferences edit five weights and balanced edits only capacity, success and latency',
   async (defaultPreference) => {
     const user = userEvent.setup()
     renderSection(defaultPreference)
 
-    expect(screen.getAllByRole('spinbutton')).toHaveLength(2)
+    expect(screen.getAllByRole('spinbutton')).toHaveLength(3)
     expect(
       screen.queryByRole('spinbutton', { name: 'Capability weight' })
     ).not.toBeInTheDocument()
@@ -110,12 +110,12 @@ test.each(['balanced', 'cost'])(
       screen.queryByRole('spinbutton', { name: 'Cost weight' })
     ).not.toBeInTheDocument()
     await user.click(screen.getByRole('tab', { name: 'Capability first' }))
-    expect(screen.getAllByRole('spinbutton')).toHaveLength(4)
+    expect(screen.getAllByRole('spinbutton')).toHaveLength(5)
     expect(screen.getByRole('spinbutton', { name: 'Cost weight' })).toHaveValue(
       0
     )
     await user.click(screen.getByRole('tab', { name: 'Cost first' }))
-    expect(screen.getAllByRole('spinbutton')).toHaveLength(4)
+    expect(screen.getAllByRole('spinbutton')).toHaveLength(5)
     expect(screen.getByRole('spinbutton', { name: 'Cost weight' })).toHaveValue(
       0.4
     )
@@ -174,7 +174,7 @@ test('editing one preference writes the complete policy for all preferences', as
   expect(api.put).toHaveBeenCalledWith('/api/option/', {
     key: 'autorouter_setting.preference_weights',
     value:
-      '{"capability":{"quality":0.8,"cost":0,"capacity":0.2,"success":0.2},"balanced":{"quality":0.4,"cost":0.2,"capacity":0.2,"success":0.2},"cost":{"quality":0.2,"cost":0.4,"capacity":0.2,"success":0.2}}',
+      '{"capability":{"quality":0.8,"cost":0,"capacity":0.2,"success":0.2,"latency":0.15},"balanced":{"quality":0.4,"cost":0.2,"capacity":0.2,"success":0.2,"latency":0.15},"cost":{"quality":0.2,"cost":0.4,"capacity":0.2,"success":0.2,"latency":0.15}}',
   })
 })
 

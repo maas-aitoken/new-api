@@ -178,8 +178,13 @@ func (e *bodyEditor) setEffort(protocol Protocol, effort string) {
 			e.setRaw("thinking", `{"type":"disabled"}`)
 			return
 		}
-		// thinking 交给转换层按目标模型渲染（adaptive 或预算），这里只写档位。
-		e.delete("thinking")
+		// 档位由 auto 定，thinking 交给转换层按目标模型渲染。adaptive 没有预算，不会盖过档位，原样保留：
+		// 它的 display 决定推理过程是否流式返回，删了它 Gemini 就收不到 includeThoughts，
+		// 要等推理结束才出第一个分片。其余写法（enabled 带预算、disabled）整段删掉，
+		// 只删预算会留下 Anthropic 拒绝的 enabled。
+		if gjson.GetBytes(e.body, "thinking.type").String() != "adaptive" {
+			e.delete("thinking")
+		}
 		e.set("output_config.effort", effort)
 	default:
 		if gjson.GetBytes(e.body, "reasoning").IsObject() {

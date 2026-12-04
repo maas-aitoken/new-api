@@ -27,6 +27,10 @@ type DimensionWeights struct {
 	Cost     float64 `json:"cost"`
 	Capacity float64 `json:"capacity"`
 	Success  float64 `json:"success"`
+	// Latency is how much utility the slowest model in a band loses to the
+	// fastest one by measured TTFT. It is an absolute strength, not part of the
+	// normalized share: nil means DefaultLatencyWeight, 0 turns TTFT off.
+	Latency *float64 `json:"latency,omitempty"`
 	// Temperature is retained for settings and old route logs. Model selection
 	// is deterministic and does not use it.
 	Temperature float64 `json:"temperature"`
@@ -82,8 +86,23 @@ func AdaptiveWeights(need float64, base DimensionWeights) DimensionWeights {
 		Cost:        cost,
 		Capacity:    base.Capacity,
 		Success:     base.Success,
+		Latency:     base.Latency,
 		Temperature: base.Temperature,
 	}
+}
+
+// DefaultLatencyWeight is the latency strength of a policy that sets none. A
+// model twice as slow as the fastest one in its band loses half of it, about
+// the quality gap between neighbouring models on a ranking; a model many times
+// slower loses nearly all of it, enough to give way to a model a few ranks down.
+const DefaultLatencyWeight = 0.15
+
+// LatencyWeight is the policy's latency strength, DefaultLatencyWeight when unset.
+func (w DimensionWeights) LatencyWeight() float64 {
+	if w.Latency == nil {
+		return DefaultLatencyWeight
+	}
+	return *w.Latency
 }
 
 // Candidates 回答一个候选模型在当前请求下的可用性和价格，由分发中间件提供。
@@ -149,7 +168,8 @@ const (
 	CostSourceExpected  = "expected"  // 按原生选渠道规则的命中概率取期望
 )
 
-// Candidate is a servable model and its four normalized routing dimensions.
+// Candidate is a servable model and its configured routing dimensions plus
+// measured runtime signals.
 type Candidate struct {
 	Model string  `json:"model"`
 	Score float64 `json:"score"`
@@ -164,11 +184,18 @@ type Candidate struct {
 	CostPenalty     float64 `json:"cost_penalty"`
 	CapacityPenalty float64 `json:"capacity_penalty,omitempty"`
 	SuccessPenalty  float64 `json:"success_penalty,omitempty"`
-	Capacity        float64 `json:"capacity"`
-	Success         float64 `json:"success"`
-	Samples         int64   `json:"samples"`
-	Utility         float64 `json:"utility"`
-	Probability     float64 `json:"probability,omitempty"`
+	TtftMs          int64   `json:"ttft_ms,omitempty"`
+	TtftSamples     int64   `json:"ttft_samples,omitempty"`
+	// TtftScore is the band's fastest TTFT divided by this model's: 1 for the
+	// fastest, 0.5 for one twice as slow. TtftPenalty is (1-TtftScore) times
+	// the latency weight. Both are absent without a TTFT sample.
+	TtftScore   float64 `json:"ttft_score,omitempty"`
+	TtftPenalty float64 `json:"ttft_penalty,omitempty"`
+	Capacity    float64 `json:"capacity"`
+	Success     float64 `json:"success"`
+	Samples     int64   `json:"samples"`
+	Utility     float64 `json:"utility"`
+	Probability float64 `json:"probability,omitempty"`
 }
 
 // compared 是这个候选参与比较的价格：估算过倍率时是平台成本，否则是用户价。
@@ -188,6 +215,10 @@ type Pick struct {
 	CostScale       float64          `json:"cost_scale"`
 	CapacityPenalty float64          `json:"capacity_penalty"`
 	SuccessPenalty  float64          `json:"success_penalty"`
+	// TtftPenalty is the latency weight of this pick; TtftReferenceMs is the
+	// band's fastest measured TTFT, 0 when fewer than two models were measured.
+	TtftPenalty     float64 `json:"ttft_penalty"`
+	TtftReferenceMs int64   `json:"ttft_reference_ms,omitempty"`
 	// Preview 是这次比较问调度器预览的结果；没配调度器、或没有估算比较成本时为 nil。
 	Preview *PreviewOutcome `json:"preview,omitempty"`
 	// Need 是均衡偏好按任务难度换算的能力需求，质量和成本权重由它决定；其余偏好为 nil。
@@ -217,6 +248,9 @@ const (
 	defaultCapacityPenalty = 0.04 * math.Ln2 / 0.25
 	defaultSuccessPenalty  = 0.04 * math.Ln2 / 0.10
 	defaultRuntimeWeight   = 0.2
+	// ttftMinSamples is how many TTFT samples a model needs before its average
+	// is compared; fewer leave one slow outlier in charge of its score.
+	ttftMinSamples = 3
 )
 
 // costScale maps the configured cost strength to a fixed price tolerance. The
@@ -240,6 +274,39 @@ func modelCostPenalty(cost, scale float64) float64 {
 	return ratio*ratio + costLogPenaltyWeight*math.Log2(1+cost)
 }
 
+// scoreTtft gives every measured model of the band a speed score relative to
+// the fastest measured one, fastest/own, and subtracts (1-score) times weight
+// from its utility: twice as slow scores 0.5 and loses half the weight. A model
+// is only slow next to the models it competes with, so the reference comes from
+// the band. Fewer than two measured models leave nothing to compare, and a
+// model without enough samples is neither rewarded nor penalized.
+func scoreTtft(pick *Pick, weight float64) {
+	var fastest int64
+	measured := 0
+	for _, candidate := range pick.Band {
+		if candidate.TtftSamples < ttftMinSamples || candidate.TtftMs <= 0 {
+			continue
+		}
+		measured++
+		if fastest == 0 || candidate.TtftMs < fastest {
+			fastest = candidate.TtftMs
+		}
+	}
+	if measured < 2 {
+		return
+	}
+	pick.TtftReferenceMs = fastest
+	for i := range pick.Band {
+		candidate := &pick.Band[i]
+		if candidate.TtftSamples < ttftMinSamples || candidate.TtftMs <= 0 {
+			continue
+		}
+		candidate.TtftScore = float64(fastest) / float64(candidate.TtftMs)
+		candidate.TtftPenalty = weight * (1 - candidate.TtftScore)
+		candidate.Utility -= candidate.TtftPenalty
+	}
+}
+
 // pickModels scores every servable, scored model and deterministically chooses
 // the highest utility. Live traffic never excludes a model: complete
 // unavailability remains the hard gate.
@@ -254,6 +321,7 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 	pick.CostScale = costScale(weights.Cost)
 	pick.CapacityPenalty = defaultCapacityPenalty * weights.Capacity / defaultRuntimeWeight
 	pick.SuccessPenalty = defaultSuccessPenalty * weights.Success / defaultRuntimeWeight
+	pick.TtftPenalty = max(weights.LatencyWeight(), 0)
 	names := make([]string, 0, len(models))
 	for _, model := range models {
 		score, found := scores[model]
@@ -322,6 +390,10 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 		candidate.Capacity = 1
 		sample := samples[candidate.Model]
 		candidate.Samples = sample.Successes + sample.Failures
+		candidate.TtftSamples = sample.TtftCount
+		if sample.TtftCount > 0 {
+			candidate.TtftMs = sample.TtftSumMs / sample.TtftCount
+		}
 		if cost, found := estimated[candidate.Model]; found && cost.CapacityKnown {
 			candidate.Capacity = clampCapacity(cost.Capacity)
 		}
@@ -337,6 +409,7 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 	if len(pick.Band) == 0 {
 		return pick, false
 	}
+	scoreTtft(&pick, pick.TtftPenalty)
 	slices.SortStableFunc(pick.Band, func(a, b Candidate) int {
 		if order := cmp.Compare(b.Utility, a.Utility); order != 0 {
 			return order
