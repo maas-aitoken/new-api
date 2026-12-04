@@ -321,6 +321,15 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
+		// 指定渠道（如 sk-xxx-<channelId>）仍须校验该渠道模型列表确实包含请求模型；
+		// 已提交异步任务回原渠道轮询/续操作（origin_task）豁免，避免下架模型后在途任务无法收尾。
+		if modelName != "" && pin.Source != dto.PinSourceOriginTask && !channel.SupportsModel(modelName) {
+			return nil, "", &ChannelSelectError{
+				StatusCode: http.StatusBadRequest, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
+				Params:  map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
+				Channel: channel,
+			}
+		}
 		return channel, "", nil
 	}
 

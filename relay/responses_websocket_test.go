@@ -76,24 +76,30 @@ func TestNormalizeResponsesWSMaxOutputTokens(t *testing.T) {
 func TestSelectResponsesWSChannelHonorsPinsAndFilters(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
-	enabled := &model.Channel{Name: "enabled", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
+	enabled := &model.Channel{Name: "enabled", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Models: "gpt-5.1"}
 	enabled.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
-	wsDisabled := &model.Channel{Name: "ws-disabled", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
-	disabled := &model.Channel{Name: "disabled", Key: "sk-test", Status: common.ChannelStatusManuallyDisabled, Type: constant.ChannelTypeOpenAI}
-	filtered := &model.Channel{Name: "filtered", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAdvancedCustom}
-	for _, channel := range []*model.Channel{enabled, disabled, filtered, wsDisabled} {
+	unserved := &model.Channel{Name: "unserved", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Models: "gpt-4o"}
+	unserved.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	wsDisabled := &model.Channel{Name: "ws-disabled", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Models: "gpt-5.1"}
+	disabled := &model.Channel{Name: "disabled", Key: "sk-test", Status: common.ChannelStatusManuallyDisabled, Type: constant.ChannelTypeOpenAI, Models: "gpt-5.1"}
+	filtered := &model.Channel{Name: "filtered", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAdvancedCustom, Models: "gpt-5.1"}
+	for _, channel := range []*model.Channel{enabled, unserved, disabled, filtered, wsDisabled} {
 		require.NoError(t, database.Create(channel).Error)
 	}
 	for _, tc := range []struct {
 		name      string
 		channelID int
+		model     string
 		status    int
+		code      types.ErrorCode
 	}{
-		{name: "token pin overrides origin pin", channelID: enabled.Id},
-		{name: "disabled pin rejects", channelID: disabled.Id, status: http.StatusForbidden},
-		{name: "pin cannot bypass websocket switch", channelID: wsDisabled.Id, status: http.StatusBadRequest},
-		{name: "pin cannot bypass path filter", channelID: filtered.Id, status: http.StatusBadRequest},
-		{name: "missing pin rejects", channelID: 99999, status: http.StatusBadRequest},
+		{name: "token pin overrides origin pin", channelID: enabled.Id, model: "gpt-5.1"},
+		{name: "pin accepts reasoning suffix of configured model", channelID: enabled.Id, model: "gpt-5.1-high"},
+		{name: "pin rejects model removed from channel", channelID: unserved.Id, model: "gpt-5.1", status: http.StatusBadRequest, code: types.ErrorCodeModelNotFound},
+		{name: "disabled pin rejects", channelID: disabled.Id, model: "gpt-5.1", status: http.StatusForbidden},
+		{name: "pin cannot bypass websocket switch", channelID: wsDisabled.Id, model: "gpt-5.1", status: http.StatusBadRequest},
+		{name: "pin cannot bypass path filter", channelID: filtered.Id, model: "gpt-5.1", status: http.StatusBadRequest},
+		{name: "missing pin rejects", channelID: 99999, model: "gpt-5.1", status: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -102,10 +108,13 @@ func TestSelectResponsesWSChannelHonorsPinsAndFilters(t *testing.T) {
 			constraints.AddPin(appdto.ChannelPin{ChannelId: disabled.Id, Source: appdto.PinSourceOriginTask, Rank: appdto.PinRankOriginTask, RetryMode: appdto.PinRetrySameChannel})
 			constraints.AddPin(appdto.ChannelPin{ChannelId: tc.channelID, Source: appdto.PinSourceToken, Rank: appdto.PinRankToken, RetryMode: appdto.PinRetrySingleAttempt})
 			constraints.AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
-			channel, apiErr := selectResponsesWSChannel(c, "gpt-5.1", &service.RetryParam{Ctx: c, ModelName: "gpt-5.1", TokenGroup: "default"})
+			channel, apiErr := selectResponsesWSChannel(c, tc.model, &service.RetryParam{Ctx: c, ModelName: tc.model, TokenGroup: "default"})
 			if tc.status != 0 {
 				require.NotNil(t, apiErr)
 				assert.Equal(t, tc.status, apiErr.StatusCode)
+				if tc.code != "" {
+					assert.Equal(t, tc.code, apiErr.GetErrorCode())
+				}
 				assert.Nil(t, channel)
 				assert.False(t, service.ShouldRetryRelayError(c, apiErr, 2))
 				return
@@ -171,7 +180,7 @@ func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T
 		{name: "anthropic", channelType: constant.ChannelTypeAnthropic, rejectedBy: appdto.FilterResponsesWebSocket},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			channel := &model.Channel{Name: tc.name, Key: "sk-test", Status: common.ChannelStatusEnabled, Type: tc.channelType}
+			channel := &model.Channel{Name: tc.name, Key: "sk-test", Status: common.ChannelStatusEnabled, Type: tc.channelType, Models: "ws-model"}
 			channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
 			channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: tc.advanced})
 			require.NoError(t, database.Create(channel).Error)
@@ -260,7 +269,7 @@ func TestResponsesWSAzureDialUsesAzureResponsesURLAndAPIKey(t *testing.T) {
 func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T) {
 	database := setupRelayChannelDB(t)
 	baseURL := "http://upstream.example"
-	channel := &model.Channel{Name: "advanced", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAdvancedCustom, BaseURL: &baseURL}
+	channel := &model.Channel{Name: "advanced", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAdvancedCustom, BaseURL: &baseURL, Models: "ws-model"}
 	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
 	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses"}}}})
 	require.NoError(t, database.Create(channel).Error)
@@ -278,9 +287,17 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 	require.NoError(t, database.Model(channel).Update("settings", channel.OtherSettings).Error)
 	require.Nil(t, session.restoreConnectionContext(c, "ws-model"))
 
+	// Removing the model from channel.Models blocks subsequent response.create events even when pinned.
+	require.NoError(t, database.Model(channel).Update("models", "other-model").Error)
+	apiErr := session.restoreConnectionContext(c, "ws-model")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.ErrorContains(t, apiErr, "does not serve this model")
+	require.NoError(t, database.Model(channel).Update("models", "ws-model").Error)
+
 	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v2/responses"}}}})
 	require.NoError(t, database.Model(channel).Update("settings", channel.OtherSettings).Error)
-	apiErr := session.restoreConnectionContext(c, "ws-model")
+	apiErr = session.restoreConnectionContext(c, "ws-model")
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
 	assert.ErrorContains(t, apiErr, "upstream route changed")

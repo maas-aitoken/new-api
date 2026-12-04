@@ -11,12 +11,14 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
@@ -1375,6 +1377,130 @@ type schedulerScheduleProbe struct {
 	Model             string `json:"model"`
 	Workload          string `json:"workload"`
 	AllowedChannelIDs []int  `json:"allowed_channel_ids"`
+}
+
+func TestDistributeTokenPinChecksChannelModels(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	channel := &model.Channel{
+		Name:   "pinned-openai",
+		Key:    "sk-upstream",
+		Status: common.ChannelStatusEnabled,
+		Type:   constant.ChannelTypeOpenAI,
+		Group:  "default",
+		Models: "gpt-5",
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+	require.NoError(t, model.DB.Create(&model.Task{
+		TaskID:    "vid-retired-model",
+		UserId:    7,
+		ChannelId: channel.Id,
+		Properties: model.Properties{
+			OriginModelName: "sora-retired",
+		},
+	}).Error)
+	model.InitChannelCache()
+
+	for _, tc := range []struct {
+		name           string
+		method         string
+		path           string
+		body           string
+		limitEnabled   bool
+		limitModels    map[string]bool
+		wantStatus     int
+		wantErrorCode  string
+		wantSelectedID int
+	}{
+		{
+			name:           "exact configured model passes",
+			method:         http.MethodPost,
+			path:           "/v1/chat/completions",
+			body:           `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus:     http.StatusNoContent,
+			wantSelectedID: channel.Id,
+		},
+		{
+			name:           "reasoning effort suffix matches configured base model",
+			method:         http.MethodPost,
+			path:           "/v1/chat/completions",
+			body:           `{"model":"gpt-5-high","messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus:     http.StatusNoContent,
+			wantSelectedID: channel.Id,
+		},
+		{
+			name:          "deleted or unconfigured model is rejected",
+			method:        http.MethodPost,
+			path:          "/v1/chat/completions",
+			body:          `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus:    http.StatusBadRequest,
+			wantErrorCode: string(types.ErrorCodeModelNotFound),
+		},
+		{
+			name:       "missing model on chat endpoint is rejected",
+			method:     http.MethodPost,
+			path:       "/v1/chat/completions",
+			body:       `{"messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "video status fetch does not require retired origin model on channel",
+			method:         http.MethodGet,
+			path:           "/v1/videos/vid-retired-model",
+			limitEnabled:   true,
+			limitModels:    map[string]bool{"sora-retired": true},
+			wantStatus:     http.StatusNoContent,
+			wantSelectedID: channel.Id,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			var selectedID int
+			handle := func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUserId, 7)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				if tc.limitEnabled {
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimit, tc.limitModels)
+				}
+				service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{
+					ChannelId: channel.Id,
+					Source:    appdto.PinSourceToken,
+					Rank:      appdto.PinRankToken,
+					RetryMode: appdto.PinRetrySingleAttempt,
+				})
+				c.Next()
+			}
+			final := func(c *gin.Context) {
+				selectedID = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+				c.Status(http.StatusNoContent)
+			}
+			engine := gin.New()
+			engine.POST("/v1/chat/completions", handle, Distribute(), final)
+			engine.GET("/v1/videos/:task_id", handle, Distribute(), final)
+
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			engine.ServeHTTP(recorder, req)
+
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			if tc.wantSelectedID != 0 {
+				assert.Equal(t, tc.wantSelectedID, selectedID)
+			}
+			if tc.wantErrorCode != "" {
+				var resp struct {
+					Error struct {
+						Code string `json:"code"`
+					} `json:"error"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+				assert.Equal(t, tc.wantErrorCode, resp.Error.Code)
+			}
+		})
+	}
 }
 
 // useTieredExpressions 给 expressions 里的模型配上分档计费表达式。

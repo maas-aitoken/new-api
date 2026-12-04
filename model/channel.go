@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/samber/lo"
 	"gorm.io/gorm"
@@ -308,6 +309,25 @@ func (channel *Channel) GetModels() []string {
 		return []string{}
 	}
 	return strings.Split(strings.Trim(channel.Models, ","), ",")
+}
+
+// SupportsModel 判断渠道的模型列表是否包含请求模型：先精确匹配，未命中时再按原生选路同款
+// RoutingMatchModelName 去掉 @ 修饰与推理强度后缀回退匹配。
+func (channel *Channel) SupportsModel(modelName string) bool {
+	if channel == nil || modelName == "" {
+		return false
+	}
+	trimmed := strings.Trim(channel.Models, ",")
+	if trimmed == "" {
+		return false
+	}
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
+	for item := range strings.SplitSeq(trimmed, ",") {
+		if item == modelName || (normalized != "" && item == normalized) {
+			return true
+		}
+	}
+	return false
 }
 
 func (channel *Channel) GetGroups() []string {
