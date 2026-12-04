@@ -144,6 +144,9 @@ func InitEnv() {
 	SearchRateLimitNum = GetEnvOrDefault("SEARCH_RATE_LIMIT", 10)
 	SearchRateLimitDuration = int64(GetEnvOrDefault("SEARCH_RATE_LIMIT_DURATION", 60))
 
+	UsageAPIRateLimitNum = GetEnvOrDefault("USAGE_API_RATE_LIMIT", 30)
+	UsageAPIRateLimitDuration = int64(GetEnvOrDefault("USAGE_API_RATE_LIMIT_DURATION", 60))
+
 	HoidcEnabled = GetEnvOrDefaultBool("HOIDC_ENABLED", false)
 	HoidcLoginPage = GetEnvOrDefaultString("HOIDC_LOGIN_PAGE", "")
 	HoidcSsoApi = GetEnvOrDefaultString("HOIDC_SSO_API", "")

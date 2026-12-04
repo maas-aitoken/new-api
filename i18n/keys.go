@@ -98,6 +98,24 @@ const (
 	MsgSecurityEventWeChatLinked         = "email.security_event.wechat_linked"
 )
 
+// Usage API (GET /api/usage/analytics) errors returned to scripts
+const (
+	MsgUsageAPIInvalidUser      = "usage_api.invalid_user"
+	MsgUsageAPIInvalidScope     = "usage_api.invalid_scope"
+	MsgUsageAPIInvalidStart     = "usage_api.invalid_start"
+	MsgUsageAPIInvalidEnd       = "usage_api.invalid_end"
+	MsgUsageAPIInvalidRange     = "usage_api.invalid_range"
+	MsgUsageAPIRangeTooLong     = "usage_api.range_too_long"
+	MsgUsageAPIUnknownPlatform  = "usage_api.unknown_platform"
+	MsgUsageAPIOrgRequiresTeam  = "usage_api.org_requires_team"
+	MsgUsageAPIAllUsersRequired = "usage_api.all_users_required"
+	MsgUsageAPINoTeam           = "usage_api.no_team"
+	MsgUsageAPIOrgForbidden     = "usage_api.org_forbidden"
+	MsgUsageAPIFailed           = "usage_api.failed"
+	MsgUsageAPIInvalidMonth     = "usage_api.invalid_month"
+	MsgUsageAPIUnbilled         = "usage_api.unbilled"
+)
+
 // Low-quota notices, in the recipient's saved language
 const (
 	MsgNotifyQuotaLowTitle             = "notify.quota_low_title"

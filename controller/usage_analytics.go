@@ -105,13 +105,16 @@ func GetUsagePlatforms(c *gin.Context) {
 		if withUsage != nil && !withUsage[config.Name] {
 			continue
 		}
-		label := config.Label
-		if label == "" {
-			label = strings.ToUpper(config.Name)
-		}
-		platforms = append(platforms, gin.H{"value": config.Name, "label": label})
+		platforms = append(platforms, gin.H{"value": config.Name, "label": externalPlatformLabel(config)})
 	}
 	common.ApiSuccess(c, platforms)
+}
+
+func externalPlatformLabel(config service.ExternalPlatformConfig) string {
+	if config.Label != "" {
+		return config.Label
+	}
+	return strings.ToUpper(config.Name)
 }
 
 // usageViewerScope: everyone (nil UserIDs) for administrators and SSO accounts above every department;

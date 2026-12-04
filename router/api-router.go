@@ -352,13 +352,17 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		usageRoute := apiRouter.Group("/usage")
-		usageRoute.Use(middleware.CORS(), middleware.CriticalRateLimit())
+		usageRoute.Use(middleware.CORS())
 		{
 			tokenUsageRoute := usageRoute.Group("/token")
-			tokenUsageRoute.Use(middleware.TokenAuthReadOnly())
+			tokenUsageRoute.Use(middleware.CriticalRateLimit(), middleware.TokenAuthReadOnly())
 			{
 				tokenUsageRoute.GET("/", controller.GetTokenUsage)
 			}
+			// The usage page's data for scripts; limited per user, since one call can scan 60 days.
+			usageRoute.GET("/analytics", middleware.UserAuth(), middleware.UsageAPIRateLimit(), controller.GetUsageAPIAnalytics)
+			// The actual cost of a billed month, from the settled supplier bills.
+			usageRoute.GET("/bills", middleware.UserAuth(), middleware.UsageAPIRateLimit(), controller.GetUsageAPIBills)
 		}
 
 		redemptionRoute := apiRouter.Group("/redemption")
@@ -507,6 +511,8 @@ func SetApiRouter(router *gin.Engine) {
 			supplierRoute.DELETE("/:id/bills/adjustments/:adjustment_id", controller.DeleteSupplierAdjustment)
 			supplierRoute.POST("/:id/bills/:bill_id/confirm", controller.ConfirmSupplierBill)
 		}
+		// Settled supplier bills split by user, in Cloud's finance ratios format; tokens need finance:read (administrators only).
+		apiRouter.POST("/finance/monthly-ratios", middleware.AdminAuth(), controller.GetSupplierFinanceRatios)
 
 		modelsRoute := apiRouter.Group("/models")
 		modelsRoute.Use(middleware.AdminAuth())

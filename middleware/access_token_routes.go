@@ -288,6 +288,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/suppliers/:id/bills/adjustments/:adjustment_id": accessTokenSessionRule,
 	"POST /api/suppliers/:id/bills/:bill_id/confirm":             accessTokenSessionRule,
 
+	// router/api-router.go: /api/finance, read by finance systems with an administrator's token.
+	"POST /api/finance/monthly-ratios": accessTokenScopeRule("finance:read"),
+
 	// router/api-router.go: /api/redemption
 	"GET /api/redemption/":           accessTokenScopeRule("redemption:read"),
 	"GET /api/redemption/search":     accessTokenScopeRule("redemption:read"),
@@ -338,6 +341,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/data/peak-tpm/self":               accessTokenScopeRule("usage:read"),
 	"GET /api/perf-metrics/availability":        accessTokenScopeRule("model_square:read"),
 	"GET /api/perf-metrics/health":              accessTokenScopeRule("model_square:read"),
+
+	// router/api-router.go: /api/usage. An administrator's scope=team also needs usage_all:read, checked by the handler.
+	"GET /api/usage/analytics": accessTokenScopeRule("usage:read"),
+	"GET /api/usage/bills":     accessTokenScopeRule("usage:read"),
 
 	// router/api-router.go: /api/group, /api/prefill_group
 	"GET /api/group/":               accessTokenScopeRule("group:read"),

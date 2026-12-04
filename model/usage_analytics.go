@@ -68,7 +68,8 @@ func (f UsageOrgFilter) apply(query *gorm.DB) *gorm.DB {
 	return query
 }
 
-func (f UsageOrgFilter) matches(businessUnit, department, team string) bool {
+// Matches tells whether an account in this organization passes the filter.
+func (f UsageOrgFilter) Matches(businessUnit, department, team string) bool {
 	for _, level := range [][2]string{{f.BusinessUnit, businessUnit}, {f.Department, department}, {f.Team, team}} {
 		switch level[0] {
 		case "":
@@ -101,7 +102,7 @@ func (s usageScope) covers(owner iselfOwner) bool {
 	return (s.UserID == 0 || owner.UserID == s.UserID) &&
 		(s.Username == "" || owner.Username == s.Username) &&
 		(s.UserIDs == nil || slices.Contains(s.UserIDs, owner.UserID)) &&
-		s.Org.matches(owner.BusinessUnit, owner.Department, owner.Team)
+		s.Org.Matches(owner.BusinessUnit, owner.Department, owner.Team)
 }
 
 type attributedUsageQuery struct {

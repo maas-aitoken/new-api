@@ -8108,6 +8108,8 @@
     "Request a quota increase from the overview.": "在概览中申请提额。",
     "View aggregate user statistics.": "查看用户汇总统计。",
     "View all usage available to your administrator account.": "查看管理员账号可见的全部用量。",
+    "Finance ratios": "财务拆分",
+    "Read settled supplier bills split by user and model.": "读取已出账的供应商账单按用户和模型的拆分。",
     "View resource pools and their usage.": "查看资源池及其用量。",
     "View the model catalog and model square performance.": "查看模型目录及模型广场性能数据。",
     "Manage resource pool sources and members.": "管理资源池来源和成员。",
