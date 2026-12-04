@@ -367,6 +367,26 @@ func TestGetPeakTPMReturnsEmptyListWithoutTraffic(t *testing.T) {
 	assert.JSONEq(t, `{"success":true,"message":"","data":[]}`, recorder.Body.String())
 }
 
+func TestSelfUsageAnalyticsFiltersByToken(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	require.NoError(t, model.DB.Create(&[]model.QuotaData{
+		{UserID: 1, Username: "alice", ModelName: "gpt-a", TokenID: 5, CreatedAt: 3600, Count: 3, Quota: 30, TokenUsed: 3},
+		{UserID: 1, Username: "alice", ModelName: "gpt-a", TokenID: 6, CreatedAt: 3600, Count: 4, Quota: 40, TokenUsed: 4},
+	}).Error)
+
+	summary := func(query string) *model.UsageAnalyticsSummary {
+		payload := serveUsageAnalytics[usageAnalyticsResponse](t, GetSelfUsageAnalytics, 1,
+			"/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary"+query)
+		require.True(t, payload.Success, payload.Message)
+		return payload.Data.Summary
+	}
+	assert.Equal(t, int64(9), summary("").RequestCount)
+	assert.Equal(t, int64(3), summary("&token_id=5").RequestCount)
+	// A malformed id means every key.
+	assert.Equal(t, int64(9), summary("&token_id=abc").RequestCount)
+	assert.Equal(t, int64(9), summary("&token_id=-1").RequestCount)
+}
+
 func TestExternalPeakTPMRejectsPersonalViews(t *testing.T) {
 	setupUsageAnalyticsControllerTestDB(t)
 	for _, test := range []struct {
@@ -567,4 +587,56 @@ func TestGetUsageAPIAnalytics(t *testing.T) {
 	_, payload := serve(t, call{userID: 4, role: common.RoleAdminUser, query: "scope=team"})
 	carol := decode(t, payload).Data.Users[0]
 	assert.Equal(t, []any{"carol@example.com", "BU-B", "Sales"}, []any{carol["email"], carol["org"], carol["department"]})
+}
+
+// iSelf requests belong to no API key, so asking for both is a client error on every self entry point.
+func TestSelfUsageRejectsIselfWithToken(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	for _, test := range []struct {
+		name    string
+		path    string
+		handler gin.HandlerFunc
+	}{
+		{"analytics", "/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary", GetSelfUsageAnalytics},
+		{"hourly chart", "/api/data/self?start_timestamp=1&end_timestamp=7200", GetUserQuotaDates},
+		{"peak", "/api/data/peak-tpm/self?start_timestamp=1&end_timestamp=7200", GetSelfPeakTPM},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			both := serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=1&token_id=5")
+			assert.False(t, both.Success)
+			assert.Contains(t, both.Message, "iself cannot be combined with token_id")
+			// Either one alone is fine, and a value other than 1/true is no filter.
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=1").Success)
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&token_id=5").Success)
+			assert.True(t, serveUsageAnalytics[apiStatusResponse](t, test.handler, 1, test.path+"&iself=0&token_id=5").Success)
+		})
+	}
+}
+
+func TestSelfUsageAnalyticsIselfOnlyKeepsIselfUsage(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	// The fixture's own usage (alice, 2 requests) is not iSelf: nothing is logged for it.
+	payload := serveUsageAnalytics[usageAnalyticsResponse](t, GetSelfUsageAnalytics, 1,
+		"/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=summary&iself=1")
+	require.True(t, payload.Success, payload.Message)
+	require.NotNil(t, payload.Data.Summary)
+	assert.Zero(t, payload.Data.Summary.RequestCount)
+	assert.Zero(t, payload.Data.Summary.Quota)
+}
+
+// The console offers the key and iSelf filters only when the scope says this new-api applies them.
+func TestUsageDataScopeFlagsTheSelfFilters(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	type scopeResponse struct {
+		Success bool `json:"success"`
+		Data    struct {
+			SelfFilters *bool `json:"self_filters"`
+		} `json:"data"`
+	}
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+		scope := serveUsageAnalyticsAs[scopeResponse](t, GetUsageDataScope, 1, role, "/api/data/scope")
+		require.True(t, scope.Success)
+		require.NotNil(t, scope.Data.SelfFilters)
+		assert.True(t, *scope.Data.SelfFilters)
+	}
 }
