@@ -7,16 +7,21 @@ import (
 
 // MetricSample is a model's recent outcomes, aggregated across the gateway's
 // instances. Successes and Failures count only outcomes attributable to the model.
+// TtftSumMs and TtftCount add up the measured times to first content.
 type MetricSample struct {
 	Successes int64
 	Failures  int64
+	TtftSumMs int64
+	TtftCount int64
 }
 
 // Metrics records the relay attempt outcomes of ranked models, auto-routed or
 // requested by name, and reads their sliding-window samples.
 // Implementations must not make the outcome counter depend on telemetry sampling.
+// Finish takes the attempt's time to first content; a negative ttftMs means
+// the attempt produced no measurable content and adds no TTFT sample.
 type Metrics interface {
-	Finish(model string, success bool)
+	Finish(model string, success bool, ttftMs int64)
 	Snapshot(models []string) map[string]MetricSample
 }
 
@@ -40,9 +45,10 @@ func currentMetrics() Metrics {
 	return modelMetrics
 }
 
-func FinishModelRequest(model string, success bool) {
+// FinishModelRequest records one attempt; a negative ttftMs records no TTFT.
+func FinishModelRequest(model string, success bool, ttftMs int64) {
 	if model != "" {
-		currentMetrics().Finish(model, success)
+		currentMetrics().Finish(model, success, ttftMs)
 	}
 }
 
@@ -61,6 +67,8 @@ type memorySample struct {
 type memoryBucket struct {
 	successes int64
 	failures  int64
+	ttftSumMs int64
+	ttftCount int64
 }
 
 func NewMemoryMetrics() *MemoryMetrics {
@@ -84,12 +92,16 @@ func (m *MemoryMetrics) update(model string, mutate func(*memoryBucket)) {
 	m.samples[model].buckets[second] = bucket
 }
 
-func (m *MemoryMetrics) Finish(model string, success bool) {
+func (m *MemoryMetrics) Finish(model string, success bool, ttftMs int64) {
 	m.update(model, func(bucket *memoryBucket) {
 		if success {
 			bucket.successes++
 		} else {
 			bucket.failures++
+		}
+		if ttftMs >= 0 {
+			bucket.ttftSumMs += ttftMs
+			bucket.ttftCount++
 		}
 	})
 }
@@ -118,6 +130,8 @@ func (m *MemoryMetrics) Snapshot(models []string) map[string]MetricSample {
 		for _, bucket := range sample.buckets {
 			total.Successes += bucket.successes
 			total.Failures += bucket.failures
+			total.TtftSumMs += bucket.ttftSumMs
+			total.TtftCount += bucket.ttftCount
 		}
 		if total.Successes > 0 || total.Failures > 0 {
 			result[model] = total

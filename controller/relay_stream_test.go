@@ -193,6 +193,56 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 		}
 	}
 
+	t.Run("native retries of a model come before the next model", func(t *testing.T) {
+		common.RetryTimes = 2
+		t.Cleanup(func() { common.RetryTimes = 0 })
+		autoSetting.DefaultModels = []string{"failed-model", "last-model"}
+		autoSetting.MaxRetries = 5
+		// failedModelFailures 429s of failed-model come before it answers.
+		var models []string
+		failedModelFailures := 0
+		scripted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var sent struct {
+				Model string `json:"model"`
+			}
+			assert.NoError(t, common.Unmarshal(body, &sent))
+			models = append(models, sent.Model)
+			if sent.Model == "failed-model" && failedModelFailures > 0 {
+				failedModelFailures--
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"ok","object":"chat.completion","created":1,"model":"`+sent.Model+`","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+		}))
+		defer scripted.Close()
+		require.NoError(t, database.Model(&model.Channel{}).Where("id IN ?", []int{1, 3}).Update("base_url", scripted.URL).Error)
+		model.InitChannelCache()
+		t.Cleanup(func() {
+			require.NoError(t, database.Model(&model.Channel{}).Where("id IN ?", []int{1, 3}).Update("base_url", upstream.URL).Error)
+			model.InitChannelCache()
+		})
+		serve := func(content string) {
+			models = nil
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"`+content+`"}]}`))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(response, request)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		}
+
+		failedModelFailures = 2
+		serve("native retries first")
+		assert.Equal(t, []string{"failed-model", "failed-model", "failed-model"}, models,
+			"a model that recovers within the native retry budget keeps the request")
+
+		failedModelFailures = 3
+		serve("native budget used up")
+		assert.Equal(t, []string{"failed-model", "failed-model", "failed-model", "last-model"}, models,
+			"auto moves to the next model only after RetryTimes native retries")
+	})
+
 	t.Run("client cancellation stops subsequent auto retries", func(t *testing.T) {
 		requests = nil
 		autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}

@@ -58,6 +58,8 @@ export type RoutingWeights = {
   cost: number
   capacity: number
   success: number
+  /** Utility the slowest model of a band loses to the fastest by measured TTFT. */
+  latency: number
 }
 export type PreferenceWeights = Record<AutoPreference, RoutingWeights>
 
@@ -82,18 +84,21 @@ export const DEFAULT_PREFERENCE_WEIGHTS: PreferenceWeights = {
     cost: 0,
     capacity: 0.2,
     success: 0.2,
+    latency: 0.15,
   },
   balanced: {
     quality: 0.4,
     cost: 0.2,
     capacity: 0.2,
     success: 0.2,
+    latency: 0.15,
   },
   cost: {
     quality: 0.2,
     cost: 0.4,
     capacity: 0.2,
     success: 0.2,
+    latency: 0.15,
   },
 }
 
@@ -121,6 +126,7 @@ export function parsePreferenceWeights(raw: string): PreferenceWeights {
       'cost',
       'capacity',
       'success',
+      'latency',
     ] as const) {
       const value = (entry as Record<string, unknown>)[dimension]
       if (typeof value === 'number' && Number.isFinite(value)) {

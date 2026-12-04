@@ -100,6 +100,12 @@ export type RoutePickCandidate = {
   cost_penalty?: number
   capacity_penalty?: number
   success_penalty?: number
+  /** Five-minute average time to first content and its sample count. */
+  ttft_ms?: number
+  ttft_samples?: number
+  /** Fastest TTFT in the band divided by this model's; the penalty is (1 - score) times the latency weight. */
+  ttft_score?: number
+  ttft_penalty?: number
   capacity?: number
   success?: number
   utility: number
@@ -135,6 +141,9 @@ export type RoutePick = {
   cost_scale?: number
   capacity_penalty?: number
   success_penalty?: number
+  /** Latency weight of the pick and the band's fastest measured TTFT. */
+  ttft_penalty?: number
+  ttft_reference_ms?: number
   /** Current four-dimensional policy; legacy quality/price logs have weight instead. */
   dimensions?: PickDimensions | null
   weight?: number
@@ -167,7 +176,6 @@ export type RouteResult = {
 
 export type RouteTraceRequest = {
   protocol?: string
-  auxiliary?: boolean
   agent?: boolean
   human_turns: number
   session?: boolean

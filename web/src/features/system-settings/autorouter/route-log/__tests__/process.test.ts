@@ -109,9 +109,9 @@ test.each([
     ['request', 'judgment', 'validity', 'selection', 'result'],
   ],
   [
-    'a background request, which is never classified and so has no validity check',
+    'a request without an instruction, which is never classified and so has no validity check',
     detailOf({
-      judgment: 'auxiliary',
+      judgment: 'no_instruction',
       validity: { error: 'no_decision' },
       ladder,
     }),

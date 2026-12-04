@@ -29,7 +29,7 @@ const (
 	JudgmentCache         = "cache"          // the decision was cached
 	JudgmentRecentFailure = "recent_failure" // jev failed moments ago and is not retried yet
 	JudgmentSession       = "session"        // a sub-agent task without text, routed by its session
-	JudgmentAuxiliary     = "auxiliary"      // a client background request, never classified
+	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session
 	JudgmentNoInstruction = "no_instruction" // nothing readable to classify
 	JudgmentUnroutable    = "unroutable"     // no model could serve it, so jev was not called
 )
@@ -71,7 +71,6 @@ type Trace struct {
 // RequestTrace holds what the instruction looked like, never its text.
 type RequestTrace struct {
 	Protocol      Protocol `json:"protocol,omitempty"`
-	Auxiliary     bool     `json:"auxiliary,omitempty"`
 	Agent         bool     `json:"agent,omitempty"`
 	HumanTurns    int      `json:"human_turns"`
 	Session       bool     `json:"session,omitempty"`
