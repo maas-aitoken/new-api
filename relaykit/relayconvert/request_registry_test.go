@@ -148,10 +148,11 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 			advancedCustom: true,
 		},
 		{
-			converter: requestConverterResponsesToClaude,
-			from:      types.RelayFormatOpenAIResponses,
-			to:        types.RelayFormatClaude,
-			quality:   RequestConverterQualityFair,
+			converter:      requestConverterResponsesToClaude,
+			from:           types.RelayFormatOpenAIResponses,
+			to:             types.RelayFormatClaude,
+			quality:        RequestConverterQualityFair,
+			advancedCustom: true,
 		},
 		{
 			converter:      ConverterOpenAIResponsesToGemini,
@@ -452,7 +453,7 @@ func TestConvertRequestClaudeToGeminiStreamsSummarizedThoughts(t *testing.T) {
 		// A known thinkingLevel model renders the effort beside includeThoughts.
 		{model: "gemini-3.1-pro-preview", wantLevel: "high"},
 		// A model missing from the capability table still streams its thoughts.
-		{model: "gemini-4-carbon"},
+		{model: "gemini-exp-carbon"},
 	} {
 		t.Run(tt.model, func(t *testing.T) {
 			info := &convmeta.Values{

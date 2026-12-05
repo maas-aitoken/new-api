@@ -142,6 +142,7 @@ export function usePricingData(input: boolean | UsePricingDataOptions = true) {
       ? modelSquareEndpoints
       : (pricingQuery.data?.supported_endpoint ?? {}),
     autoGroups: modelSquare ? [] : (pricingQuery.data?.auto_groups ?? []),
+    modelOrder: modelSquare ? undefined : pricingQuery.data?.model_order,
     isLoading,
     error,
     refetch,
