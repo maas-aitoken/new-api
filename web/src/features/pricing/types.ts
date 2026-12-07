@@ -53,6 +53,7 @@ export type ModelSquareData = {
     total: number
     offset?: number
     limit?: number
+    model_order?: ModelOrder
   }
 }
 

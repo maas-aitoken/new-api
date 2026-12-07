@@ -38,7 +38,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/home_page_content", controller.GetHomePageContent)
 		apiRouter.GET("/pricing", middleware.DisableCache(), middleware.HeaderNavModuleAuth("pricing"), controller.GetPricing)
 		modelSquareRoute := apiRouter.Group("/model-square")
-		modelSquareRoute.Use(middleware.HeaderNavModulePublicOrUserAuth("pricing"))
+		modelSquareRoute.Use(middleware.DisableCache(), middleware.HeaderNavModulePublicOrUserAuth("pricing"))
 		{
 			modelSquareRoute.GET("", controller.GetModelSquare)
 			modelSquareRoute.GET("/:id", controller.GetModelSquareDetail)
