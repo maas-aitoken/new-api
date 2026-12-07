@@ -210,6 +210,10 @@ type RelayInfo struct {
 	FinalRequestRelayFormat types.RelayFormat
 
 	StreamStatus *StreamStatus
+	// SettledStreamError 保存流式响应已向客户端发出部分正文后中途报错的错误对象：
+	// 适配器已完成已送达输出结算并写出流内 error 事件后返回 nil，供外层 Relay 补记熔断、
+	// attemptlog 与渠道错误日志，同时避免重复退款或二次写错误帧。
+	SettledStreamError *types.NewAPIError
 	// VendorToolUsage reads the upstream's own billed tool counts from a raw
 	// response body (non-stream) or the raw terminal stream frame. The channel
 	// adaptor's Init sets it for upstreams whose usage extension names a billed

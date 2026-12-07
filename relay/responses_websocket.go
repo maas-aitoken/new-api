@@ -711,6 +711,9 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 		if pin.ChannelId != s.lockedChannelID {
 			return types.NewErrorWithStatusCode(errors.New("channel pin changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 		}
+		if pin.Source != appdto.PinSourceOriginTask && !channel.SupportsModel(model) {
+			return types.NewErrorWithStatusCode(errors.New("the connection channel does not serve this model"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
 	} else {
 		group := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
 		if group == "auto" {
@@ -722,6 +725,9 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 		}
 		if !appmodel.IsChannelEnabledForGroupModel(group, model, s.lockedChannelID) {
 			return types.NewErrorWithStatusCode(errors.New("the connection channel is no longer allowed for this group and model"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
+		if locked, hasLock := service.TokenLockedChannels(c, model); hasLock && !slices.Contains(locked, s.lockedChannelID) {
+			return types.NewErrorWithStatusCode(errors.New("the connection channel is not in the token's locked channels for this model"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 		}
 	}
 	for key, value := range s.lockedContext {
@@ -1114,10 +1120,24 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 	}) {
 		constraints.AddFilter(appdto.ChannelFilter{Kind: appdto.FilterResponsesWebSocket})
 	}
+	_, pinned, _ := constraints.ResolvedPin()
+	var hasModelLock bool
+	if !pinned {
+		if locked, ok := service.TokenLockedChannels(c, modelName); ok {
+			hasModelLock = true
+			if !slices.ContainsFunc(constraints.Filters, func(filter appdto.ChannelFilter) bool {
+				return filter.Kind == appdto.FilterCapability && slices.Equal(filter.AllowedChannelIDs, locked)
+			}) {
+				constraints.AddFilter(appdto.ChannelFilter{Kind: appdto.FilterCapability, AllowedChannelIDs: locked})
+			}
+		}
+	}
 	channel, _, selectErr := service.SelectChannelForRequest(c, modelName, retryParam)
 	if selectErr != nil {
 		message := selectErr.Message
-		if selectErr.MessageID != "" {
+		if hasModelLock && selectErr.NoAvailableChannel {
+			message = i18n.T(c, i18n.MsgDistributorLockedChannelUnavailable)
+		} else if selectErr.MessageID != "" {
 			message = i18n.T(c, selectErr.MessageID, selectErr.Params)
 		}
 		code := selectErr.Code

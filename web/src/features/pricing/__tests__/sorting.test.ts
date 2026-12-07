@@ -16,14 +16,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { useSearch } from '@tanstack/react-router'
-import { renderHook } from '@testing-library/react'
+import { renderHook, waitFor } from '@testing-library/react'
+import { createElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
+
+import { api } from '@/lib/api'
 
 import { SORT_OPTIONS } from '../constants'
 import { useFilters } from '../hooks/use-filters'
+import { usePricingData } from '../hooks/use-pricing-data'
 import { compareModelUsage, sortModels } from '../lib/filters'
 import type { ModelOrder, PricingModel } from '../types'
+
+vi.mock('@/hooks/use-status', () => ({
+  useStatus: () => ({ status: { price: 1, usd_exchange_rate: 1 } }),
+}))
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-router')>()),
@@ -235,5 +244,62 @@ describe('model order sorting', () => {
       'beta',
       'Zeta',
     ])
+  })
+
+  test('usePricingData forwards first-page model_order in modelSquare mode across pages', async () => {
+    const getSpy = vi
+      .spyOn(api, 'get')
+      .mockImplementation(async (_url, config) => {
+        const offset = (config?.params as { offset?: number } | undefined)
+          ?.offset
+        if (offset === 0) {
+          return {
+            data: {
+              success: true,
+              data: {
+                items: [pricingModel('alpha', {})],
+                total: 101,
+                offset: 0,
+                limit: 100,
+                model_order: order,
+              },
+            },
+          }
+        }
+        return {
+          data: {
+            success: true,
+            data: {
+              items: [pricingModel('gamma', {})],
+              total: 101,
+              offset: 100,
+              limit: 100,
+            },
+          },
+        }
+      })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children)
+
+    try {
+      const { result } = renderHook(
+        () => usePricingData({ modelSquare: true }),
+        { wrapper }
+      )
+      await waitFor(() => expect(result.current.isLoading).toBe(false))
+
+      expect(result.current.models.map((m) => m.model_name)).toEqual([
+        'alpha',
+        'gamma',
+      ])
+      expect(result.current.modelOrder).toEqual(order)
+    } finally {
+      getSpy.mockRestore()
+      queryClient.clear()
+    }
   })
 })

@@ -3,15 +3,13 @@ package dto
 type ChannelPinSource string
 
 const (
-	PinSourceToken       ChannelPinSource = "token"
-	PinSourceTokenConfig ChannelPinSource = "token_config"
-	PinSourceOriginTask  ChannelPinSource = "origin_task"
+	PinSourceToken      ChannelPinSource = "token"
+	PinSourceOriginTask ChannelPinSource = "origin_task"
 )
 
 const (
-	PinRankToken       = 0
-	PinRankTokenConfig = 5
-	PinRankOriginTask  = 10
+	PinRankToken      = 0
+	PinRankOriginTask = 10
 )
 
 type PinRetryMode int

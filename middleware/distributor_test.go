@@ -13,12 +13,14 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
@@ -1596,6 +1598,201 @@ type schedulerScheduleProbe struct {
 	AllowedChannelIDs []int  `json:"allowed_channel_ids"`
 }
 
+func TestDistributeTokenPinChecksChannelModels(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	channel := &model.Channel{
+		Name:   "pinned-openai",
+		Key:    "sk-upstream",
+		Status: common.ChannelStatusEnabled,
+		Type:   constant.ChannelTypeOpenAI,
+		Group:  "default",
+		Models: "gpt-5",
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+	require.NoError(t, model.DB.Create(&model.Task{
+		TaskID:    "vid-retired-model",
+		UserId:    7,
+		ChannelId: channel.Id,
+		Properties: model.Properties{
+			OriginModelName: "sora-retired",
+		},
+	}).Error)
+	model.InitChannelCache()
+
+	for _, tc := range []struct {
+		name           string
+		method         string
+		path           string
+		body           string
+		limitEnabled   bool
+		limitModels    map[string]bool
+		wantStatus     int
+		wantErrorCode  string
+		wantSelectedID int
+	}{
+		{
+			name:           "exact configured model passes",
+			method:         http.MethodPost,
+			path:           "/v1/chat/completions",
+			body:           `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus:     http.StatusNoContent,
+			wantSelectedID: channel.Id,
+		},
+		{
+			name:           "reasoning effort suffix matches configured base model",
+			method:         http.MethodPost,
+			path:           "/v1/chat/completions",
+			body:           `{"model":"gpt-5-high","messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus:     http.StatusNoContent,
+			wantSelectedID: channel.Id,
+		},
+		{
+			name:          "deleted or unconfigured model is rejected",
+			method:        http.MethodPost,
+			path:          "/v1/chat/completions",
+			body:          `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus:    http.StatusBadRequest,
+			wantErrorCode: string(types.ErrorCodeModelNotFound),
+		},
+		{
+			name:       "missing model on chat endpoint is rejected",
+			method:     http.MethodPost,
+			path:       "/v1/chat/completions",
+			body:       `{"messages":[{"role":"user","content":"hi"}]}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "video status fetch does not require retired origin model on channel",
+			method:         http.MethodGet,
+			path:           "/v1/videos/vid-retired-model",
+			limitEnabled:   true,
+			limitModels:    map[string]bool{"sora-retired": true},
+			wantStatus:     http.StatusNoContent,
+			wantSelectedID: channel.Id,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			var selectedID int
+			handle := func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUserId, 7)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				if tc.limitEnabled {
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimit, tc.limitModels)
+				}
+				service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{
+					ChannelId: channel.Id,
+					Source:    appdto.PinSourceToken,
+					Rank:      appdto.PinRankToken,
+					RetryMode: appdto.PinRetrySingleAttempt,
+				})
+				c.Next()
+			}
+			final := func(c *gin.Context) {
+				selectedID = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+				c.Status(http.StatusNoContent)
+			}
+			engine := gin.New()
+			engine.POST("/v1/chat/completions", handle, Distribute(), final)
+			engine.GET("/v1/videos/:task_id", handle, Distribute(), final)
+
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			engine.ServeHTTP(recorder, req)
+
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			if tc.wantSelectedID != 0 {
+				assert.Equal(t, tc.wantSelectedID, selectedID)
+			}
+			if tc.wantErrorCode != "" {
+				var resp struct {
+					Error struct {
+						Code string `json:"code"`
+					} `json:"error"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+				assert.Equal(t, tc.wantErrorCode, resp.Error.Code)
+			}
+		})
+	}
+}
+
+func TestDistributeTokenModelChannelsHonorsReasoningSuffixAndRemoval(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}, &model.ChannelModelCapability{}, &model.Model{}))
+	preferred := &model.Channel{
+		Name:     "high-priority-unlocked",
+		Key:      "sk-1",
+		Status:   common.ChannelStatusEnabled,
+		Type:     constant.ChannelTypeOpenAI,
+		Group:    "default",
+		Models:   "gpt-5",
+		Priority: common.GetPointer(int64(20)),
+	}
+	locked := &model.Channel{
+		Name:     "locked-target",
+		Key:      "sk-2",
+		Status:   common.ChannelStatusEnabled,
+		Type:     constant.ChannelTypeOpenAI,
+		Group:    "default",
+		Models:   "gpt-5",
+		Priority: common.GetPointer(int64(1)),
+	}
+	for _, ch := range []*model.Channel{preferred, locked} {
+		require.NoError(t, ch.Insert())
+	}
+	previousCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousCache })
+	model.InitChannelCache()
+
+	run := func(modelName string) (int, int) {
+		gin.SetMode(gin.TestMode)
+		var selectedID int
+		engine := gin.New()
+		engine.POST("/v1/chat/completions", func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUserId, 7)
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenRoutingMode, common.TokenRoutingModeFixed)
+			common.SetContextKey(c, constant.ContextKeyTokenModelChannels, map[string][]int{"gpt-5": {locked.Id}})
+			c.Next()
+		}, Distribute(), func(c *gin.Context) {
+			selectedID = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+			c.Status(http.StatusNoContent)
+		})
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, modelName)))
+		req.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(recorder, req)
+		return recorder.Code, selectedID
+	}
+
+	status, selectedID := run("gpt-5")
+	require.Equal(t, http.StatusNoContent, status)
+	assert.Equal(t, locked.Id, selectedID)
+
+	status, selectedID = run("gpt-5-high")
+	require.Equal(t, http.StatusNoContent, status)
+	assert.Equal(t, locked.Id, selectedID, "reasoning suffix must not escape the base model lock")
+
+	// Removing gpt-5 from the locked channel rejects both exact and suffixed requests instead of falling back to preferred.
+	locked.Models = "gpt-4o"
+	require.NoError(t, locked.Update())
+	require.NoError(t, locked.UpdateAbilities(nil))
+	model.InitChannelCache()
+
+	status, _ = run("gpt-5")
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	status, _ = run("gpt-5-high")
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+}
+
 // useTieredExpressions 给 expressions 里的模型配上分档计费表达式。
 func useTieredExpressions(t *testing.T, expressions map[string]string) {
 	t.Helper()
@@ -1726,4 +1923,117 @@ func TestSetupContextCostMultiplierKeysByRequestModel(t *testing.T) {
 			assert.InDelta(t, tt.want, service.ChannelBillingMultiplier(c, info), 0.000001)
 		})
 	}
+}
+
+func TestDistributeFiltersProviderPluginRoutesAndNormalizesPlaygroundForScheduler(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}, &model.ChannelModelCapability{}, &model.Model{}))
+
+	const (
+		taskOnlyKey = "sched-task-only"
+		providerKey = "sched-provider-relay"
+	)
+	taskOnlySrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "` + taskOnlyKey + `",
+  name: "Task Only",
+  version: "1.0.0",
+  author: {name: "Test"},
+  models: ["gpt-5"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {taskId: "t"}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+`
+	providerSrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "` + providerKey + `",
+  name: "Provider Relay",
+  version: "1.0.0",
+  author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions"}],
+};
+`
+	_, err := jsplugin.DefaultRegistry.Register(taskOnlySrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(taskOnlyKey) })
+	_, err = jsplugin.DefaultRegistry.Register(providerSrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(providerKey) })
+
+	taskCh := &model.Channel{Name: "task-only", Key: "sk-t", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	taskCh.SetSetting(dto.ChannelSettings{TaskPluginKey: taskOnlyKey})
+
+	routeOffCh := &model.Channel{Name: "provider-route-off", Key: "sk-off", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	routeOffCh.SetSetting(dto.ChannelSettings{TaskPluginKey: providerKey})
+	routeOffCh.SetOtherSettings(dto.ChannelOtherSettings{PluginRoutes: map[string]bool{"/v1/chat/completions": false}})
+
+	routeOnCh := &model.Channel{Name: "provider-route-on", Key: "sk-on", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	routeOnCh.SetSetting(dto.ChannelSettings{TaskPluginKey: providerKey})
+
+	advCh := &model.Channel{Name: "adv-chat", Key: "sk-adv", Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	advCh.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{
+		Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/chat/completions"}},
+	}})
+
+	for _, ch := range []*model.Channel{taskCh, routeOffCh, routeOnCh, advCh} {
+		require.NoError(t, ch.Insert())
+	}
+	previousCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousCache })
+	model.InitChannelCache()
+
+	var seenAllowed []int
+	pickIndex := 0
+	schedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req schedulerScheduleProbe
+		require.NoError(t, common.DecodeJson(r.Body, &req))
+		seenAllowed = req.AllowedChannelIDs
+		chosen := req.AllowedChannelIDs[pickIndex]
+		_, _ = fmt.Fprintf(w, `{"decision_id":"d","catalog_version":"v","candidates":[{"endpoint_id":"new-api-ch-%d","channel_id":%d,"model":%q,"reason":["available"]}]}`, chosen, chosen, req.Model)
+	}))
+	defer schedServer.Close()
+	service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{Enabled: true, Mode: "enforced", BaseURL: schedServer.URL, Token: "test", Timeout: time.Second})
+	t.Cleanup(func() { service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{}) })
+
+	gin.SetMode(gin.TestMode)
+	var selectedID int
+	engine := gin.New()
+	setupCtx := func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUserId, 7)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		c.Next()
+	}
+	final := func(c *gin.Context) {
+		selectedID = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+		c.Status(http.StatusNoContent)
+	}
+	engine.POST("/v1/chat/completions", setupCtx, Distribute(), final)
+	engine.POST("/pg/chat/completions", setupCtx, Distribute(), final)
+
+	// 1. /v1/chat/completions sends only routeOnCh and advCh to Scheduler (excluding taskOnlyCh and routeOffCh).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	assert.Equal(t, []int{routeOnCh.Id, advCh.Id}, seenAllowed)
+	assert.Equal(t, routeOnCh.Id, selectedID)
+
+	// 2. /pg/chat/completions normalizes to /v1/chat/completions so advCh and routeOnCh remain eligible under Scheduler.
+	pickIndex = 1
+	recPg := httptest.NewRecorder()
+	reqPg := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{"model":"gpt-5","group":"default","messages":[{"role":"user","content":"hi"}]}`))
+	reqPg.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(recPg, reqPg)
+	require.Equal(t, http.StatusNoContent, recPg.Code, recPg.Body.String())
+	assert.Equal(t, []int{routeOnCh.Id, advCh.Id}, seenAllowed)
+	assert.Equal(t, advCh.Id, selectedID)
 }

@@ -312,12 +312,17 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 // delivered, the client gets the error event here and the output is billed;
 // with none, the error goes back to the relay, which sends it and refunds.
 func HandleStartedStreamError(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, started bool, streamErr *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
-	if !started {
+	// 客户端尚未真正收到任何非心跳正文（包括还没写事件，或 message_start / 拒答前缀仍压在
+	// ResponseHold 内存缓冲中未放行）：直接返回原错误，由 ResponseHold 丢弃缓冲并正常重试。
+	if !started || !helper.ClientReceivedStreamBody(c) {
 		return nil, streamErr
 	}
 	if claudeInfo.ResponseText.Len() == 0 {
 		types.ErrOptionWithSkipRetry()(streamErr)
 		return nil, streamErr
+	}
+	if info != nil {
+		info.SettledStreamError = streamErr
 	}
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	helper.StreamErrorData(c, info.RelayFormat, streamErr)
