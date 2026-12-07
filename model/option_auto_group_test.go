@@ -24,3 +24,13 @@ func TestValidateOptionValueChecksAutoRouterOptions(t *testing.T) {
 	require.NoError(t, validateOptionValue("autorouter_setting.jev_timeout_ms", "5000"))
 	require.NoError(t, validateOptionValue("autorouter_setting.preference_weights", `{"balanced":{"cost":0.1,"capacity":0.2,"success":0.3,"temperature":0}}`))
 }
+
+func TestValidateOptionValueRejectsSystemTaskRetentionBelowOneDay(t *testing.T) {
+	for _, value := range []string{"", "0", "-1", "1.5", "invalid"} {
+		t.Run(value, func(t *testing.T) {
+			assert.Error(t, validateOptionValue("system_task_setting.retention_days", value))
+		})
+	}
+	require.NoError(t, validateOptionValue("system_task_setting.retention_days", "1"))
+	require.NoError(t, validateOptionValue("system_task_setting.retention_days", "30"))
+}

@@ -27,7 +27,13 @@ var channel2advancedCustomConfig map[int]*relaydto.AdvancedCustomConfig
 var channel2disabledModels map[int]map[string]bool
 var channelSyncLock sync.RWMutex
 
+// channelCacheReloadLock runs one channel cache reload at a time, so a reload
+// that read the database earlier never publishes over a later one.
+var channelCacheReloadLock sync.Mutex
+
 func InitChannelCache() {
+	channelCacheReloadLock.Lock()
+	defer channelCacheReloadLock.Unlock()
 	if err := InitCapabilityCache(); err != nil {
 		common.SysError(fmt.Sprintf("failed to init capability cache: %v", err))
 	}

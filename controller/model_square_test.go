@@ -4,13 +4,17 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -18,10 +22,17 @@ import (
 
 func setupModelSquareControllerTest(t *testing.T) *gorm.DB {
 	t.Helper()
-	previousDB := model.DB
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
-	require.NoError(t, err)
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	previousMaster, previousCache, previousRedis, previousSQLite := common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled, common.SQLitePath
+	t.Setenv("SQL_DSN", "")
+	t.Setenv("LOG_SQL_DSN", "")
+	common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled = false, false, false
+	common.SQLitePath = filepath.Join(t.TempDir(), "model_square.db")
+	require.NoError(t, model.InitDB())
+	db := model.DB
+	model.LOG_DB = db
+	common.SetLogDatabaseType(common.MainDatabaseType())
 	require.NoError(t, db.AutoMigrate(
 		&model.Option{},
 		&model.Model{},
@@ -29,18 +40,20 @@ func setupModelSquareControllerTest(t *testing.T) *gorm.DB {
 		&model.Channel{},
 		&model.Ability{},
 		&model.ChannelModelCapability{},
+		&model.QuotaData{},
 	))
-	model.DB = db
 	model.InvalidatePricingCache()
 	model.InvalidateCapabilityCache()
 	t.Cleanup(func() {
-		model.DB = previousDB
-		model.InvalidatePricingCache()
-		model.InvalidateCapabilityCache()
 		sqlDB, dbErr := db.DB()
 		if dbErr == nil {
 			require.NoError(t, sqlDB.Close())
 		}
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled, common.SQLitePath = previousMaster, previousCache, previousRedis, previousSQLite
+		model.InvalidatePricingCache()
+		model.InvalidateCapabilityCache()
 	})
 	return db
 }
@@ -239,7 +252,7 @@ func TestGetModelSquareListsExactModelsWithChannels(t *testing.T) {
 	}
 	assert.Equal(t, "0 ~ 0.5", topP, "渠道收窄后的生效能力")
 
-	detail, err := getModelSquareItemByCatalogKey(item.CatalogKey)
+	detail, err := getModelSquareItemByCatalogKey(item.CatalogKey, service.GetUserUsableGroups(""))
 	require.NoError(t, err)
 	assert.Equal(t, "family-model-1", detail.ModelName)
 	assert.Equal(t, item.CatalogKey, detail.CatalogKey)
@@ -290,4 +303,91 @@ func TestModelSquarePricingFromPricing(t *testing.T) {
 	got, err := common.Marshal(modelSquarePricingFromPricing(model.Pricing{ModelRatio: 1.5, CompletionRatio: 2}))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"input_price":1.5,"output_price":3}`, string(got))
+}
+
+func TestGetModelSquareFiltersPrivateGroupsAndReturnsModelOrder(t *testing.T) {
+	db := setupModelSquareControllerTest(t)
+
+	previousUsable := setting.UserUsableGroups2JSONString()
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+	savedCfg := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		if strings.HasPrefix(key, "model_square_setting.") {
+			savedCfg[key] = value
+		}
+		return nil
+	}))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"model_square_setting.sort_mode":   "manual",
+		"model_square_setting.sort_models": `["public-beta","private-only","public-alpha"]`,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsable))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedCfg))
+	})
+
+	for idx, name := range []string{"public-alpha", "public-beta", "private-only"} {
+		require.NoError(t, db.Create(&model.Model{
+			Id:        idx + 1,
+			ModelName: name,
+			Status:    1,
+			NameRule:  model.NameRuleExact,
+		}).Error)
+	}
+	pubCh := &model.Channel{Id: 1, Name: "pub", Group: "default", Models: "public-alpha,public-beta", Status: common.ChannelStatusEnabled}
+	privCh := &model.Channel{Id: 2, Name: "priv", Group: "secret", Models: "public-alpha,private-only", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(pubCh).Error)
+	require.NoError(t, db.Create(privCh).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: "default", Model: "public-alpha", ChannelId: 1, Enabled: true}).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: "default", Model: "public-beta", ChannelId: 1, Enabled: true}).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: "secret", Model: "public-alpha", ChannelId: 2, Enabled: true}).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: "secret", Model: "private-only", ChannelId: 2, Enabled: true}).Error)
+	model.InvalidatePricingCache()
+
+	gin.SetMode(gin.TestMode)
+	// 1. Default user cannot see private-only model, secret enable_group, or secret channel #2.
+	recDefault := httptest.NewRecorder()
+	ctxDefault, _ := gin.CreateTestContext(recDefault)
+	ctxDefault.Request = httptest.NewRequest(http.MethodGet, "/api/model-square", nil)
+	common.SetContextKey(ctxDefault, constant.ContextKeyUserGroup, "default")
+	GetModelSquare(ctxDefault)
+	require.Equal(t, http.StatusOK, recDefault.Code)
+	var listResp struct {
+		Data struct {
+			Items      []modelSquareItem        `json:"items"`
+			Total      int64                    `json:"total"`
+			ModelOrder service.ModelSquareOrder `json:"model_order"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recDefault.Body.Bytes(), &listResp))
+	assert.Equal(t, int64(2), listResp.Data.Total)
+	require.Len(t, listResp.Data.Items, 2)
+	assert.Equal(t, "public-alpha", listResp.Data.Items[0].ModelName)
+	assert.Equal(t, []string{"default"}, listResp.Data.Items[0].EnableGroup)
+	require.Len(t, listResp.Data.Items[0].Channels, 1, "private channel must not leak on shared model")
+	assert.Equal(t, 1, listResp.Data.Items[0].Channels[0].ID)
+	assert.Equal(t, []string{"public-beta", "public-alpha"}, listResp.Data.ModelOrder.Recommended, "model_order omits hidden private-only model")
+
+	// Detail endpoint also rejects private-only model for default viewer.
+	recDetailDenied := httptest.NewRecorder()
+	ctxDetailDenied, _ := gin.CreateTestContext(recDetailDenied)
+	ctxDetailDenied.Params = gin.Params{{Key: "id", Value: "3"}}
+	ctxDetailDenied.Request = httptest.NewRequest(http.MethodGet, "/api/model-square/3", nil)
+	common.SetContextKey(ctxDetailDenied, constant.ContextKeyUserGroup, "default")
+	GetModelSquareDetail(ctxDetailDenied)
+	var detailDenied struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(recDetailDenied.Body.Bytes(), &detailDenied))
+	assert.False(t, detailDenied.Success)
+
+	// 2. Viewer in "secret" group sees private-only model as well.
+	recSecret := httptest.NewRecorder()
+	ctxSecret, _ := gin.CreateTestContext(recSecret)
+	ctxSecret.Request = httptest.NewRequest(http.MethodGet, "/api/model-square", nil)
+	common.SetContextKey(ctxSecret, constant.ContextKeyUserGroup, "secret")
+	GetModelSquare(ctxSecret)
+	require.NoError(t, common.Unmarshal(recSecret.Body.Bytes(), &listResp))
+	assert.Equal(t, int64(3), listResp.Data.Total)
+	assert.Equal(t, []string{"public-beta", "private-only", "public-alpha"}, listResp.Data.ModelOrder.Recommended)
 }

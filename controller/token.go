@@ -53,8 +53,8 @@ type tokenRequest struct {
 	Scene       *string `json:"scene"`
 	RoutingMode *string `json:"routing_mode"`
 	Description *string `json:"description"`
-	// 模型渠道映射
-	ModelChannels map[string][]int `json:"model_channels"`
+	// 模型渠道映射（指针区分未传与显式空对象，避免 status_only 或旧控制台更新清空绑定）
+	ModelChannels *map[string][]int `json:"model_channels"`
 }
 
 // smartRoutingPoolUsable 判断智能路由 key 的模型池里有没有 auto 能选的模型；池子里一个都选不出时，
@@ -534,6 +534,47 @@ func GetTokenUsage(c *gin.Context) {
 	})
 }
 
+// tokenChannelLockGroups 解析令牌在运行时实际可访问的分组集合（展开空分组继承与 auto 分组列表），
+// 保持保存校验与请求分发时的分组口径一致。
+func tokenChannelLockGroups(token *model.Token) []string {
+	ownerGroup, _ := model.GetUserGroup(token.UserId, false)
+	group := strings.TrimSpace(token.Group)
+	if group == "" {
+		group = ownerGroup
+	}
+	if group != "auto" {
+		if group == "" {
+			return nil
+		}
+		return []string{group}
+	}
+	if token.AutoGroups != "" {
+		configured, err := token.GetAutoGroups()
+		if err != nil {
+			return nil
+		}
+		if len(configured) > 0 {
+			return service.FilterUserTokenAutoGroups(ownerGroup, configured)
+		}
+	}
+	return service.GetUserAutoGroup(ownerGroup)
+}
+
+func routableChannelIDsForGroups(groups []string, modelName string) []int {
+	seen := make(map[int]struct{})
+	out := make([]int, 0)
+	for _, g := range groups {
+		for _, id := range model.GetRoutableChannelIDsForGroupModel(g, modelName) {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // validateTokenModelChannels 校验模型渠道绑定
 func validateTokenModelChannels(c *gin.Context, token *model.Token) bool {
 	m := token.GetModelChannelMap()
@@ -550,12 +591,13 @@ func validateTokenModelChannels(c *gin.Context, token *model.Token) bool {
 		common.ApiErrorT(c, "Channel selection is not enabled for your group")
 		return false
 	}
+	groups := tokenChannelLockGroups(token)
 	for modelName, channelIDs := range m {
 		if token.ModelLimitsEnabled && !slices.Contains(token.GetModelLimits(), modelName) {
 			common.ApiErrorT(c, "Channel lock references a model not in the key's model list")
 			return false
 		}
-		routable := model.GetRoutableChannelIDsForGroupModel(token.Group, modelName)
+		routable := routableChannelIDsForGroups(groups, modelName)
 		for _, channelID := range channelIDs {
 			if !slices.Contains(routable, channelID) {
 				common.ApiErrorT(c, "Selected channel is not available for this group and model")
@@ -577,7 +619,7 @@ func GetSelfModelChannels(c *gin.Context) {
 	modelName := strings.TrimSpace(c.Query("model"))
 	group := strings.TrimSpace(c.Query("group"))
 	// 权限校验
-	if modelName == "" || group == "" {
+	if modelName == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -586,11 +628,25 @@ func GetSelfModelChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Channel selection is not enabled for your group")
 		return
 	}
-	if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok {
-		common.ApiErrorT(c, "Channel selection is not enabled for this group")
-		return
+	if group == "" {
+		group = userGroup
 	}
-	channelIDs := model.GetRoutableChannelIDsForGroupModel(group, modelName)
+	var targetGroups []string
+	if group == "auto" {
+		autoGroups := service.GetUserAutoGroup(userGroup)
+		if _, ok := service.GetUserUsableGroups(userGroup)["auto"]; !ok && len(autoGroups) == 0 {
+			common.ApiErrorT(c, "Channel selection is not enabled for this group")
+			return
+		}
+		targetGroups = autoGroups
+	} else {
+		if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok {
+			common.ApiErrorT(c, "Channel selection is not enabled for this group")
+			return
+		}
+		targetGroups = []string{group}
+	}
+	channelIDs := routableChannelIDsForGroups(targetGroups, modelName)
 	const healthWindow int64 = 24 * 60 * 60
 	health, _ := model.GetChannelHealthBuckets(channelIDs, time.Now().Unix()-healthWindow)
 	out := make([]gin.H, 0, len(channelIDs))
@@ -729,9 +785,11 @@ func AddToken(c *gin.Context) {
 		return
 	}
 
-	if err := cleanToken.SetModelChannelMap(request.ModelChannels); err != nil {
-		common.ApiError(c, err)
-		return
+	if request.ModelChannels != nil {
+		if err := cleanToken.SetModelChannelMap(*request.ModelChannels); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	if !validateTokenModelChannels(c, &cleanToken) {
 		return
@@ -893,13 +951,17 @@ func UpdateToken(c *gin.Context) {
 			common.ApiErrorT(c, "None of the selected models can be chosen by smart routing. Add a ranked model or switch to fixed model")
 			return
 		}
-	}
-	if err := cleanToken.SetModelChannelMap(request.ModelChannels); err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if !validateTokenModelChannels(c, cleanToken) {
-		return
+		if request.ModelChannels != nil {
+			if err := cleanToken.SetModelChannelMap(*request.ModelChannels); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+		} else if cleanToken.UsesSmartRouting() || !cleanToken.ModelLimitsEnabled || request.RoutingMode != nil {
+			cleanToken.ModelChannels = ""
+		}
+		if !validateTokenModelChannels(c, cleanToken) {
+			return
+		}
 	}
 	err = cleanToken.Update()
 	if err != nil {

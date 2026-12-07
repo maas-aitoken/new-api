@@ -67,6 +67,7 @@ export async function getAllModelSquare(): Promise<ModelSquareData> {
       total,
       offset: 0,
       limit: pageSize,
+      model_order: firstPage.data?.model_order,
     },
   }
 }
