@@ -417,6 +417,10 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		return session, nil
 	}
 
+	// 额度档位下一律订阅优先，改写本次请求的副本，让日志记录实际生效的偏好
+	if operation_setting.IsQuotaTierEnabled() {
+		relayInfo.UserSetting.BillingPreference = "subscription_first"
+	}
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
 
 	// 钱包路径需要先检查用户额度
