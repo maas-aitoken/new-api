@@ -1924,3 +1924,116 @@ func TestSetupContextCostMultiplierKeysByRequestModel(t *testing.T) {
 		})
 	}
 }
+
+func TestDistributeFiltersProviderPluginRoutesAndNormalizesPlaygroundForScheduler(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}, &model.ChannelModelCapability{}, &model.Model{}))
+
+	const (
+		taskOnlyKey = "sched-task-only"
+		providerKey = "sched-provider-relay"
+	)
+	taskOnlySrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "` + taskOnlyKey + `",
+  name: "Task Only",
+  version: "1.0.0",
+  author: {name: "Test"},
+  models: ["gpt-5"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {taskId: "t"}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+`
+	providerSrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "` + providerKey + `",
+  name: "Provider Relay",
+  version: "1.0.0",
+  author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions"}],
+};
+`
+	_, err := jsplugin.DefaultRegistry.Register(taskOnlySrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(taskOnlyKey) })
+	_, err = jsplugin.DefaultRegistry.Register(providerSrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(providerKey) })
+
+	taskCh := &model.Channel{Name: "task-only", Key: "sk-t", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	taskCh.SetSetting(dto.ChannelSettings{TaskPluginKey: taskOnlyKey})
+
+	routeOffCh := &model.Channel{Name: "provider-route-off", Key: "sk-off", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	routeOffCh.SetSetting(dto.ChannelSettings{TaskPluginKey: providerKey})
+	routeOffCh.SetOtherSettings(dto.ChannelOtherSettings{PluginRoutes: map[string]bool{"/v1/chat/completions": false}})
+
+	routeOnCh := &model.Channel{Name: "provider-route-on", Key: "sk-on", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	routeOnCh.SetSetting(dto.ChannelSettings{TaskPluginKey: providerKey})
+
+	advCh := &model.Channel{Name: "adv-chat", Key: "sk-adv", Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-5"}
+	advCh.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{
+		Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/chat/completions"}},
+	}})
+
+	for _, ch := range []*model.Channel{taskCh, routeOffCh, routeOnCh, advCh} {
+		require.NoError(t, ch.Insert())
+	}
+	previousCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousCache })
+	model.InitChannelCache()
+
+	var seenAllowed []int
+	pickIndex := 0
+	schedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req schedulerScheduleProbe
+		require.NoError(t, common.DecodeJson(r.Body, &req))
+		seenAllowed = req.AllowedChannelIDs
+		chosen := req.AllowedChannelIDs[pickIndex]
+		_, _ = fmt.Fprintf(w, `{"decision_id":"d","catalog_version":"v","candidates":[{"endpoint_id":"new-api-ch-%d","channel_id":%d,"model":%q,"reason":["available"]}]}`, chosen, chosen, req.Model)
+	}))
+	defer schedServer.Close()
+	service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{Enabled: true, Mode: "enforced", BaseURL: schedServer.URL, Token: "test", Timeout: time.Second})
+	t.Cleanup(func() { service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{}) })
+
+	gin.SetMode(gin.TestMode)
+	var selectedID int
+	engine := gin.New()
+	setupCtx := func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUserId, 7)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		c.Next()
+	}
+	final := func(c *gin.Context) {
+		selectedID = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+		c.Status(http.StatusNoContent)
+	}
+	engine.POST("/v1/chat/completions", setupCtx, Distribute(), final)
+	engine.POST("/pg/chat/completions", setupCtx, Distribute(), final)
+
+	// 1. /v1/chat/completions sends only routeOnCh and advCh to Scheduler (excluding taskOnlyCh and routeOffCh).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	assert.Equal(t, []int{routeOnCh.Id, advCh.Id}, seenAllowed)
+	assert.Equal(t, routeOnCh.Id, selectedID)
+
+	// 2. /pg/chat/completions normalizes to /v1/chat/completions so advCh and routeOnCh remain eligible under Scheduler.
+	pickIndex = 1
+	recPg := httptest.NewRecorder()
+	reqPg := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{"model":"gpt-5","group":"default","messages":[{"role":"user","content":"hi"}]}`))
+	reqPg.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(recPg, reqPg)
+	require.Equal(t, http.StatusNoContent, recPg.Code, recPg.Body.String())
+	assert.Equal(t, []int{routeOnCh.Id, advCh.Id}, seenAllowed)
+	assert.Equal(t, advCh.Id, selectedID)
+}

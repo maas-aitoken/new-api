@@ -238,7 +238,7 @@ func Distribute() func(c *gin.Context) {
 					channelsOf := func(candidate string) []int {
 						channelIDs, seen := channels[candidate]
 						if !seen {
-							channelIDs = usableChannelIDs(c, candidate, usingGroup, c.Request.URL.Path, model.GetEnabledChannelIDsForGroupModel)
+							channelIDs = usableChannelIDs(c, candidate, usingGroup, requestPath, model.GetEnabledChannelIDsForGroupModel)
 							channels[candidate] = channelIDs
 						}
 						return channelIDs
@@ -310,7 +310,7 @@ func Distribute() func(c *gin.Context) {
 						if err := patchAutoRoutedBody(c, next); err != nil {
 							return "", types.NewError(err, types.ErrorCodeInvalidRequest)
 						}
-						allowedChannels := usableChannelIDs(c, next.ResolvedModel, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
+						allowedChannels := usableChannelIDs(c, next.ResolvedModel, usingGroup, requestPath, model.GetRoutableChannelIDsForGroupModel)
 						constraints.Filters = slices.DeleteFunc(constraints.Filters, func(filter taskdto.ChannelFilter) bool {
 							return filter.Kind == taskdto.FilterCapability
 						})
@@ -332,7 +332,7 @@ func Distribute() func(c *gin.Context) {
 		if !pinned && shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectGroup string
-			allowedChannels := usableChannelIDs(c, modelRequest.Model, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
+			allowedChannels := usableChannelIDs(c, modelRequest.Model, usingGroup, requestPath, model.GetRoutableChannelIDsForGroupModel)
 			if locked, hasLock := service.TokenLockedChannels(c, modelRequest.Model); hasLock {
 				restricted := make([]int, 0, len(allowedChannels))
 				for _, id := range allowedChannels {
@@ -393,7 +393,7 @@ func Distribute() func(c *gin.Context) {
 					}
 					candidateChannel, candidateErr := model.GetChannelById(candidate.ChannelID, true)
 					if candidateErr != nil || candidateChannel == nil || candidateChannel.Status != common.ChannelStatusEnabled ||
-						!channelSupportsRequestPath(candidateChannel, c.Request.URL.Path, modelRequest.Model) {
+						!channelPassesRoutingFilters(c, candidateChannel, requestPath, modelRequest.Model) {
 						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, fmt.Sprintf("scheduler candidate channel %d unavailable", candidate.ChannelID), types.ErrorCodeModelNotFound)
 						return
 					}
@@ -497,7 +497,7 @@ func usableChannelIDs(c *gin.Context, modelName, usingGroup, requestPath string,
 		for _, channelID := range lookup(group, modelName) {
 			channel, err := model.CacheGetChannel(channelID)
 			if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled ||
-				!channelSupportsRequestPath(channel, requestPath, modelName) {
+				!channelPassesRoutingFilters(c, channel, requestPath, modelName) {
 				continue
 			}
 			allowed[channelID] = struct{}{}
@@ -581,6 +581,25 @@ func channelPassesCapabilityFilter(c *gin.Context, channelID int) bool {
 		}
 	}
 	return true
+}
+
+// channelPassesRoutingFilters 校验渠道是否满足本请求的非能力类路由过滤条件（含 Advanced Custom
+// 路径匹配、Provider 插件渠道路由开关及任务插件身份匹配）。能力门控由调用方单独收窄或复核。
+func channelPassesRoutingFilters(c *gin.Context, channel *model.Channel, requestPath string, requestModel string) bool {
+	if !channelSupportsRequestPath(channel, requestPath, requestModel) {
+		return false
+	}
+	if c == nil {
+		return true
+	}
+	var nonCapability []taskdto.ChannelFilter
+	for _, filter := range service.GetChannelConstraints(c).Filters {
+		if filter.Kind != taskdto.FilterCapability {
+			nonCapability = append(nonCapability, filter)
+		}
+	}
+	ok, _ := model.ChannelSatisfiesFilters(channel, requestModel, nonCapability)
+	return ok
 }
 
 // channelSupportsRequestPath reports whether a channel can serve the request path.
