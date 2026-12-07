@@ -93,8 +93,8 @@ notify.quota_low_gotify: "{{.Prompt}}，当前剩余额度为 {{.Quota}}，请�
 notify.quota_low_email: "{{.Prompt}}，当前剩余额度为 {{.Quota}}，为了不影响您的使用，请及时充值。<br/>充值链接：<a href='{{.Link}}'>{{.Link}}</a>"
 
 # Quota increase notices sent to the cloud platform
-notify.quota_increased: "【Maas平台用户提额通知】{{.Name}}申请提额，额度已由 {{.From}} 提升至 {{.To}}"
-notify.quota_increased_first: "【Maas平台用户提额通知】{{.Name}}申请提额，额度已提升至 {{.To}}"
+notify.quota_increased: "【Maas平台用户提额通知】{{.Name}}（{{.Email}}）申请提额，额度已由 {{.From}} 提升至 {{.To}}"
+notify.quota_increased_first: "【Maas平台用户提额通知】{{.Name}}（{{.Email}}）申请提额，额度已提升至 {{.To}}"
 notify.quota_auto_increased: "【Maas平台额度自动提升通知】您已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}。(使用不受影响)"
 notify.quota_auto_increased_leader: "【Maas平台额度自动提升通知】您的团队成员 {{.Name}}（{{.Email}}）已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}。(使用不受影响)"
 notify.quota_unlimited: "不限"

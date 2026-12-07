@@ -37,7 +37,7 @@ func NotifyQuotaIncrease(user *model.User, previousTotal int64, newTotal int64) 
 	if common.QuotaIncreaseNotifyUrl == "" {
 		return nil
 	}
-	params := map[string]any{"Name": quotaNoticeName(user), "From": quotaTierText(previousTotal), "To": quotaTierText(newTotal)}
+	params := map[string]any{"Name": quotaNoticeName(user), "Email": user.Email, "From": quotaTierText(previousTotal), "To": quotaTierText(newTotal)}
 	key := i18n.MsgNotifyQuotaIncreasedFirst
 	if previousTotal > 0 {
 		key = i18n.MsgNotifyQuotaIncreased
