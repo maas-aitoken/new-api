@@ -91,12 +91,7 @@ func TestNotifyQuotaIncreaseSendsEmailAndChange(t *testing.T) {
 }
 
 func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
-	truncate(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionUsageAlert{}))
-	for _, table := range []string{"user_subscriptions", "subscription_usage_alerts"} {
-		require.NoError(t, model.DB.Exec("DELETE FROM "+table).Error)
-	}
-	t.Cleanup(func() { model.DB.Exec("DELETE FROM subscription_usage_alerts") })
+	db := useQuotaTierTestDB(t, "subscription_usage_notice")
 	setQuotaIncreaseNotifyEnv(t, "https://cloud.example.com/notify", "")
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeCNY
 	operation_setting.SetQuotaTierEnabled(true)
@@ -109,8 +104,8 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 		total, used int64
 	}{{41, 205_479_452, 189_041_096}, {42, 205_479_452, 102_739_726}} {
 		name := fmt.Sprintf("usage-user-%d", seed.id)
-		require.NoError(t, model.DB.Create(&model.User{Id: seed.id, Username: name, Email: name + "@example.com", AffCode: name, Status: common.UserStatusEnabled}).Error)
-		require.NoError(t, model.DB.Create(&model.UserSubscription{UserId: seed.id, PlanId: 1, AmountTotal: seed.total, AmountUsed: seed.used,
+		require.NoError(t, db.Create(&model.User{Id: seed.id, Username: name, Email: name + "@example.com", AffCode: name, Status: common.UserStatusEnabled}).Error)
+		require.NoError(t, db.Create(&model.UserSubscription{UserId: seed.id, PlanId: 1, AmountTotal: seed.total, AmountUsed: seed.used,
 			Status: "active", StartTime: now - 3600, EndTime: now + 86400, Source: model.SubscriptionSourceQuotaTier}).Error)
 	}
 	var notices []quotaIncreaseNotice
@@ -126,9 +121,10 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 		})}
 	}
 
-	// A refused notice is sent again on the next run, and then no more.
+	// A refused notice is sent again on the next run, and then no more; the console notice waits for it.
 	_, err := NotifySubscriptionUsage(context.Background())
 	require.ErrorContains(t, err, "HTTP 500")
+	assert.Empty(t, consoleQuotaNotices(t, 41))
 	status = http.StatusOK
 	for range 2 {
 		_, err = NotifySubscriptionUsage(context.Background())
@@ -137,26 +133,56 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 	want := quotaIncreaseNotice{Email: "usage-user-41@example.com",
 		Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2760，总额度 ¥3000，剩余 ¥240。(超出后将自动升级额度并通知TL)"}
 	assert.Equal(t, []quotaIncreaseNotice{want, want}, notices)
+	assert.Equal(t, []string{`subscription.quota_usage_alert {"amount":205479452,"percent":80,"used":189041096}`}, consoleQuotaNotices(t, 41))
+	assert.Empty(t, consoleQuotaNotices(t, 42))
+
+	// Without the cloud platform the console still tells user 42, once, past 80% (¥2700).
+	common.QuotaIncreaseNotifyUrl = ""
+	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", 42).Update("amount_used", 184_931_507).Error)
+	for range 2 {
+		_, err = NotifySubscriptionUsage(context.Background())
+		require.NoError(t, err)
+	}
+	assert.Len(t, notices, 2, "nothing more goes to the cloud platform")
+	assert.Equal(t, []string{`subscription.quota_usage_alert {"amount":205479452,"percent":80,"used":184931507}`}, consoleQuotaNotices(t, 42))
 }
 
 // useQuotaTierTestDB swaps in a database with more than one connection: subscription billing
-// takes row locks and reads the DB time inside its transactions.
+// takes row locks and reads the DB time inside its transactions. It is the log database too, for
+// the console notices in the audit log.
 func useQuotaTierTestDB(t *testing.T, name string) *gorm.DB {
 	t.Helper()
-	previousDB := model.DB
+	previousDB, previousLogDB := model.DB, model.LOG_DB
 	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(4)
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{},
-		&model.SubscriptionPreConsumeRecord{}, &model.SubscriptionUsageAlert{}))
-	model.DB = db
+		&model.SubscriptionPreConsumeRecord{}, &model.SubscriptionUsageAlert{}, &model.AuditLog{}))
+	model.DB, model.LOG_DB = db, db
 	t.Cleanup(func() {
-		model.DB = previousDB
+		model.DB, model.LOG_DB = previousDB, previousLogDB
 		_ = sqlDB.Close()
 	})
 	return db
+}
+
+// consoleQuotaNotices lists the system quota notices of userId as the user's own audit view
+// returns them to the console bell, newest first: "action params".
+func consoleQuotaNotices(t *testing.T, userId int) []string {
+	t.Helper()
+	logs, _, err := model.GetAuditLogs(model.AuditLogFilter{SelfView: true, UserId: userId, Category: model.AuditCategoryOperation},
+		0, 100, common.RoleCommonUser)
+	require.NoError(t, err)
+	notices := make([]string, 0, len(logs))
+	for _, log := range logs {
+		require.NotNil(t, log.Other.Op)
+		params, err := common.Marshal(log.Other.Op.Params)
+		require.NoError(t, err)
+		notices = append(notices, log.Action+" "+string(params))
+	}
+	return notices
 }
 
 // The relay info keeps the applied preference because the consume log records it.
@@ -331,6 +357,13 @@ func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 		autoRaised("wangwu@example.com", "王五"),
 		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2500，总额度 ¥3000，剩余 ¥500。(超出后将自动升级额度并通知TL)"},
 	}, notices)
+	// Each user's console lists their own notice once.
+	raisedNotice := func(used int) []string {
+		return []string{fmt.Sprintf(`subscription.quota_auto_increase {"amount":410958904,"plan":"v2","previous_amount":205479452,"used":%d}`, used)}
+	}
+	assert.Equal(t, raisedNotice(212_328_767), consoleQuotaNotices(t, 51))
+	assert.Equal(t, raisedNotice(212_328_767), consoleQuotaNotices(t, 53))
+	assert.Equal(t, []string{`subscription.quota_usage_alert {"amount":205479452,"percent":80,"used":171232878}`}, consoleQuotaNotices(t, 52))
 }
 
 func TestNotifyQuotaIncreaseFailures(t *testing.T) {

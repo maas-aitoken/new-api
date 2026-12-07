@@ -114,9 +114,9 @@ func (resourcePoolAlertHandler) Run(ctx context.Context, task *model.SystemTask,
 	finishSystemTaskHandler(task, runnerID, status, result, err)
 }
 
-// subscriptionUsageAlertHandler sends the usage notices (those need QUOTA_INCREASE_NOTIFY_URL).
-// Charges raise used-up tiers right away; it first raises any they missed, so a usage notice
-// reads the raised quota.
+// subscriptionUsageAlertHandler sends the usage notices: on the console, and through the cloud
+// platform when QUOTA_INCREASE_NOTIFY_URL is set. Charges raise used-up tiers right away; it first
+// raises any they missed, so a usage notice reads the raised quota.
 type subscriptionUsageAlertHandler struct{}
 
 func (subscriptionUsageAlertHandler) Type() string { return model.SystemTaskTypeSubscriptionUsage }
@@ -132,7 +132,7 @@ func (subscriptionUsageAlertHandler) NewPayload() any { return nil }
 func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	raised, err := service.RaiseUsedUpQuotaTiers(ctx)
 	result := map[string]any{"increase": raised}
-	if common.QuotaIncreaseNotifyUrl != "" && ctx.Err() == nil {
+	if ctx.Err() == nil {
 		alerts, alertErr := service.NotifySubscriptionUsage(ctx)
 		result["usage_alert"] = alerts
 		err = errors.Join(err, alertErr)

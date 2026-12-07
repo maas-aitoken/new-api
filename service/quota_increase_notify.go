@@ -101,20 +101,22 @@ func raiseUsedUpQuotaTier(ctx context.Context, userId int) (bool, error) {
 		return false, err
 	}
 	common.SysLog(common.LogText("quota of user %d raised automatically from %d to %d (used %d)", userId, raise.PreviousTotal, raise.Plan.TotalAmount, raise.AmountUsed))
-	if common.QuotaIncreaseNotifyUrl == "" {
-		return true, nil
-	}
 	user, err := model.GetUserById(userId, false)
 	if err == nil {
-		params := map[string]any{
-			"Name": quotaNoticeName(user), "Email": user.Email, "Used": quotaAmountText(raise.AmountUsed),
-			"From": quotaTierText(raise.PreviousTotal), "To": quotaTierText(raise.Plan.TotalAmount),
-		}
-		err = postQuotaNotice(ctx, quotaIncreaseNotice{
-			Email:         user.Email,
-			Message:       i18n.Translate("", i18n.MsgNotifyQuotaAutoIncreased, params),
-			LeaderMessage: i18n.Translate("", i18n.MsgNotifyQuotaAutoLeader, params),
+		recordQuotaConsoleNotice(user, model.AuditActionQuotaAutoIncrease, "Subscription quota raised automatically, plan: "+raise.Plan.Title, model.AuditFields{
+			"plan": raise.Plan.Title, "amount": raise.Plan.TotalAmount, "previous_amount": raise.PreviousTotal, "used": raise.AmountUsed,
 		})
+		if common.QuotaIncreaseNotifyUrl != "" {
+			params := map[string]any{
+				"Name": quotaNoticeName(user), "Email": user.Email, "Used": quotaAmountText(raise.AmountUsed),
+				"From": quotaTierText(raise.PreviousTotal), "To": quotaTierText(raise.Plan.TotalAmount),
+			}
+			err = postQuotaNotice(ctx, quotaIncreaseNotice{
+				Email:         user.Email,
+				Message:       i18n.Translate("", i18n.MsgNotifyQuotaAutoIncreased, params),
+				LeaderMessage: i18n.Translate("", i18n.MsgNotifyQuotaAutoLeader, params),
+			})
+		}
 	}
 	if err != nil {
 		common.SysError(common.LogText("failed to send quota increase notice of user %d: %s", userId, err.Error()))
@@ -122,7 +124,9 @@ func raiseUsedUpQuotaTier(ctx context.Context, userId int) (bool, error) {
 	return true, nil
 }
 
-// NotifySubscriptionUsage sends each due usage notice once; a failed one is retried next run.
+// NotifySubscriptionUsage tells each due user once on the console and, with QUOTA_INCREASE_NOTIFY_URL
+// set, through the cloud platform. A refused cloud notice is retried next run; the console one waits
+// for it so neither repeats.
 func NotifySubscriptionUsage(ctx context.Context) (map[string]any, error) {
 	subs, err := model.DueSubscriptionUsageAlerts(SubscriptionUsageAlertPercent)
 	if err != nil {
@@ -133,23 +137,28 @@ func NotifySubscriptionUsage(ctx context.Context) (map[string]any, error) {
 	for i := range subs {
 		sub := &subs[i]
 		user, err := model.GetUserById(sub.UserId, false)
-		if err != nil || user.Email == "" {
+		if err != nil {
 			continue
 		}
-		message := i18n.Translate("", i18n.MsgNotifyQuotaUsageAlert, map[string]any{
-			"Percent": SubscriptionUsageAlertPercent, "Used": quotaAmountText(sub.AmountUsed),
-			"Total": quotaAmountText(sub.AmountTotal), "Remaining": quotaAmountText(max(sub.AmountTotal-sub.AmountUsed, 0)),
-		})
-		if err := postQuotaNotice(ctx, quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
-			failed++
-			if firstErr == nil {
-				firstErr = fmt.Errorf("user %d: %w", sub.UserId, err)
+		if common.QuotaIncreaseNotifyUrl != "" && user.Email != "" {
+			message := i18n.Translate("", i18n.MsgNotifyQuotaUsageAlert, map[string]any{
+				"Percent": SubscriptionUsageAlertPercent, "Used": quotaAmountText(sub.AmountUsed),
+				"Total": quotaAmountText(sub.AmountTotal), "Remaining": quotaAmountText(max(sub.AmountTotal-sub.AmountUsed, 0)),
+			})
+			if err := postQuotaNotice(ctx, quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
+				failed++
+				if firstErr == nil {
+					firstErr = fmt.Errorf("user %d: %w", sub.UserId, err)
+				}
+				continue
 			}
-			continue
 		}
 		if err := model.RecordSubscriptionUsageAlert(sub); err != nil {
 			return map[string]any{"sent": sent, "failed": failed}, err
 		}
+		recordQuotaConsoleNotice(user, model.AuditActionQuotaUsageAlert, fmt.Sprintf("Subscription quota usage passed %d%%", SubscriptionUsageAlertPercent), model.AuditFields{
+			"percent": SubscriptionUsageAlertPercent, "used": sub.AmountUsed, "amount": sub.AmountTotal,
+		})
 		sent++
 	}
 	result := map[string]any{"due": len(subs), "sent": sent, "failed": failed}
@@ -157,6 +166,16 @@ func NotifySubscriptionUsage(ctx context.Context) (map[string]any, error) {
 		return result, fmt.Errorf("%d usage notices failed, first: %w", failed, firstErr)
 	}
 	return result, nil
+}
+
+// recordQuotaConsoleNotice adds a quota notice to the user's audit log for the console bell (the TL
+// hears only through the cloud platform); ActorRole is the user's role so their self view lists it.
+func recordQuotaConsoleNotice(user *model.User, action string, content string, params model.AuditFields) {
+	model.RecordAuditLog(nil, model.AuditLog{
+		UserId: user.Id, Username: user.Username, ActorRole: user.Role, Category: model.AuditCategoryOperation,
+		AuthMethod: "system", Action: action, Content: content, Status: http.StatusOK, Success: true,
+		Other: model.AuditOther{Op: &model.AuditOperation{Action: action, Params: params}},
+	})
 }
 
 func postQuotaNotice(ctx context.Context, notice quotaIncreaseNotice) error {
