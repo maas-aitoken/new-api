@@ -305,6 +305,20 @@ func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
 }
 
+// ClientReceivedStreamBody 判断客户端是否已真正收到除心跳外的响应正文。
+// ResponseHold 压住首包或拒答前缀期间底层 ResponseWriter.Size() 为 0，此时返回 false，
+// 允许外层丢弃内存缓冲后干净地换渠道或换模型重试。
+func ClientReceivedStreamBody(c *gin.Context) bool {
+	if c == nil || c.Writer == nil {
+		return false
+	}
+	bodyBytes := int64(c.Writer.Size())
+	if heartbeatBytes, ok := common.GetContextKeyType[*atomic.Int64](c, constant.ContextKeyStreamHeartbeatBytes); ok {
+		bodyBytes -= heartbeatBytes.Load()
+	}
+	return bodyBytes > 0
+}
+
 // StreamErrorData ends a stream whose response has already started with an
 // error event in the client's protocol, and records the failure on the
 // response stream status.
@@ -319,6 +333,7 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 	if common.GetContextKeyBool(c, constant.ContextKeyResponseStreamFailureWritten) {
 		return
 	}
+	common.SetContextKey(c, constant.ContextKeyResponseStreamFailureWritten, true)
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})

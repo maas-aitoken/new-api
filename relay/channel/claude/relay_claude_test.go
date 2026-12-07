@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -73,10 +74,15 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
 	start := `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","usage":{"input_tokens":1000,"output_tokens":1}}}`
 	thinking := `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hello"}}`
+	refusalPrefix := `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I'm sorry, I cannot"}}`
 	overloaded := `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`
+	previousOpenings := operation_setting.UpstreamRefusalOpeningTexts
+	operation_setting.UpstreamRefusalOpeningTexts = []string{"i'm sorry"}
+	t.Cleanup(func() { operation_setting.UpstreamRefusalOpeningTexts = previousOpenings })
 	for _, tc := range []struct {
 		name       string
 		format     types.RelayFormat
+		hold       bool
 		events     []string
 		wantErr    bool
 		wantRetry  bool
@@ -86,6 +92,9 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 	}{
 		{name: "error before any event may retry", format: types.RelayFormatClaude, events: []string{overloaded}, wantErr: true, wantRetry: true},
 		{name: "error after message_start ends the stream unbilled", format: types.RelayFormatClaude, events: []string{start, overloaded}, wantErr: true},
+		{name: "held message_start before error stays retryable", format: types.RelayFormatClaude, hold: true, events: []string{start, overloaded}, wantErr: true, wantRetry: true},
+		{name: "held refusal prefix before error stays retryable", format: types.RelayFormatClaude, hold: true, events: []string{start, refusalPrefix, overloaded}, wantErr: true, wantRetry: true},
+		{name: "held responses message_start before error stays retryable", format: types.RelayFormatOpenAIResponses, hold: true, events: []string{start, overloaded}, wantErr: true, wantRetry: true},
 		{name: "error after output reaches the client and bills it", format: types.RelayFormatClaude, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: error\n", `"type":"overloaded_error"`}},
 		{name: "converted chat stream gets the error and bills the output", format: types.RelayFormatOpenAI, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{`"error":`, `"overloaded_error"`, "data: [DONE]"}},
 		{name: "converted responses stream bills the output before response.failed", format: types.RelayFormatOpenAIResponses, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: response.failed\n"}},
@@ -97,6 +106,11 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			info := &relaycommon.RelayInfo{RelayFormat: tc.format, IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-8"}}
 			info.SetEstimatePromptTokens(1200)
+			var hold *helper.ResponseHold
+			if tc.hold {
+				hold = helper.InstallResponseHold(c, info)
+				hold.Begin()
+			}
 			var body strings.Builder
 			for _, event := range tc.events {
 				body.WriteString("data: " + event + "\n\n")
@@ -108,15 +122,22 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 				handler = ClaudeResponsesStreamHandler
 			}
 			usage, apiErr := handler(c, resp, info)
+			if hold != nil {
+				apiErr = hold.Finish(c, apiErr)
+			}
 
 			if tc.wantErr {
 				require.NotNil(t, apiErr)
 				assert.Nil(t, usage, "a failure without output is refunded")
 				assert.Equal(t, tc.wantRetry, !types.IsSkipRetryError(apiErr))
 				assert.NotContains(t, recorder.Body.String(), "Overloaded", "the relay sends the error once")
+				if tc.hold {
+					assert.Empty(t, recorder.Body.String(), "held events must be discarded before retry")
+				}
 				return
 			}
 			require.Nil(t, apiErr)
+			require.NotNil(t, info.SettledStreamError, "settled mid-stream failure must retain its structured error for relay telemetry and circuit breaker")
 			for _, want := range tc.wantBody {
 				assert.Contains(t, recorder.Body.String(), want)
 			}

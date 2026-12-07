@@ -122,7 +122,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// hooks receive the request once the client has the whole response and
 	// the request has settled.
 	defer func() {
-		requestplugin.Report(c, relayFormat, relayInfo, ingressRecord, newAPIError)
+		reportErr := newAPIError
+		if reportErr == nil && relayInfo != nil {
+			reportErr = relayInfo.SettledStreamError
+		}
+		requestplugin.Report(c, relayFormat, relayInfo, ingressRecord, reportErr)
 	}()
 
 	defer func() {
@@ -155,7 +159,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 	defer func() {
-		service.FinishAutoRouteRelay(c, newAPIError)
+		finalErr := newAPIError
+		if finalErr == nil && relayInfo != nil {
+			finalErr = relayInfo.SettledStreamError
+		}
+		service.FinishAutoRouteRelay(c, finalErr)
 	}()
 
 	// Ingress takes the request plugin plan and may patch the stored body
@@ -304,6 +312,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		relayInfo.StreamStatus = nil
+		relayInfo.SettledStreamError = nil
 		common.SetContextKey(c, constant.ContextKeyResponseStreamFailureWritten, false)
 		relayInfo.PerformanceBusinessRejection = false
 		// 拒答原因按尝试记：上一次被改判的拒答不能带进这次成功的消费日志。
@@ -442,9 +451,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			// 被改判的尝试已经照常结算；下一次尝试新开计费会话，最终失败时也不会退掉这次的费用。
 			service.CloseSettledAttemptBilling(relayInfo)
 		}
+		settledStreamErr := relayInfo.SettledStreamError
+		attemptOutcomeErr := newAPIError
+		if attemptOutcomeErr == nil {
+			attemptOutcomeErr = settledStreamErr
+		}
 		attemptStatus := http.StatusOK
-		if newAPIError != nil {
-			attemptStatus = newAPIError.StatusCode
+		if attemptOutcomeErr != nil {
+			attemptStatus = attemptOutcomeErr.StatusCode
 		}
 		streamStarted := common.GetContextKeyBool(c, constant.ContextKeySchedulerStreamStarted)
 		if !streamStarted {
@@ -452,8 +466,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		if otelRuntime != nil {
 			var attemptErr error
-			if newAPIError != nil {
-				attemptErr = newAPIError
+			if attemptOutcomeErr != nil {
+				attemptErr = attemptOutcomeErr
 			}
 			var streamStatus *relaycommon.StreamStatus
 			if streamStarted {
@@ -469,11 +483,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		// 这里只用上游实际报的用量：没报输入时保留开始时的估算，
 		// 失败且没有任何用量时撤回估算（见 channel_capacity.Finish）。
-		channelcapacity.Finish(capacityLease, newAPIError == nil,
+		channelcapacity.Finish(capacityLease, attemptOutcomeErr == nil,
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerInputTokens),
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
-		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, newAPIError))
+		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, attemptOutcomeErr))
 		if autoModel != "" {
 			ttftMs := int64(-1)
 			if measuredTtft, ok := attempt.TTFTMs(); ok {
@@ -488,6 +502,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			if settledStreamErr != nil {
+				settledStreamErr = service.NormalizeViolationFeeError(settledStreamErr)
+				service.RecordAutoRouteAttemptOutcome(c, settledStreamErr)
+				relayInfo.LastError = settledStreamErr
+				decision := service.PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
+				service.RecordPolicyFailure(c, channel.Id, settledStreamErr, decision)
+				processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), settledStreamErr, relayInfo)
+				return
+			}
 			service.RecordAutoRouteAttemptOutcome(c, nil)
 			if relayInfo.RetryIndex > 0 {
 				service.RememberAutoRetrySuccess(c)
