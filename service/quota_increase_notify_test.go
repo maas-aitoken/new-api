@@ -195,6 +195,55 @@ func TestQuotaTierBillsSubscriptionWhateverThePreference(t *testing.T) {
 	}
 }
 
+// Under quota tiers a trusted key holds 1 unit of the subscription instead of the estimate;
+// limited keys and tiers off still reserve the full estimate.
+func TestQuotaTierSkipsSubscriptionPreConsumeForTrustedKeys(t *testing.T) {
+	db := useQuotaTierTestDB(t, "quota_tier_trusted_subscription")
+	t.Cleanup(func() { operation_setting.SetQuotaTierEnabled(false) })
+	require.NoError(t, db.Create(&model.User{Id: 71, Username: "agent-user", AffCode: "agent-user", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.SubscriptionPlan{Id: 1, Title: "V1", Enabled: true, TotalAmount: 100000,
+		DurationUnit: model.SubscriptionDurationYear, DurationValue: 100}).Error)
+	now := time.Now().Unix()
+	sub := &model.UserSubscription{UserId: 71, PlanId: 1, AmountTotal: 100000, Status: "active", StartTime: now - 3600, EndTime: now + 86400, Source: "admin"}
+	require.NoError(t, db.Create(sub).Error)
+	used := func() int64 {
+		var row model.UserSubscription
+		require.NoError(t, db.First(&row, sub.Id).Error)
+		return row.AmountUsed
+	}
+	open := func(requestId string, unlimited bool, estimate int) (*BillingSession, *relaycommon.RelayInfo) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{UserId: 71, RequestId: requestId, IsPlayground: true, TokenUnlimited: unlimited, OriginModelName: "m"}
+		session, apiErr := NewBillingSession(ctx, info, estimate)
+		require.Nil(t, apiErr)
+		info.Billing = session
+		return session, info
+	}
+
+	operation_setting.SetQuotaTierEnabled(true)
+	session, info := open("trusted", true, 9000)
+	assert.True(t, session.trusted)
+	assert.EqualValues(t, 1, used(), "only a 1-unit hold while the request runs")
+	assert.Equal(t, 1, info.FinalPreConsumedQuota)
+	require.NoError(t, session.Reserve(20000), "a later reserve, like a tiered group refresh, adds nothing")
+	assert.EqualValues(t, 1, used())
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	require.NoError(t, SettleBilling(ctx, info, 300))
+	assert.EqualValues(t, 300, used(), "settled to the actual charge")
+
+	failed, _ := open("trusted-failed", true, 9000)
+	failed.Refund(ctx)
+	require.Eventually(t, func() bool { return used() == 300 }, 5*time.Second, 20*time.Millisecond, "a failed request gives its hold back")
+
+	open("limited-key", false, 9000)
+	assert.EqualValues(t, 9300, used(), "a key below the trust amount still reserves the estimate")
+
+	operation_setting.SetQuotaTierEnabled(false)
+	open("tiers-off", true, 9000)
+	assert.EqualValues(t, 18300, used(), "with tiers off a subscription is refused when used up, so it reserves the estimate")
+}
+
 func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 	db := useQuotaTierTestDB(t, "raise_used_up_quota_tiers")
 	var err error

@@ -226,6 +226,11 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	if s.shouldTrust(c) {
 		s.trusted = true
 		effectiveQuota = 0
+		// 订阅需要一条预扣记录来选定并锁住订阅，令牌和订阅都只占 1 单位，结算时多退少补
+		if sub, ok := s.funding.(*SubscriptionFunding); ok {
+			sub.amount = 1
+			effectiveQuota = 1
+		}
 		logger.LogInfo(c, common.LogText("user %d has enough quota, trusted without pre-consume (funding=%s)", s.relayInfo.UserId, s.funding.Source()))
 	} else if effectiveQuota > 0 {
 		logger.LogInfo(c, common.LogText("user %d needs pre-consume %s (funding=%s)", s.relayInfo.UserId, logger.FormatQuota(effectiveQuota), s.funding.Source()))
@@ -368,11 +373,9 @@ func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	case BillingSourceWallet:
 		return float64(s.relayInfo.UserQuota) > trustQuota
 	case BillingSourceSubscription:
-		// 订阅不能启用信任旁路。原因：
-		// 1. PreConsumeUserSubscription 要求 amount>0 来创建预扣记录并锁定订阅
-		// 2. SubscriptionFunding.PreConsume 忽略参数，始终用 s.amount 预扣
-		// 3. 若信任旁路将 effectiveQuota 设为 0，会导致 preConsumedQuota 与实际订阅预扣不一致
-		return false
+		// 额度档位下订阅不会因额度不足拒绝请求，预扣只会让已用额度被进行中请求的预估推高，所以和钱包一样信任；
+		// 关闭时订阅用完会拒绝请求，必须预扣全额
+		return operation_setting.IsQuotaTierEnabled()
 	default:
 		return false
 	}
