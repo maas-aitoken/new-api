@@ -95,10 +95,10 @@ notify.quota_low_email: "{{.Prompt}}，当前剩余额度为 {{.Quota}}，为了
 # Quota increase notices sent to the cloud platform
 notify.quota_increased: "【Maas平台用户提额通知】{{.Name}}申请提额，额度已由 {{.From}} 提升至 {{.To}}"
 notify.quota_increased_first: "【Maas平台用户提额通知】{{.Name}}申请提额，额度已提升至 {{.To}}"
-notify.quota_auto_increased: "【Maas平台额度自动提升通知】您已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}，使用不受影响"
-notify.quota_auto_increased_leader: "【Maas平台额度自动提升通知】您的团队成员 {{.Name}}（{{.Email}}）已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}，使用不受影响"
+notify.quota_auto_increased: "【Maas平台额度自动提升通知】您已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}。(使用不受影响)"
+notify.quota_auto_increased_leader: "【Maas平台额度自动提升通知】您的团队成员 {{.Name}}（{{.Email}}）已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}。(使用不受影响)"
 notify.quota_unlimited: "不限"
-notify.quota_usage_alert: "【Maas平台额度使用提醒】您当前额度已使用超过{{.Percent}}%：已使用 {{.Used}}，总额度 {{.Total}}，剩余 {{.Remaining}}。超出额度后仍可正常使用"
+notify.quota_usage_alert: "【Maas平台额度使用提醒】您当前额度已使用超过{{.Percent}}%：已使用 {{.Used}}，总额度 {{.Total}}，剩余 {{.Remaining}}。(超出后将自动升级额度并通知TL)"
 
 # Resource pool water level notices sent to the WeCom group bot
 resource_pool.alert_header: "【资源池水位告警】{{.Site}} {{.Time}}"

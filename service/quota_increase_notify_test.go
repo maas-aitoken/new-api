@@ -135,7 +135,7 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 		require.NoError(t, err)
 	}
 	want := quotaIncreaseNotice{Email: "usage-user-41@example.com",
-		Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2760，总额度 ¥3000，剩余 ¥240。超出额度后仍可正常使用"}
+		Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2760，总额度 ¥3000，剩余 ¥240。(超出后将自动升级额度并通知TL)"}
 	assert.Equal(t, []quotaIncreaseNotice{want, want}, notices)
 }
 
@@ -313,8 +313,8 @@ func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 	// An automatic raise is told to the user and to the TL.
 	autoRaised := func(email, name string) quotaIncreaseNotice {
 		return quotaIncreaseNotice{Email: email,
-			Message:       "【Maas平台额度自动提升通知】您已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000，使用不受影响",
-			LeaderMessage: "【Maas平台额度自动提升通知】您的团队成员 " + name + "（" + email + "）已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000，使用不受影响"}
+			Message:       "【Maas平台额度自动提升通知】您已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000。(使用不受影响)",
+			LeaderMessage: "【Maas平台额度自动提升通知】您的团队成员 " + name + "（" + email + "）已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000。(使用不受影响)"}
 	}
 	require.Equal(t, []quotaIncreaseNotice{autoRaised("zhangsan@example.com", "张三")}, notices)
 
@@ -329,7 +329,7 @@ func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 	assert.Equal(t, []quotaIncreaseNotice{
 		autoRaised("zhangsan@example.com", "张三"),
 		autoRaised("wangwu@example.com", "王五"),
-		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2500，总额度 ¥3000，剩余 ¥500。超出额度后仍可正常使用"},
+		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2500，总额度 ¥3000，剩余 ¥500。(超出后将自动升级额度并通知TL)"},
 	}, notices)
 }
 
