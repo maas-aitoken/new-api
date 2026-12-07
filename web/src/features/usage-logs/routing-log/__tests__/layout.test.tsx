@@ -18,11 +18,23 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
+import type { ReactNode } from 'react'
 import { expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
 import { RoutingLogs } from '..'
+
+// The request ID cell links to the usage logs; the page is rendered here
+// without a router.
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  Link: (props: { className?: string; children: ReactNode }) => (
+    <a href='/usage-logs/common' className={props.className}>
+      {props.children}
+    </a>
+  ),
+}))
 
 test('rows past the visible height scroll inside the page instead of being clipped', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({
