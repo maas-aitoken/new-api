@@ -294,6 +294,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 	recordQuotaUsageObservability(ctx, relayInfo, usage.InputTokens, usage.OutputTokens, totalTokens, quota)
+	ChargeTokenTPM(ctx, relayInfo.TokenId, totalTokens)
 
 	logModel := modelName
 	logContent = append(logContent, extraContent...)
@@ -449,6 +450,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 	recordQuotaUsageObservability(ctx, relayInfo, usage.PromptTokens, usage.CompletionTokens, totalTokens, quota)
+	ChargeTokenTPM(ctx, relayInfo.TokenId, totalTokens)
 
 	logModel := billingModelName
 	logContent = append(logContent, extraContent...)

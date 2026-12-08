@@ -606,6 +606,66 @@ func TestUpdateTokenMasksKeyInResponse(t *testing.T) {
 	}
 }
 
+// user_rpm is the ceiling a key's owner sets for themselves, independent of the
+// admin-only rpm column. Three things have to hold: a client that does not know
+// the field cannot clear it (hence the pointer in tokenRequest), the owner can
+// set it back to 0 (hence the single-column write, since Update()'s Select list
+// skips zero values), and -1 stays an administrator's privilege.
+func TestUpdateTokenAppliesTheOwnersOwnRateLimit(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "self-limited-token", "selfrpm1234token567")
+
+	updateBody := func(extra map[string]any) map[string]any {
+		body := map[string]any{
+			"id":                   token.Id,
+			"name":                 "self-limited-token",
+			"expired_time":         -1,
+			"unlimited_quota":      true,
+			"model_limits_enabled": false,
+			"model_limits":         "",
+			"group":                "default",
+			"cross_group_retry":    false,
+		}
+		maps.Copy(body, extra)
+		return body
+	}
+	update := func(extra map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", updateBody(extra), 1)
+		UpdateToken(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	stored := func() (int, int) {
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		return row.UserRPM, row.UserTPM
+	}
+	assertStored := func(wantRPM, wantTPM int, msg string) {
+		t.Helper()
+		gotRPM, gotTPM := stored()
+		assert.Equal(t, wantRPM, gotRPM, "user_rpm: "+msg)
+		assert.Equal(t, wantTPM, gotTPM, "user_tpm: "+msg)
+	}
+
+	require.True(t, update(map[string]any{"user_rpm": 30, "user_tpm": 50000}).Success)
+	assertStored(30, 50000, "both ceilings are stored")
+
+	require.True(t, update(nil).Success)
+	assertStored(30, 50000, "a request without the fields must keep both ceilings")
+
+	require.True(t, update(map[string]any{"user_tpm": 0}).Success)
+	assertStored(30, 0, "an explicit 0 clears only the field it names")
+
+	require.True(t, update(map[string]any{"user_rpm": 0}).Success)
+	assertStored(0, 0, "an explicit 0 must clear the ceiling")
+
+	require.True(t, update(map[string]any{"user_rpm": 45, "user_tpm": 8000}).Success)
+	for _, field := range []string{"user_rpm", "user_tpm"} {
+		rejected := update(map[string]any{field: -1})
+		assert.False(t, rejected.Success, "%s: -1 means unlimited and is the administrator's to set", field)
+	}
+	assertStored(45, 8000, "a refused request must not touch either stored ceiling")
+}
+
 func TestGetTokenKeyRequiresOwnershipAndReturnsFullKey(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	token := seedToken(t, db, 1, "owned-token", "owner1234token5678")

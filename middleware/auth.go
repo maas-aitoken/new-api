@@ -710,6 +710,8 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
 	common.SetContextKey(c, constant.ContextKeyTokenScene, common.NormalizeTokenScene(string(token.Scene)))
 	common.SetContextKey(c, constant.ContextKeyTokenRPM, token.RPM)
+	common.SetContextKey(c, constant.ContextKeyTokenUserRPM, token.UserRPM)
+	common.SetContextKey(c, constant.ContextKeyTokenUserTPM, token.UserTPM)
 	routingMode := common.NormalizeTokenRoutingMode(string(token.RoutingMode))
 	if token.Scene == common.TokenSceneBusiness || routingMode == "" {
 		routingMode = common.TokenRoutingModeFixed
