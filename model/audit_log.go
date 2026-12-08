@@ -20,7 +20,9 @@ const (
 	AuditCategoryOperation   = "operation"
 	AuditCategoryAccessToken = "access_token"
 
-	AuditActionQuotaIncrease = "subscription.quota_increase"
+	AuditActionQuotaIncrease     = "subscription.quota_increase"
+	AuditActionQuotaAutoIncrease = "subscription.quota_auto_increase"
+	AuditActionQuotaUsageAlert   = "subscription.quota_usage_alert"
 )
 
 // AuditLog is retained independently of usage logs and their cleanup/TTL policy.
