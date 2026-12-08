@@ -92,8 +92,8 @@ notify.quota_low_gotify: "{{.Prompt}}. Your remaining quota is {{.Quota}}. Pleas
 notify.quota_low_email: "{{.Prompt}}. Your remaining quota is {{.Quota}}. Top up soon to keep using the service.<br/>Top-up link: <a href='{{.Link}}'>{{.Link}}</a>"
 
 # Quota increase notices sent to the cloud platform
-notify.quota_increased: "[Maas quota increase notice] {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised from {{.From}} to {{.To}} (in effect, no action needed)"
-notify.quota_increased_first: "[Maas quota increase notice] {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised to {{.To}} (in effect, no action needed)"
+notify.quota_increased: "[Maas quota increase notice] Your team member {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised from {{.From}} to {{.To}} (in effect, no action needed)"
+notify.quota_increased_first: "[Maas quota increase notice] Your team member {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised to {{.To}} (in effect, no action needed)"
 notify.quota_auto_increased: "[Maas automatic quota increase notice] You have used {{.Used}} this month, using up your quota of {{.From}}. Your quota has been raised to {{.To}} automatically (usage is not affected)"
 notify.quota_auto_increased_leader: "[Maas automatic quota increase notice] Your team member {{.Name}} ({{.Email}}) has used {{.Used}} this month, using up the quota of {{.From}}. The quota has been raised to {{.To}} automatically (usage is not affected)"
 notify.quota_unlimited: "Unlimited"
