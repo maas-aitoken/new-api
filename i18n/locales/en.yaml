@@ -92,12 +92,12 @@ notify.quota_low_gotify: "{{.Prompt}}. Your remaining quota is {{.Quota}}. Pleas
 notify.quota_low_email: "{{.Prompt}}. Your remaining quota is {{.Quota}}. Top up soon to keep using the service.<br/>Top-up link: <a href='{{.Link}}'>{{.Link}}</a>"
 
 # Quota increase notices sent to the cloud platform
-notify.quota_increased: "[Maas quota increase notice] {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised from {{.From}} to {{.To}}"
-notify.quota_increased_first: "[Maas quota increase notice] {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised to {{.To}}"
-notify.quota_auto_increased: "[Maas automatic quota increase notice] You have used {{.Used}}, using up your quota of {{.From}}. Your quota has been raised to {{.To}} automatically. (Usage is not affected)"
-notify.quota_auto_increased_leader: "[Maas automatic quota increase notice] Your team member {{.Name}} ({{.Email}}) has used {{.Used}}, using up the quota of {{.From}}. The quota has been raised to {{.To}} automatically. (Usage is not affected)"
+notify.quota_increased: "[Maas quota increase notice] {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised from {{.From}} to {{.To}} (in effect, no action needed)"
+notify.quota_increased_first: "[Maas quota increase notice] {{.Name}} ({{.Email}}) requested a quota increase. The quota has been raised to {{.To}} (in effect, no action needed)"
+notify.quota_auto_increased: "[Maas automatic quota increase notice] You have used {{.Used}} this month, using up your quota of {{.From}}. Your quota has been raised to {{.To}} automatically (usage is not affected)"
+notify.quota_auto_increased_leader: "[Maas automatic quota increase notice] Your team member {{.Name}} ({{.Email}}) has used {{.Used}} this month, using up the quota of {{.From}}. The quota has been raised to {{.To}} automatically (usage is not affected)"
 notify.quota_unlimited: "Unlimited"
-notify.quota_usage_alert: "[Maas quota usage reminder] You have used more than {{.Percent}}% of your quota: {{.Used}} of {{.Total}} used, {{.Remaining}} left. (Once past the quota, it is raised automatically and your TL is notified)"
+notify.quota_usage_alert: "[Maas quota usage reminder] You have used more than {{.Percent}}% of your quota this month: {{.Used}} used of {{.Total}}, {{.Remaining}} left (past the quota, it is raised automatically and your TL is notified; usage is not affected)"
 
 # Resource pool water level notices sent to the WeCom group bot
 resource_pool.alert_header: "[Resource pool water level alert] {{.Site}} {{.Time}}"

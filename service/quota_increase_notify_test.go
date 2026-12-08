@@ -54,13 +54,13 @@ func TestNotifyQuotaIncreaseSendsEmailAndChange(t *testing.T) {
 		previous, total int64
 		message         string
 	}{
-		{"next tier", named, operation_setting.QuotaDisplayTypeUSD, 1_000_000, 1_250_000, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 ＄2 提升至 ＄2.5"},
-		{"first tier without display name", unnamed, operation_setting.QuotaDisplayTypeUSD, 0, 1_000_000, "【Maas平台用户提额通知】lisi（lisi@example.com）申请提额，额度已提升至 ＄2"},
-		{"unlimited", named, operation_setting.QuotaDisplayTypeUSD, 10_000_000, 0, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 ＄20 提升至 不限"},
+		{"next tier", named, operation_setting.QuotaDisplayTypeUSD, 1_000_000, 1_250_000, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 ＄2 提升至 ＄2.5（已生效，无需处理）"},
+		{"first tier without display name", unnamed, operation_setting.QuotaDisplayTypeUSD, 0, 1_000_000, "【Maas平台用户提额通知】lisi（lisi@example.com）申请提额，额度已提升至 ＄2（已生效，无需处理）"},
+		{"unlimited", named, operation_setting.QuotaDisplayTypeUSD, 10_000_000, 0, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 ＄20 提升至 不限（已生效，无需处理）"},
 		// ¥3000 / ¥6000 / ¥1000 tiers as stored at 7.3 CNY per USD.
-		{"tiers typed in CNY", named, operation_setting.QuotaDisplayTypeCNY, 205_479_452, 410_958_904, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 ¥3000 提升至 ¥6000"},
-		{"first tier in CNY", unnamed, operation_setting.QuotaDisplayTypeCNY, 0, 68_493_151, "【Maas平台用户提额通知】lisi（lisi@example.com）申请提额，额度已提升至 ¥1000"},
-		{"token display keeps zeros", named, operation_setting.QuotaDisplayTypeTokens, 1_000_000, 2_500_000, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 1000000 提升至 2500000"},
+		{"tiers typed in CNY", named, operation_setting.QuotaDisplayTypeCNY, 205_479_452, 410_958_904, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 ¥3000 提升至 ¥6000（已生效，无需处理）"},
+		{"first tier in CNY", unnamed, operation_setting.QuotaDisplayTypeCNY, 0, 68_493_151, "【Maas平台用户提额通知】lisi（lisi@example.com）申请提额，额度已提升至 ¥1000（已生效，无需处理）"},
+		{"token display keeps zeros", named, operation_setting.QuotaDisplayTypeTokens, 1_000_000, 2_500_000, "【Maas平台用户提额通知】张三（zhangsan@example.com）申请提额，额度已由 1000000 提升至 2500000（已生效，无需处理）"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			operation_setting.GetGeneralSetting().QuotaDisplayType = tc.display
@@ -131,7 +131,7 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 		require.NoError(t, err)
 	}
 	want := quotaIncreaseNotice{Email: "usage-user-41@example.com",
-		Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2760，总额度 ¥3000，剩余 ¥240。(超出后将自动升级额度并通知TL)"}
+		Message: "【Maas平台额度使用提醒】您本月额度已使用超过80%：已使用 ¥2760，本月额度 ¥3000，剩余 ¥240（超出后额度将自动提升并通知TL，使用不受影响）"}
 	assert.Equal(t, []quotaIncreaseNotice{want, want}, notices)
 	assert.Equal(t, []string{`subscription.quota_usage_alert {"amount":205479452,"percent":80,"used":189041096}`}, consoleQuotaNotices(t, 41))
 	assert.Empty(t, consoleQuotaNotices(t, 42))
@@ -339,8 +339,8 @@ func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 	// An automatic raise is told to the user and to the TL.
 	autoRaised := func(email, name string) quotaIncreaseNotice {
 		return quotaIncreaseNotice{Email: email,
-			Message:       "【Maas平台额度自动提升通知】您已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000。(使用不受影响)",
-			LeaderMessage: "【Maas平台额度自动提升通知】您的团队成员 " + name + "（" + email + "）已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000。(使用不受影响)"}
+			Message:       "【Maas平台额度自动提升通知】您本月已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000（使用不受影响）",
+			LeaderMessage: "【Maas平台额度自动提升通知】您的团队成员 " + name + "（" + email + "）本月已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000（使用不受影响）"}
 	}
 	require.Equal(t, []quotaIncreaseNotice{autoRaised("zhangsan@example.com", "张三")}, notices)
 
@@ -355,7 +355,7 @@ func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 	assert.Equal(t, []quotaIncreaseNotice{
 		autoRaised("zhangsan@example.com", "张三"),
 		autoRaised("wangwu@example.com", "王五"),
-		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2500，总额度 ¥3000，剩余 ¥500。(超出后将自动升级额度并通知TL)"},
+		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您本月额度已使用超过80%：已使用 ¥2500，本月额度 ¥3000，剩余 ¥500（超出后额度将自动提升并通知TL，使用不受影响）"},
 	}, notices)
 	// Each user's console lists their own notice once.
 	raisedNotice := func(used int) []string {
