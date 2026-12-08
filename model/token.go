@@ -52,7 +52,13 @@ type Token struct {
 	RoutingMode common.TokenRoutingMode `json:"routing_mode" gorm:"type:varchar(16);default:''"`
 	// RPM 为该令牌每分钟允许的请求数：0 继承平台级配置（TokenRequestRateLimitCount），
 	// -1 表示该令牌不限流，正数为该令牌自己的上限
-	RPM            int    `json:"rpm" gorm:"default:0"`
+	RPM int `json:"rpm" gorm:"default:0"`
+	// UserRPM 是 Key 所属用户自己设的每分钟请求上限：0 表示用户不额外限制，正数为上限。
+	// 实际生效值 = RPM / 平台默认 与 UserRPM 里正数取最小，取 min 在 middleware.TokenRateLimit。
+	UserRPM int `json:"user_rpm" gorm:"default:0"`
+	// UserTPM 是 Key 所属用户自己设的每分钟 token 上限（输入+输出），0 表示不限制。
+	// 事后记账：请求照常放行，结束后按实际 usage 扣，扣成负数后下一个请求才被拦
+	UserTPM        int    `json:"user_tpm" gorm:"default:0"`
 	ProjectMembers string `json:"-" gorm:"type:text"`
 	// 配置的模型渠道
 	ModelChannels string `json:"-" gorm:"type:text"`
@@ -135,6 +141,13 @@ func (token *Token) UpdateRateLimit() error {
 		common.SysLog("failed to invalidate token cache before rate limit update: " + cacheErr.Error())
 	}
 	return DB.Model(token).Select("rpm").Updates(token).Error
+}
+
+func (token *Token) UpdateUserRateLimit() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog("failed to invalidate token cache before user rate limit update: " + cacheErr.Error())
+	}
+	return DB.Model(token).Select("user_rpm", "user_tpm").Updates(token).Error
 }
 
 func (token *Token) UpdateStatus() error {

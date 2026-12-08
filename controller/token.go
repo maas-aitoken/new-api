@@ -53,6 +53,10 @@ type tokenRequest struct {
 	Scene       *string `json:"scene"`
 	RoutingMode *string `json:"routing_mode"`
 	Description *string `json:"description"`
+	// 用户自设 RPM 上限，未传保留原值，0 清除
+	UserRPM *int `json:"user_rpm"`
+	// 用户自设 TPM 上限，未传保留原值，0 清除。
+	UserTPM *int `json:"user_tpm"`
 	// 模型渠道映射（指针区分未传与显式空对象，避免 status_only 或旧控制台更新清空绑定）
 	ModelChannels *map[string][]int `json:"model_channels"`
 }
@@ -66,6 +70,20 @@ func smartRoutingPoolUsable(token *model.Token) bool {
 	// AutoRouterListed 在列表里已有 auto 时返回 false；auto 不是池子的成员，先去掉。
 	pool := slices.DeleteFunc(token.GetModelLimits(), func(name string) bool { return name == autorouter.AutoModel })
 	return service.AutoRouterListed(pool)
+}
+
+// applyUserRateLimits 用户自设的 RPM / TPM 上限写进 token
+func (r tokenRequest) applyUserRateLimits(token *model.Token) bool {
+	if (r.UserRPM != nil && *r.UserRPM < 0) || (r.UserTPM != nil && *r.UserTPM < 0) {
+		return false
+	}
+	if r.UserRPM != nil {
+		token.UserRPM = *r.UserRPM
+	}
+	if r.UserTPM != nil {
+		token.UserTPM = *r.UserTPM
+	}
+	return true
 }
 
 // validAutoPreference 判断请求里的 auto_preference 是否可以写入：未传或空串（平台默认）都可以。
@@ -770,6 +788,10 @@ func AddToken(c *gin.Context) {
 	if request.AutoPreference != nil {
 		cleanToken.AutoPreference = *request.AutoPreference
 	}
+	if !request.applyUserRateLimits(&cleanToken) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 
 	if request.RoutingPreferenceMode != nil {
 		if err := cleanToken.SetRoutingPreferenceMode(*request.RoutingPreferenceMode); err != nil {
@@ -917,6 +939,10 @@ func UpdateToken(c *gin.Context) {
 		if request.Description != nil {
 			cleanToken.Description = *request.Description
 		}
+		if !request.applyUserRateLimits(cleanToken) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
 
 		if !applyTokenProjectMembers(c, cleanToken, request.ProjectMembers) {
 			return
@@ -976,6 +1002,12 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
+	if statusOnly == "" && (request.UserRPM != nil || request.UserTPM != nil) {
+		if err := cleanToken.UpdateUserRateLimit(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	params["name"] = cleanToken.Name
 	if statusOnly != "" {
 		params["from"], params["to"] = previous.Status, cleanToken.Status
@@ -1003,6 +1035,8 @@ func UpdateToken(c *gin.Context) {
 			{"routing_mode", previous.RoutingMode != cleanToken.RoutingMode},
 			{"description", previous.Description != cleanToken.Description},
 			{"routing_preference", previous.RoutingPreference != cleanToken.RoutingPreference},
+			{"user_rpm", previous.UserRPM != cleanToken.UserRPM},
+			{"user_tpm", previous.UserTPM != cleanToken.UserTPM},
 			{"owner", previous.UserId != cleanToken.UserId},
 			{"project_members", previous.ProjectMembers != cleanToken.ProjectMembers},
 		} {

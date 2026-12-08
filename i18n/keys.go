@@ -22,6 +22,7 @@ const (
 	MsgRateLimitReached         = "rate_limit.reached"
 	MsgRateLimitTotalReached    = "rate_limit.total_reached"
 	MsgRateLimitTokenRPMReached = "rate_limit.token_rpm_reached"
+	MsgRateLimitTokenTPMReached = "rate_limit.token_tpm_reached"
 
 	MsgDistributorInvalidRequest                 = "distributor.invalid_request"
 	MsgDistributorInvalidChannelId               = "distributor.invalid_channel_id"
