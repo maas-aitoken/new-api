@@ -95,6 +95,7 @@ var channelReadOnlyFields = map[string]struct{}{
 	"rpm":             {},
 	"tpm":             {},
 	"max_concurrency": {},
+	"balance_detail":  {},
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
@@ -118,6 +119,9 @@ func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]an
 	}
 	if _, ok := requestData["disabled_models"]; ok {
 		channel.DisabledModels = nil
+	}
+	if _, ok := requestData["balance_detail"]; ok {
+		channel.BalanceDetail = nil
 	}
 }
 

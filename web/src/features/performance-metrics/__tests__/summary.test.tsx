@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PerformanceHealthPanel } from '@/features/dashboard/components/overview/performance-health-panel'
 import { ModelDetailsPerformance } from '@/features/pricing/components/model-details-performance'
 import { UptimeSparkline } from '@/features/pricing/components/model-details-uptime-sparkline'
+import { api } from '@/lib/api'
 
 const chart = vi.hoisted(() =>
   vi.fn(
@@ -121,16 +122,18 @@ function renderModelDetails() {
 
 describe('server performance summaries', () => {
   it.each([PerformanceHealthPanel])(
-    'uses the weighted server result across models',
-    (Component) => {
-      client.setQueryData(['perf-metrics-summary', 24], {
-        success: true,
+    'shows the site-wide weighted summary on the administrator dashboard',
+    async (Component) => {
+      const request = vi.spyOn(api, 'get').mockResolvedValue({
         data: {
-          summary,
-          models: groups.map((group) => ({
-            ...group,
-            model_name: group.group,
-          })),
+          success: true,
+          data: {
+            summary,
+            models: groups.map((group) => ({
+              ...group,
+              model_name: group.group,
+            })),
+          },
         },
       })
       render(
@@ -138,7 +141,10 @@ describe('server performance summaries', () => {
           <Component />
         </QueryClientProvider>
       )
-      expect(screen.getByText('99.01%')).toBeVisible()
+      expect(await screen.findByText('99.01%')).toBeVisible()
+      expect(request).toHaveBeenCalledWith('/api/data/perf-metrics/summary', {
+        params: { hours: 24 },
+      })
       expect(screen.queryByText('50.00%')).not.toBeInTheDocument()
       expect(screen.getByText('1.01s')).toBeVisible()
     }
@@ -192,7 +198,7 @@ describe('server performance summaries', () => {
   })
 
   it('keeps an empty summary unknown instead of inventing a zero success rate', () => {
-    client.setQueryData(['perf-metrics-summary', 24], {
+    client.setQueryData(['dashboard-perf-metrics-summary', 24], {
       success: true,
       data: { models: [], summary: null },
     })

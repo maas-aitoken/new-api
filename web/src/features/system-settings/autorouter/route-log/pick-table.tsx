@@ -34,8 +34,13 @@ import { cn } from '@/lib/utils'
 
 import { formatScore, previewNoteLabel, previewOutcomeLabel } from './labels'
 import { routePickSchema } from './presentation'
-import { ToneBadge } from './route-process-parts'
-import type { RouteLogTruncation, RoutePick, RoutePickCandidate } from './types'
+import { ErrorEntry, ToneBadge } from './route-process-parts'
+import type {
+  RouteAttemptStatus,
+  RouteLogTruncation,
+  RoutePick,
+  RoutePickCandidate,
+} from './types'
 
 const priceFormat = { digitsLarge: 4, digitsSmall: 6, abbreviate: false }
 
@@ -62,8 +67,14 @@ function scoreColumn(
   }
 }
 
-/** 可点击排序的数值指标：质量、价格、比较成本、容量、成功；效用分是默认排序。 */
-type SortableMetric = 'score' | 'price' | 'cost' | 'capacity' | 'success'
+/** 可点击排序的数值指标：质量、价格、比较成本、容量、成功、TTFT；效用分是默认排序。 */
+type SortableMetric =
+  | 'score'
+  | 'price'
+  | 'cost'
+  | 'capacity'
+  | 'success'
+  | 'ttft_ms'
 
 /** 降序 → 升序 → 默认（效用分降序）三态循环。 */
 type SortState = { metric: SortableMetric; direction: 'desc' | 'asc' } | null
@@ -77,7 +88,10 @@ function candidateMetric(
   else if (metric === 'cost') {
     value = row.cost_multiplier && row.cost != null ? row.cost : row.price
   } else value = row[metric]
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+  // 列里显示为 "-" 的值（不是正数）不参与排序，统一排末尾。
+  if (!(typeof value === 'number' && Number.isFinite(value))) return undefined
+  if (metric === 'ttft_ms' && value <= 0) return undefined
+  return value
 }
 
 function sortCandidates(
@@ -145,23 +159,10 @@ function sortableHeader(
   )
 }
 
-function countColumn(
-  id: 'requests' | 'samples',
-  header: string,
-  locale: Intl.LocalesArgument
-): StaticDataTableColumn<RoutePickCandidate> {
-  return {
-    id,
-    header,
-    className: 'h-9 text-right',
-    cellClassName: tableStyles.topNumericCell,
-    cell: (row) => {
-      const value = row[id]
-      return typeof value === 'number' && Number.isFinite(value)
-        ? formatNumber(value, locale)
-        : '-'
-    },
-  }
+function formatSeconds(ms: number | undefined, locale: Intl.LocalesArgument) {
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0
+    ? `${formatNumber(ms / 1000, locale)} s`
+    : '-'
 }
 
 function formatPrice(value?: number): string {
@@ -195,6 +196,9 @@ function costSourceLabel(t: TFunction, row: RoutePickCandidate): string {
 export function PickTable(props: {
   pick: RoutePick
   truncated?: RouteLogTruncation
+  /** What became of each model that served an attempt; without it the chosen model is the one that served. */
+  outcomes?: ReadonlyMap<string, RouteAttemptStatus>
+  onOpenErrorLog?: () => void
 }) {
   const { t, i18n } = useTranslation()
   const [sortState, setSortState] = useState<{
@@ -203,6 +207,12 @@ export function PickTable(props: {
   } | null>(null)
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const pick = props.pick
+  const rowOutcome = (
+    row: RoutePickCandidate
+  ): RouteAttemptStatus | undefined => {
+    if (props.outcomes) return props.outcomes.get(row.model)
+    return row.model === pick.chosen ? 'succeeded' : undefined
+  }
   const sort = sortState?.pick === pick ? sortState.sort : null
   const band = Array.isArray(pick.band) ? pick.band : []
   const schema = routePickSchema(pick)
@@ -235,14 +245,22 @@ export function PickTable(props: {
       header: t('Model'),
       className: 'h-9',
       cellClassName: 'py-2',
-      cell: (row) => (
-        <div className='flex flex-wrap items-center gap-1.5'>
-          <span className='font-mono'>{row.model}</span>
-          {row.model === pick.chosen && (
-            <ToneBadge tone='success' label={t('Chosen')} />
-          )}
-        </div>
-      ),
+      cell: (row) => {
+        const outcome = rowOutcome(row)
+        return (
+          <div className='flex flex-col items-start gap-0.5'>
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <span className='font-mono'>{row.model}</span>
+              {outcome === 'succeeded' && (
+                <ToneBadge tone='success' label={t('Chosen')} />
+              )}
+            </div>
+            {outcome === 'failed' && (
+              <ErrorEntry onOpenErrorLog={props.onOpenErrorLog} />
+            )}
+          </div>
+        )
+      },
     },
     {
       ...scoreColumn(
@@ -346,9 +364,24 @@ export function PickTable(props: {
       }
     )
     if (hasRequestShareCapacity) {
-      columns.push(countColumn('requests', t('Requests'), locale))
+      columns.push({
+        id: 'requests',
+        header: t('Requests'),
+        className: 'h-9 text-right',
+        cellClassName: tableStyles.topNumericCell,
+        cell: (row) =>
+          typeof row.requests === 'number' && Number.isFinite(row.requests)
+            ? formatNumber(row.requests, locale)
+            : '-',
+      })
     }
-    columns.push(countColumn('samples', t('Samples'), locale))
+    columns.push({
+      id: 'ttft_ms',
+      header: sortableHeader(t, t('TTFT'), 'ttft_ms', sort, toggleSort),
+      className: 'h-9 text-right',
+      cellClassName: tableStyles.topNumericCell,
+      cell: (row) => formatSeconds(row.ttft_ms, locale),
+    })
   } else if (schema === 'legacy') {
     columns.push(scoreColumn('discount', t('Price discount')))
   }
@@ -421,9 +454,24 @@ export function PickTable(props: {
       )}
       {schema === 'current' && (
         <p className='text-muted-foreground text-xs'>
+          {pick.ttft_reference_ms
+            ? t(
+                'TTFT score is the fastest TTFT {{reference}} divided by each model’s own; a model loses (1 - score) times the latency weight {{penalty}}.',
+                {
+                  reference: formatSeconds(pick.ttft_reference_ms, locale),
+                  penalty: formatScore(pick.ttft_penalty),
+                }
+              )
+            : t(
+                'Fewer than two models have enough TTFT samples, so TTFT did not affect this pick.'
+              )}
+        </p>
+      )}
+      {schema === 'current' && (
+        <p className='text-muted-foreground text-xs'>
           {t(
             hasRequestShareCapacity
-              ? 'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes; Samples shows the evidence strength.'
+              ? 'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes.'
               : 'Capacity is the lowest remaining fraction of configured RPM, TPM and in-flight limits. Scheduler and affinity use their concrete channel; native estimates use first-attempt probabilities. No effective limit or estimate means full capacity; an exhausted pool means none.'
           )}
         </p>
@@ -487,9 +535,13 @@ export function PickTable(props: {
         columns={columns}
         data={rows}
         getRowKey={(row) => row.model}
-        getRowClassName={(row) =>
-          cn(row.model === pick.chosen && 'bg-success/10')
-        }
+        getRowClassName={(row) => {
+          const outcome = rowOutcome(row)
+          return cn(
+            outcome === 'succeeded' && 'bg-success/10',
+            outcome === 'failed' && 'bg-destructive/10'
+          )
+        }}
       />
     </div>
   )

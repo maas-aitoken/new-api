@@ -69,6 +69,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/user/sessions/revoke-others":        accessTokenSessionRule,
 	"GET /api/user/self/groups":                    accessTokenScopeRule("profile:read"),
 	"GET /api/user/self":                           accessTokenScopeRule("profile:read"),
+	"GET /api/user/self/model-channels":            accessTokenScopeRule("profile:read"),
 	"GET /api/user/models":                         accessTokenScopeRule("profile:read"),
 	"GET /api/user/models/meta":                    accessTokenScopeRule("profile:read"),
 	"PUT /api/user/self":                           accessTokenScopeRule("profile:write"),
@@ -77,6 +78,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/access_tokens/catalog":          accessTokenSessionRule,
 	"GET /api/user/access_tokens/scopes":           accessTokenSessionRule,
 	"POST /api/user/access_tokens":                 accessTokenSessionRule,
+	"PUT /api/user/access_tokens/:id":              accessTokenSessionRule,
 	"PATCH /api/user/access_tokens/:id":            accessTokenSessionRule,
 	"DELETE /api/user/access_tokens/:id":           accessTokenSessionRule,
 	"DELETE /api/user/access_tokens/legacy":        accessTokenSessionRule,
@@ -221,6 +223,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/system-task/current":                 accessTokenScopeRule("ops:read"),
 	"GET /api/system-task/:task_id":                accessTokenScopeRule("ops:read"),
 	"GET /api/system-info/instances":               accessTokenScopeRule("ops:read"),
+	"GET /api/system-info/sync":                    accessTokenScopeRule("ops:read"),
 	"DELETE /api/system-info/stale-instances":      accessTokenScopeRule("ops:write"),
 	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
 
@@ -238,6 +241,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/plugin/task/:key/status":              accessTokenScopeRule("plugin:write"),
 	"POST /api/plugin/task/:key/dryrun":              accessTokenScopeRule("plugin:write"),
 	"DELETE /api/plugin/task/:key/versions/:version": accessTokenScopeRule("plugin:write"),
+	// router/api-router.go: /api/request_plugin
+	"PUT /api/request_plugin/instances": accessTokenScopeRule("plugin:write"),
+	"POST /api/request_plugin/dry_run":  accessTokenScopeRule("plugin:write"),
 
 	// router/channel-router.go: the key route is RootAuth, not Casbin-guarded.
 	"POST /api/channel/:id/key": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelSecretView)),
@@ -287,6 +293,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/suppliers/:id/bills/adjustments/:adjustment_id": accessTokenSessionRule,
 	"POST /api/suppliers/:id/bills/:bill_id/confirm":             accessTokenSessionRule,
 
+	// router/api-router.go: /api/finance, read by finance systems with an administrator's token.
+	"POST /api/finance/monthly-ratios": accessTokenScopeRule("finance:read"),
+
 	// router/api-router.go: /api/redemption
 	"GET /api/redemption/":           accessTokenScopeRule("redemption:read"),
 	"GET /api/redemption/search":     accessTokenScopeRule("redemption:read"),
@@ -309,6 +318,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/log/export":                       accessTokenScopeRule("log:read"),
 	"GET /api/log/self/export":                  accessTokenScopeRule("log_self:read"),
 	"GET /api/data/":                            accessTokenScopeRule("dashboard:read"),
+	"GET /api/data/perf-metrics/summary":        accessTokenScopeRule("dashboard:read"),
 	"GET /api/data/users":                       accessTokenScopeRule("dashboard:read"),
 	"GET /api/data/self":                        accessTokenScopeRule("usage:read"),
 	"GET /api/data/flow":                        accessTokenScopeRule("dashboard:read"),
@@ -338,6 +348,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/perf-metrics/availability":        accessTokenScopeRule("model_square:read"),
 	"GET /api/perf-metrics/health":              accessTokenScopeRule("model_square:read"),
 
+	// router/api-router.go: /api/usage. An administrator's scope=team also needs usage_all:read, checked by the handler.
+	"GET /api/usage/analytics": accessTokenScopeRule("usage:read"),
+	"GET /api/usage/bills":     accessTokenScopeRule("usage:read"),
+
 	// router/api-router.go: /api/group, /api/prefill_group
 	"GET /api/group/":               accessTokenScopeRule("group:read"),
 	"GET /api/prefill_group/":       accessTokenScopeRule("group:read"),
@@ -365,6 +379,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/models/sync_upstream":                      accessTokenScopeRule("model:write"),
 	"POST /api/models/delete":                             accessTokenScopeRule("model:write"),
 	"GET /api/models/missing":                             accessTokenScopeRule("model:read"),
+	"GET /api/models/square_usage":                        accessTokenScopeRule("log:read"),
 	"GET /api/models/":                                    accessTokenScopeRule("model:read"),
 	"GET /api/models/search":                              accessTokenScopeRule("model:read"),
 	"GET /api/models/:id":                                 accessTokenScopeRule("model:read"),

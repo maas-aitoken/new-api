@@ -25,12 +25,30 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { ReactNode } from 'react'
 import { expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
 import { RouteLogList } from '../route-log-list'
 import type { RouteLogItem } from '../types'
+
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  Link: (props: {
+    params: { section: string }
+    search: { requestId: string }
+    className?: string
+    children: ReactNode
+  }) => (
+    <a
+      href={`/usage-logs/${props.params.section}?requestId=${props.search.requestId}`}
+      className={props.className}
+    >
+      {props.children}
+    </a>
+  ),
+}))
 
 function item(id: number, overrides: Partial<RouteLogItem> = {}): RouteLogItem {
   return {
@@ -99,6 +117,18 @@ test('a row shows the request parameters, or a dash when it has none', async () 
   expect(within(withoutParams).queryByText(/experiment_id/)).toBeNull()
 })
 
+test('the request ID links to the usage logs filtered by that request', async () => {
+  mockApi([item(1), item(2, { request_id: '' })])
+  renderList()
+
+  await screen.findByText('model-1')
+  const [, withRequest, withoutRequest] = screen.getAllByRole('row')
+  expect(
+    within(withRequest).getByRole('link', { name: 'req-1' })
+  ).toHaveAttribute('href', '/usage-logs/common?requestId=req-1')
+  expect(within(withoutRequest).queryByRole('link')).toBeNull()
+})
+
 test('the first page is requested without filters and its rows show the outcome of each request', async () => {
   const get = mockApi([
     item(1),
@@ -113,6 +143,33 @@ test('the first page is requested without filters and its rows show the outcome 
   expect(within(routedRow).getByText('Routed')).toBeVisible()
   expect(within(failedRow).getByText('Failed')).toBeVisible()
   expect(within(failedRow).getByText('No model available')).toBeVisible()
+})
+
+test('the list shows only the final succeeded model after retries, and shows dashes when every attempt failed', async () => {
+  mockApi([
+    item(1, {
+      outcome: 'routed',
+      model: 'glm-5.3-flash',
+      effort: 'medium',
+    }),
+    item(2, {
+      outcome: 'failed',
+      judgment: 'live',
+      model: '',
+      effort: '',
+    }),
+  ])
+  renderList()
+
+  expect(await screen.findByText('glm-5.3-flash')).toBeVisible()
+  const [, retriedRow, allFailedRow] = screen.getAllByRole('row')
+  expect(within(retriedRow).getByText('glm-5.3-flash')).toBeVisible()
+  expect(within(retriedRow).getByText('medium')).toBeVisible()
+  expect(within(allFailedRow).getByText('Failed')).toBeVisible()
+  const failedCells = within(allFailedRow).getAllByRole('cell')
+  // 列顺序：Time(0), Result(1), Model(2), Effort(3)
+  expect(failedCells[2]).toHaveTextContent('-')
+  expect(failedCells[3]).toHaveTextContent('-')
 })
 
 test('filters are sent only after Search, trimmed and without the empty ones, and start again from the first page', async () => {

@@ -31,6 +31,16 @@ type BucketDecision struct {
 }
 
 func AllowBuckets(ctx context.Context, rdb *redis.Client, requested int, buckets []Bucket) (BucketDecision, error) {
+	return evalBuckets(ctx, rdb, requested, buckets, false)
+}
+
+// ChargeBuckets 直接从每个桶扣 requested 个令牌，余额可以变成负数
+func ChargeBuckets(ctx context.Context, rdb *redis.Client, requested int, buckets []Bucket) error {
+	_, err := evalBuckets(ctx, rdb, requested, buckets, true)
+	return err
+}
+
+func evalBuckets(ctx context.Context, rdb *redis.Client, requested int, buckets []Bucket, force bool) (BucketDecision, error) {
 	decision := BucketDecision{BlockedIndex: -1}
 	if rdb == nil {
 		return decision, errors.New("Redis client is not initialized")
@@ -43,8 +53,7 @@ func AllowBuckets(ctx context.Context, rdb *redis.Client, requested int, buckets
 	}
 
 	keys := make([]string, 0, len(buckets))
-	args := make([]any, 0, 2+len(buckets)*2)
-	// 参数打包成 [requested, n, rate1, cap1, rate2, cap2, ...]
+	args := make([]any, 0, 3+len(buckets)*2)
 	args = append(args, requested, len(buckets))
 	for _, bucket := range buckets {
 		if bucket.Key == "" {
@@ -53,6 +62,11 @@ func AllowBuckets(ctx context.Context, rdb *redis.Client, requested int, buckets
 		keys = append(keys, bucket.Key)
 		args = append(args, bucket.RatePerMin, bucket.Capacity)
 	}
+	forceArg := "0"
+	if force {
+		forceArg = "1"
+	}
+	args = append(args, forceArg)
 
 	values, err := evalTokenBucket(ctx, rdb, keys, args)
 	if err != nil {

@@ -262,6 +262,10 @@ var (
 	SearchRateLimitEnable         = true
 	SearchRateLimitNum            = 10
 	SearchRateLimitDuration int64 = 60
+
+	// Per-user limit of the usage API (GET /api/usage/analytics); 0 disables it
+	UsageAPIRateLimitNum            = 30
+	UsageAPIRateLimitDuration int64 = 60
 )
 
 var RateLimitKeyExpirationDuration = 20 * time.Minute

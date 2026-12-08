@@ -22,26 +22,50 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
-// RegisterScheduledSystemTasks wires the periodic channel test, upstream model
-// update, auto router ranking and async task polling (Midjourney / Suno /
-// video) jobs into the
-// system task framework so a DB lease dedups execution across multiple master
-// instances and each run is recorded as one task row. Call this before
-// service.StartSystemTaskRunner.
+// RegisterScheduledSystemTasks wires the periodic channel test, balance update,
+// upstream model update, auto router ranking, async task polling (Midjourney /
+// Suno / video) and task history cleanup jobs into the system task framework
+// so a DB lease dedups execution across multiple master instances and each run
+// is recorded as one task row. Call this before service.StartSystemTaskRunner.
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(channelModelRecoveryHandler{})
 	service.RegisterSystemTaskHandler(capabilityGateEventCleanupHandler{})
 	service.RegisterSystemTaskHandler(autoRouteLogCleanupHandler{})
+	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(autoRouterRankHandler{})
 	service.RegisterSystemTaskHandler(ssoUserSyncHandler{})
 	service.RegisterSystemTaskHandler(externalUsageSyncHandler{})
+	service.RegisterSystemTaskHandler(iselfHourlyFillHandler{})
 	service.RegisterSystemTaskHandler(subscriptionUsageAlertHandler{})
 	service.RegisterSystemTaskHandler(resourcePoolAlertHandler{})
 	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
+	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+}
+
+// systemTaskCleanupHandler deletes, once a day, the finished system tasks
+// older than the configured retention.
+type systemTaskCleanupHandler struct{}
+
+func (systemTaskCleanupHandler) Type() string { return model.SystemTaskTypeCleanup }
+
+func (systemTaskCleanupHandler) Enabled() bool { return true }
+
+func (systemTaskCleanupHandler) Interval() time.Duration { return 24 * time.Hour }
+
+func (systemTaskCleanupHandler) NewPayload() any { return nil }
+
+func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	days := max(operation_setting.GetSystemTaskSetting().RetentionDays, 1)
+	deleted, err := model.DeleteFinishedSystemTasks(ctx, common.GetTimestamp()-int64(days)*24*60*60)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
 }
 
 // channelQuotaAlertHandler compares each channel's quota usage in the current
@@ -90,9 +114,9 @@ func (resourcePoolAlertHandler) Run(ctx context.Context, task *model.SystemTask,
 	finishSystemTaskHandler(task, runnerID, status, result, err)
 }
 
-// subscriptionUsageAlertHandler sends the usage notices (those need QUOTA_INCREASE_NOTIFY_URL).
-// Charges raise used-up tiers right away; it first raises any they missed, so a usage notice
-// reads the raised quota.
+// subscriptionUsageAlertHandler sends the usage notices: on the console, and through the cloud
+// platform when QUOTA_INCREASE_NOTIFY_URL is set. Charges raise used-up tiers right away; it first
+// raises any they missed, so a usage notice reads the raised quota.
 type subscriptionUsageAlertHandler struct{}
 
 func (subscriptionUsageAlertHandler) Type() string { return model.SystemTaskTypeSubscriptionUsage }
@@ -108,7 +132,7 @@ func (subscriptionUsageAlertHandler) NewPayload() any { return nil }
 func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	raised, err := service.RaiseUsedUpQuotaTiers(ctx)
 	result := map[string]any{"increase": raised}
-	if common.QuotaIncreaseNotifyUrl != "" && ctx.Err() == nil {
+	if ctx.Err() == nil {
 		alerts, alertErr := service.NotifySubscriptionUsage(ctx)
 		result["usage_alert"] = alerts
 		err = errors.Join(err, alertErr)
@@ -118,6 +142,26 @@ func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.System
 		status = model.SystemTaskStatusFailed
 	}
 	finishSystemTaskHandler(task, runnerID, status, result, err)
+}
+
+// iselfHourlyFillHandler records this platform's hourly iSelf usage for supplier settlement.
+type iselfHourlyFillHandler struct{}
+
+func (iselfHourlyFillHandler) Type() string { return model.SystemTaskTypeIselfHourlyFill }
+
+func (iselfHourlyFillHandler) Enabled() bool { return true }
+
+func (iselfHourlyFillHandler) Interval() time.Duration { return 10 * time.Minute }
+
+func (iselfHourlyFillHandler) NewPayload() any { return nil }
+
+func (iselfHourlyFillHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	hours, err := model.FillLocalIselfHours(common.GetTimestamp())
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]any{"hours": hours}, err)
 }
 
 type externalUsageSyncHandler struct{}
@@ -365,6 +409,32 @@ func (channelTestHandler) Run(ctx context.Context, task *model.SystemTask, runne
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
 }
 
+// channelBalanceHandler runs an update of all balances, queued by an
+// administrator or every CHANNEL_UPDATE_FREQUENCY minutes when that is set.
+// Its progress is the task's state, so every node can show it.
+type channelBalanceHandler struct{}
+
+func (channelBalanceHandler) Type() string { return model.SystemTaskTypeChannelBalance }
+
+func (channelBalanceHandler) Enabled() bool {
+	return common.GetEnvOrDefault("CHANNEL_UPDATE_FREQUENCY", 0) > 0
+}
+
+func (channelBalanceHandler) Interval() time.Duration {
+	return time.Duration(common.GetEnvOrDefault("CHANNEL_UPDATE_FREQUENCY", 0)) * time.Minute
+}
+
+func (channelBalanceHandler) NewPayload() any { return nil }
+
+func (channelBalanceHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	summary, err := updateAllChannelsBalance(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
+
 // modelUpdateHandler runs the scheduled upstream model update detection job.
 type modelUpdateHandler struct{}
 
@@ -491,12 +561,25 @@ type ssoSyncResult struct {
 	Failed  int `json:"failed"`
 }
 
-func runSsoUserSync(_ context.Context) (*ssoSyncResult, error) {
+func runSsoUserSync(ctx context.Context) (*ssoSyncResult, error) {
 	users, err := fetchAllSsoUsers()
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch SSO users: %w", err)
 	}
 
+	seen := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		email := model.NormalizeEmail(u.Email)
+		if u.Uid > 0 {
+			seen[strconv.Itoa(u.Uid)] = struct{}{}
+		} else if u.Uid != 0 || email == "" {
+			return nil, errors.New("SSO user list contains a user without a valid identity")
+		}
+		if email != "" {
+			seen["sso:"+email] = struct{}{}
+		}
+	}
+	observedAt := time.Now()
 	result := &ssoSyncResult{Fetched: len(users)}
 	for _, u := range users {
 		email := strings.TrimSpace(u.Email)
@@ -540,15 +623,15 @@ func runSsoUserSync(_ context.Context) (*ssoSyncResult, error) {
 		common.SysLog(fmt.Sprintf("SSO sync: rebuilt %d leader edges from %d candidates", rebuilt, len(edges)))
 	}
 
-	cutoff := time.Now().Unix() - 24*3600
-	disabled, err := model.DisableStaleSsoUsers(cutoff)
-	if err != nil {
-		common.SysError(fmt.Sprintf("SSO sync: failed to disable stale users: %v", err))
-	} else if disabled > 0 {
+	if err := model.UpdateSsoUserPresence(ctx, seen, observedAt.Unix()); err != nil {
+		return result, fmt.Errorf("failed to record SSO user presence: %w", err)
+	}
+	cutoff := observedAt.Add(-24 * time.Hour).Unix()
+	disabled, err := model.DisableStaleSsoUsers(ctx, cutoff)
+	if disabled > 0 {
 		common.SysLog(fmt.Sprintf("SSO sync: disabled %d stale users (cutoff=%d)", disabled, cutoff))
 	}
-
-	return result, nil
+	return result, err
 }
 
 type ssoUserListItem struct {
@@ -613,6 +696,9 @@ func fetchAllSsoUsers() ([]ssoUserListItem, error) {
 	}
 	if body.Code != 0 {
 		return nil, fmt.Errorf("SSO user list failed: %s", body.Msg)
+	}
+	if body.Data == nil {
+		return nil, errors.New("SSO user list response is missing data")
 	}
 	return body.Data, nil
 }

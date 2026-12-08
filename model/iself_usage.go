@@ -346,6 +346,59 @@ func (keys iselfKeys) condition() (string, []any) {
 	return "(" + strings.Join(parts, " OR ") + ")", args
 }
 
+// loadIselfUsageRows is the iSelf usage made for q.Scope.UserID, from the hourly cache like
+// GetIselfUsageAnalytics: logs of any forwarding account whose applicant is one of the user's keys.
+// Rows carry the user as owner; latency and outcome counters stay with the forwarding account.
+func loadIselfUsageRows(q attributedUsageQuery) ([]attributedUsageRow, error) {
+	rows := make([]attributedUsageRow, 0)
+	if q.Scope.UserID <= 0 || !logsHaveIselfEmail() {
+		return rows, nil
+	}
+	keys, err := iselfKeysOf(q.Scope.UserID)
+	if err != nil {
+		return nil, err
+	}
+	// A user without keys must never see every applicant.
+	if len(keys) == 0 {
+		return rows, nil
+	}
+	moves, err := cachedIselfMoves(q.Start, q.End, q.ModelName, q.ByModel, q.ByHour,
+		func(move iselfMove) bool { return slices.Contains(keys, move.Applicant) })
+	if err != nil {
+		return nil, err
+	}
+	type rowKey struct {
+		model string
+		hour  int64
+	}
+	index := make(map[rowKey]int, len(moves))
+	for _, move := range moves {
+		key := rowKey{move.ModelName, move.Hour}
+		i, ok := index[key]
+		if !ok {
+			rows = append(rows, attributedUsageRow{UserID: q.Scope.UserID, ModelName: move.ModelName, Hour: move.Hour})
+			i = len(rows) - 1
+			index[key] = i
+		}
+		rows[i].UsageMetrics.add(move.metrics())
+		rows[i].CacheCreationTokens += move.CacheWriteTokens
+	}
+	return rows, nil
+}
+
+// iselfOwnLogFilter matches the iSelf logs made for a user, whichever account recorded them.
+func iselfOwnLogFilter(userID int) (condition string, args []any, err error) {
+	if userID <= 0 || !logsHaveIselfEmail() {
+		return "1 = 0", nil, nil
+	}
+	keys, err := iselfKeysOf(userID)
+	if err != nil {
+		return "", nil, err
+	}
+	keyCondition, keyArgs := keys.condition()
+	return "(" + iselfLogCond + " AND " + keyCondition + ")", keyArgs, nil
+}
+
 // iselfMove is iSelf consumption recorded under UserID that belongs to Owner.
 type iselfMove struct {
 	UserID int `gorm:"column:user_id"`
@@ -382,8 +435,8 @@ func (m iselfMove) metrics() UsageMetrics {
 
 // loadIselfMoves returns iSelf consumption recorded under another account than
 // the applicant's; selfID > 0 keeps only moves into or out of that account,
-// whose own iSelf logs carry selfKeys.
-func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfKeys iselfKeys) ([]iselfMove, error) {
+// whose own iSelf logs carry selfKeys. tokenID > 0 keeps only moves of that API key.
+func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, selfID int, selfKeys iselfKeys, tokenID int) ([]iselfMove, error) {
 	if !logsHaveIselfEmail() {
 		return nil, nil
 	}
@@ -392,7 +445,17 @@ func loadIselfMoves(start, end int64, modelName string, byModel, byHour bool, se
 		// The cached rows of all accounts, narrowed to this one.
 		keep = func(move iselfMove) bool { return move.UserID == selfID || slices.Contains(selfKeys, move.Applicant) }
 	}
-	moves, err := cachedIselfMoves(start, end, modelName, byModel, byHour, keep)
+	var moves []iselfMove
+	var err error
+	if tokenID > 0 {
+		// The hourly cache has no API key, so a key reads its own logs.
+		moves, err = queryIselfMoves(start, end, modelName, byModel, byHour, tokenID)
+		if err == nil && keep != nil {
+			moves = slices.DeleteFunc(moves, func(move iselfMove) bool { return !keep(move) })
+		}
+	} else {
+		moves, err = cachedIselfMoves(start, end, modelName, byModel, byHour, keep)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +519,7 @@ func cachedIselfMoves(start, end int64, modelName string, byModel, byHour bool, 
 	firstHour -= firstHour % 3600
 	hoursEnd := min((end+1)/3600*3600, (now-iselfMoveSettleSeconds)/3600*3600)
 	if firstHour >= hoursEnd {
-		moves, err := queryIselfMoves(start, end, modelName, byModel, byHour)
+		moves, err := queryIselfMoves(start, end, modelName, byModel, byHour, 0)
 		if err != nil || keep == nil {
 			return moves, err
 		}
@@ -467,14 +530,14 @@ func cachedIselfMoves(start, end int64, modelName string, byModel, byHour bool, 
 		return nil, err
 	}
 	if start < firstHour {
-		head, err := queryIselfMoves(start, firstHour-1, modelName, true, true)
+		head, err := queryIselfMoves(start, firstHour-1, modelName, true, true, 0)
 		if err != nil {
 			return nil, err
 		}
 		hourly = append(hourly, head...)
 	}
 	if hoursEnd <= end {
-		tail, err := queryIselfMoves(hoursEnd, end, modelName, true, true)
+		tail, err := queryIselfMoves(hoursEnd, end, modelName, true, true, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -555,7 +618,7 @@ func loadIselfMoveHours(from, to int64, modelName string) ([]iselfMove, error) {
 			for j < len(missing) && j-i < iselfMoveFillHours && missing[j] == missing[j-1]+3600 {
 				j++
 			}
-			rows, err := queryIselfMoves(missing[i], missing[j-1]+3599, modelName, true, true)
+			rows, err := queryIselfMoves(missing[i], missing[j-1]+3599, modelName, true, true, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -607,7 +670,8 @@ func resetIselfMoveCache() {
 }
 
 // queryIselfMoves groups the iSelf logs in [start, end] without resolving their owners.
-func queryIselfMoves(start, end int64, modelName string, byModel, byHour bool) ([]iselfMove, error) {
+// tokenID > 0 keeps only the logs of that API key; the cache reads with 0.
+func queryIselfMoves(start, end int64, modelName string, byModel, byHour bool, tokenID int) ([]iselfMove, error) {
 	cacheRead, cacheWrite, anthropic, listQuotaDelta, ok := logOtherUsageExprs("logs.other")
 	if !ok {
 		return nil, fmt.Errorf("iself usage unsupported on log database type: %s", common.LogDatabaseType())
@@ -640,6 +704,9 @@ func queryIselfMoves(start, end int64, modelName string, byModel, byHour bool) (
 		Where(iselfLogCond)
 	if modelName = strings.TrimSpace(modelName); modelName != "" {
 		query = query.Where("logs.model_name = ?", modelName)
+	}
+	if tokenID > 0 {
+		query = query.Where("logs.token_id = ?", tokenID)
 	}
 	moves := make([]iselfMove, 0)
 	err := query.Select(strings.Join(selects, ", ") + ", COUNT(*) AS request_count, " +
@@ -741,10 +808,14 @@ func fillIselfApplicants(logs []*Log) {
 		common.SysError("failed to load iself log users: " + err.Error())
 	}
 	for _, log := range logs {
-		if owner, ok := owners[log.iselfApplicant()]; ok {
-			log.UserAvatar = owner.Avatar
-			log.UserDisplayName = owner.DisplayName
+		key := log.iselfApplicant()
+		if key == "" {
+			continue
 		}
+		// An unmatched applicant keeps no profile rather than the forwarding account's.
+		owner := owners[key]
+		log.UserAvatar = owner.Avatar
+		log.UserDisplayName = owner.DisplayName
 	}
 }
 

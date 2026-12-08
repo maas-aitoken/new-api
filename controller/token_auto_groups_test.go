@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -231,4 +232,118 @@ func TestGetTokenAutoGroupsReturnsFullFilteredGlobalOrderAndLimit(t *testing.T) 
 	require.NoError(t, common.Unmarshal(response.Data, &data))
 	assert.Equal(t, []string{"vip", "default"}, data.Groups)
 	assert.Equal(t, 1, data.MaxCount)
+}
+
+func TestTokenModelChannelsAutoGroupAndUpdatePersistence(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	_ = setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}))
+
+	user := &model.User{
+		Id:       101,
+		Username: "token-lock-user",
+		Password: "password",
+		Group:    "vip",
+		AffCode:  "lock101",
+		Status:   common.UserStatusEnabled,
+	}
+	require.NoError(t, model.DB.Create(user).Error)
+
+	previousLockGroups := operation_setting.ChannelLockEnabledGroups
+	operation_setting.ChannelLockEnabledGroups = "vip"
+	previousCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() {
+		operation_setting.ChannelLockEnabledGroups = previousLockGroups
+		common.MemoryCacheEnabled = previousCache
+	})
+
+	chVip := &model.Channel{Name: "vip-ch", Key: "sk-vip", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "vip", Models: "gpt-5"}
+	chOther := &model.Channel{Name: "other-ch", Key: "sk-other", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "enterprise", Models: "gpt-5"}
+	require.NoError(t, chVip.Insert())
+	require.NoError(t, chOther.Insert())
+	model.InitChannelCache()
+
+	// GetSelfModelChannels resolves both group=auto and empty group (inheriting user.Group=vip).
+	for _, queryGroup := range []string{"auto", ""} {
+		ctxList, recList := newAuthenticatedContext(t, http.MethodGet, "/api/user/self/model-channels?model=gpt-5&group="+queryGroup, nil, user.Id)
+		GetSelfModelChannels(ctxList)
+		listResp := decodeAPIResponse(t, recList)
+		require.True(t, listResp.Success, listResp.Message)
+		var listed []struct {
+			ID int `json:"id"`
+		}
+		require.NoError(t, common.Unmarshal(listResp.Data, &listed))
+		require.Len(t, listed, 1)
+		assert.Equal(t, chVip.Id, listed[0].ID)
+	}
+
+	// AddToken with group=auto rejects chOther outside auto groups.
+	badReq := baseAutoTokenRequest("bad-lock")
+	badReq["routing_mode"] = "fixed"
+	badReq["model_limits_enabled"] = true
+	badReq["model_limits"] = "gpt-5"
+	badReq["model_channels"] = map[string][]int{"gpt-5": {chOther.Id}}
+	ctxBad, recBad := newAuthenticatedContext(t, http.MethodPost, "/api/token/", badReq, user.Id)
+	AddToken(ctxBad)
+	assert.False(t, decodeAPIResponse(t, recBad).Success)
+
+	// AddToken with empty group inherits user.Group=vip and accepts chVip.
+	emptyGroupReq := map[string]any{
+		"name":                 "inherit-group-lock",
+		"expired_time":         -1,
+		"unlimited_quota":      true,
+		"group":                "",
+		"routing_mode":         "fixed",
+		"model_limits_enabled": true,
+		"model_limits":         "gpt-5",
+		"model_channels":       map[string][]int{"gpt-5": {chVip.Id}},
+	}
+	ctxInherit, recInherit := newAuthenticatedContext(t, http.MethodPost, "/api/token/", emptyGroupReq, user.Id)
+	AddToken(ctxInherit)
+	require.True(t, decodeAPIResponse(t, recInherit).Success, recInherit.Body.String())
+
+	// AddToken with group=auto accepts chVip.
+	goodReq := baseAutoTokenRequest("good-lock")
+	goodReq["routing_mode"] = "fixed"
+	goodReq["model_limits_enabled"] = true
+	goodReq["model_limits"] = "gpt-5"
+	goodReq["model_channels"] = map[string][]int{"gpt-5": {chVip.Id}}
+	ctxAdd, recAdd := newAuthenticatedContext(t, http.MethodPost, "/api/token/", goodReq, user.Id)
+	AddToken(ctxAdd)
+	require.True(t, decodeAPIResponse(t, recAdd).Success, recAdd.Body.String())
+
+	var stored model.Token
+	require.NoError(t, model.DB.Where("name = ?", "good-lock").First(&stored).Error)
+	assert.Equal(t, map[string][]int{"gpt-5": {chVip.Id}}, stored.GetModelChannelMap())
+
+	// status_only=true preserves model_channels without resending it.
+	ctxStatus, recStatus := newAuthenticatedContext(t, http.MethodPut, "/api/token/?status_only=true", map[string]any{
+		"id":     stored.Id,
+		"name":   stored.Name,
+		"status": common.TokenStatusDisabled,
+	}, user.Id)
+	UpdateToken(ctxStatus)
+	require.True(t, decodeAPIResponse(t, recStatus).Success, recStatus.Body.String())
+	require.NoError(t, model.DB.First(&stored, stored.Id).Error)
+	assert.Equal(t, map[string][]int{"gpt-5": {chVip.Id}}, stored.GetModelChannelMap())
+
+	// Explicit empty model_channels on UpdateToken persists the cleared state to DB.
+	updateReq := map[string]any{
+		"id":                   stored.Id,
+		"name":                 stored.Name,
+		"status":               common.TokenStatusEnabled,
+		"expired_time":         -1,
+		"unlimited_quota":      true,
+		"group":                "auto",
+		"routing_mode":         "fixed",
+		"model_limits_enabled": true,
+		"model_limits":         "gpt-5",
+		"model_channels":       map[string][]int{},
+	}
+	ctxClear, recClear := newAuthenticatedContext(t, http.MethodPut, "/api/token/", updateReq, user.Id)
+	UpdateToken(ctxClear)
+	require.True(t, decodeAPIResponse(t, recClear).Success, recClear.Body.String())
+	require.NoError(t, model.DB.First(&stored, stored.Id).Error)
+	assert.Nil(t, stored.GetModelChannelMap())
 }

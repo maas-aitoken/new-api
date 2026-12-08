@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -53,13 +54,13 @@ func TestNotifyQuotaIncreaseSendsEmailAndChange(t *testing.T) {
 		previous, total int64
 		message         string
 	}{
-		{"next tier", named, operation_setting.QuotaDisplayTypeUSD, 1_000_000, 1_250_000, "【Maas平台用户提额通知】张三申请提额，额度已由 ＄2 提升至 ＄2.5"},
-		{"first tier without display name", unnamed, operation_setting.QuotaDisplayTypeUSD, 0, 1_000_000, "【Maas平台用户提额通知】lisi申请提额，额度已提升至 ＄2"},
-		{"unlimited", named, operation_setting.QuotaDisplayTypeUSD, 10_000_000, 0, "【Maas平台用户提额通知】张三申请提额，额度已由 ＄20 提升至 不限"},
+		{"next tier", named, operation_setting.QuotaDisplayTypeUSD, 1_000_000, 1_250_000, "【Maas平台用户提额通知】您的团队成员 张三（zhangsan@example.com）申请提额，额度已由 ＄2 提升至 ＄2.5（已生效，无需处理）"},
+		{"first tier without display name", unnamed, operation_setting.QuotaDisplayTypeUSD, 0, 1_000_000, "【Maas平台用户提额通知】您的团队成员 lisi（lisi@example.com）申请提额，额度已提升至 ＄2（已生效，无需处理）"},
+		{"unlimited", named, operation_setting.QuotaDisplayTypeUSD, 10_000_000, 0, "【Maas平台用户提额通知】您的团队成员 张三（zhangsan@example.com）申请提额，额度已由 ＄20 提升至 不限（已生效，无需处理）"},
 		// ¥3000 / ¥6000 / ¥1000 tiers as stored at 7.3 CNY per USD.
-		{"tiers typed in CNY", named, operation_setting.QuotaDisplayTypeCNY, 205_479_452, 410_958_904, "【Maas平台用户提额通知】张三申请提额，额度已由 ¥3000 提升至 ¥6000"},
-		{"first tier in CNY", unnamed, operation_setting.QuotaDisplayTypeCNY, 0, 68_493_151, "【Maas平台用户提额通知】lisi申请提额，额度已提升至 ¥1000"},
-		{"token display keeps zeros", named, operation_setting.QuotaDisplayTypeTokens, 1_000_000, 2_500_000, "【Maas平台用户提额通知】张三申请提额，额度已由 1000000 提升至 2500000"},
+		{"tiers typed in CNY", named, operation_setting.QuotaDisplayTypeCNY, 205_479_452, 410_958_904, "【Maas平台用户提额通知】您的团队成员 张三（zhangsan@example.com）申请提额，额度已由 ¥3000 提升至 ¥6000（已生效，无需处理）"},
+		{"first tier in CNY", unnamed, operation_setting.QuotaDisplayTypeCNY, 0, 68_493_151, "【Maas平台用户提额通知】您的团队成员 lisi（lisi@example.com）申请提额，额度已提升至 ¥1000（已生效，无需处理）"},
+		{"token display keeps zeros", named, operation_setting.QuotaDisplayTypeTokens, 1_000_000, 2_500_000, "【Maas平台用户提额通知】您的团队成员 张三（zhangsan@example.com）申请提额，额度已由 1000000 提升至 2500000（已生效，无需处理）"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			operation_setting.GetGeneralSetting().QuotaDisplayType = tc.display
@@ -90,12 +91,7 @@ func TestNotifyQuotaIncreaseSendsEmailAndChange(t *testing.T) {
 }
 
 func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
-	truncate(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionUsageAlert{}))
-	for _, table := range []string{"user_subscriptions", "subscription_usage_alerts"} {
-		require.NoError(t, model.DB.Exec("DELETE FROM "+table).Error)
-	}
-	t.Cleanup(func() { model.DB.Exec("DELETE FROM subscription_usage_alerts") })
+	db := useQuotaTierTestDB(t, "subscription_usage_notice")
 	setQuotaIncreaseNotifyEnv(t, "https://cloud.example.com/notify", "")
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeCNY
 	operation_setting.SetQuotaTierEnabled(true)
@@ -108,8 +104,8 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 		total, used int64
 	}{{41, 205_479_452, 189_041_096}, {42, 205_479_452, 102_739_726}} {
 		name := fmt.Sprintf("usage-user-%d", seed.id)
-		require.NoError(t, model.DB.Create(&model.User{Id: seed.id, Username: name, Email: name + "@example.com", AffCode: name, Status: common.UserStatusEnabled}).Error)
-		require.NoError(t, model.DB.Create(&model.UserSubscription{UserId: seed.id, PlanId: 1, AmountTotal: seed.total, AmountUsed: seed.used,
+		require.NoError(t, db.Create(&model.User{Id: seed.id, Username: name, Email: name + "@example.com", AffCode: name, Status: common.UserStatusEnabled}).Error)
+		require.NoError(t, db.Create(&model.UserSubscription{UserId: seed.id, PlanId: 1, AmountTotal: seed.total, AmountUsed: seed.used,
 			Status: "active", StartTime: now - 3600, EndTime: now + 86400, Source: model.SubscriptionSourceQuotaTier}).Error)
 	}
 	var notices []quotaIncreaseNotice
@@ -125,34 +121,158 @@ func TestNotifySubscriptionUsageSendsOncePastTheThreshold(t *testing.T) {
 		})}
 	}
 
-	// A refused notice is sent again on the next run, and then no more.
+	// A refused notice is sent again on the next run, and then no more; the console notice waits for it.
 	_, err := NotifySubscriptionUsage(context.Background())
 	require.ErrorContains(t, err, "HTTP 500")
+	assert.Empty(t, consoleQuotaNotices(t, 41))
 	status = http.StatusOK
 	for range 2 {
 		_, err = NotifySubscriptionUsage(context.Background())
 		require.NoError(t, err)
 	}
 	want := quotaIncreaseNotice{Email: "usage-user-41@example.com",
-		Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2760，总额度 ¥3000，剩余 ¥240。超出额度后仍可正常使用"}
+		Message: "【Maas平台额度使用提醒】您本月额度已使用超过80%：已使用 ¥2760，本月额度 ¥3000，剩余 ¥240（超出后额度将自动提升并通知TL，使用不受影响）"}
 	assert.Equal(t, []quotaIncreaseNotice{want, want}, notices)
+	assert.Equal(t, []string{`subscription.quota_usage_alert {"amount":205479452,"percent":80,"used":189041096}`}, consoleQuotaNotices(t, 41))
+	assert.Empty(t, consoleQuotaNotices(t, 42))
+
+	// Without the cloud platform the console still tells user 42, once, past 80% (¥2700).
+	common.QuotaIncreaseNotifyUrl = ""
+	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", 42).Update("amount_used", 184_931_507).Error)
+	for range 2 {
+		_, err = NotifySubscriptionUsage(context.Background())
+		require.NoError(t, err)
+	}
+	assert.Len(t, notices, 2, "nothing more goes to the cloud platform")
+	assert.Equal(t, []string{`subscription.quota_usage_alert {"amount":205479452,"percent":80,"used":184931507}`}, consoleQuotaNotices(t, 42))
 }
 
-// The raise takes row locks and reads the DB time inside its transaction, so it needs a
-// database with more than one connection.
-func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
-	previousDB := model.DB
-	db, err := gorm.Open(sqlite.Open("file:raise_used_up_quota_tiers?mode=memory&cache=shared"), &gorm.Config{})
+// useQuotaTierTestDB swaps in a database with more than one connection: subscription billing
+// takes row locks and reads the DB time inside its transactions. It is the log database too, for
+// the console notices in the audit log.
+func useQuotaTierTestDB(t *testing.T, name string) *gorm.DB {
+	t.Helper()
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(4)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionUsageAlert{}))
-	model.DB = db
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionPlan{}, &model.UserSubscription{},
+		&model.SubscriptionPreConsumeRecord{}, &model.SubscriptionUsageAlert{}, &model.AuditLog{}))
+	model.DB, model.LOG_DB = db, db
 	t.Cleanup(func() {
-		model.DB = previousDB
+		model.DB, model.LOG_DB = previousDB, previousLogDB
 		_ = sqlDB.Close()
 	})
+	return db
+}
+
+// consoleQuotaNotices lists the system quota notices of userId as the user's own audit view
+// returns them to the console bell, newest first: "action params".
+func consoleQuotaNotices(t *testing.T, userId int) []string {
+	t.Helper()
+	logs, _, err := model.GetAuditLogs(model.AuditLogFilter{SelfView: true, UserId: userId, Category: model.AuditCategoryOperation},
+		0, 100, common.RoleCommonUser)
+	require.NoError(t, err)
+	notices := make([]string, 0, len(logs))
+	for _, log := range logs {
+		require.NotNil(t, log.Other.Op)
+		params, err := common.Marshal(log.Other.Op.Params)
+		require.NoError(t, err)
+		notices = append(notices, log.Action+" "+string(params))
+	}
+	return notices
+}
+
+// The relay info keeps the applied preference because the consume log records it.
+func TestQuotaTierBillsSubscriptionWhateverThePreference(t *testing.T) {
+	db := useQuotaTierTestDB(t, "quota_tier_billing_preference")
+	t.Cleanup(func() { operation_setting.SetQuotaTierEnabled(false) })
+	require.NoError(t, db.Create(&model.User{Id: 61, Username: "wallet-fan", AffCode: "wallet-fan", Status: common.UserStatusEnabled, Quota: 1000}).Error)
+	require.NoError(t, db.Create(&model.SubscriptionPlan{Id: 1, Title: "v1", Enabled: true, TotalAmount: 500,
+		DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1}).Error)
+	now := time.Now().Unix()
+	sub := &model.UserSubscription{UserId: 61, PlanId: 1, AmountTotal: 500, Status: "active", StartTime: now - 3600, EndTime: now + 86400, Source: "admin"}
+	require.NoError(t, db.Create(sub).Error)
+
+	for _, tc := range []struct {
+		tiers                bool
+		source, appliedPref  string
+		walletLeft, usedLeft int64
+	}{
+		{false, BillingSourceWallet, "wallet_only", 990, 0},
+		{true, BillingSourceSubscription, "subscription_first", 990, 10},
+	} {
+		operation_setting.SetQuotaTierEnabled(tc.tiers)
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{UserId: 61, RequestId: fmt.Sprintf("preference-tiers-%v", tc.tiers), IsPlayground: true,
+			OriginModelName: "m", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+		_, apiErr := NewBillingSession(ctx, info, 10)
+		require.Nil(t, apiErr)
+		assert.Equal(t, tc.source, info.BillingSource, "tiers on: %v", tc.tiers)
+		assert.Equal(t, tc.appliedPref, info.UserSetting.BillingPreference)
+		var user model.User
+		require.NoError(t, db.First(&user, 61).Error)
+		assert.EqualValues(t, tc.walletLeft, user.Quota)
+		require.NoError(t, db.First(sub, sub.Id).Error)
+		assert.Equal(t, tc.usedLeft, sub.AmountUsed)
+	}
+}
+
+// Under quota tiers a trusted key holds 1 unit of the subscription instead of the estimate;
+// limited keys and tiers off still reserve the full estimate.
+func TestQuotaTierSkipsSubscriptionPreConsumeForTrustedKeys(t *testing.T) {
+	db := useQuotaTierTestDB(t, "quota_tier_trusted_subscription")
+	t.Cleanup(func() { operation_setting.SetQuotaTierEnabled(false) })
+	require.NoError(t, db.Create(&model.User{Id: 71, Username: "agent-user", AffCode: "agent-user", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.SubscriptionPlan{Id: 1, Title: "V1", Enabled: true, TotalAmount: 100000,
+		DurationUnit: model.SubscriptionDurationYear, DurationValue: 100}).Error)
+	now := time.Now().Unix()
+	sub := &model.UserSubscription{UserId: 71, PlanId: 1, AmountTotal: 100000, Status: "active", StartTime: now - 3600, EndTime: now + 86400, Source: "admin"}
+	require.NoError(t, db.Create(sub).Error)
+	used := func() int64 {
+		var row model.UserSubscription
+		require.NoError(t, db.First(&row, sub.Id).Error)
+		return row.AmountUsed
+	}
+	open := func(requestId string, unlimited bool, estimate int) (*BillingSession, *relaycommon.RelayInfo) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{UserId: 71, RequestId: requestId, IsPlayground: true, TokenUnlimited: unlimited, OriginModelName: "m"}
+		session, apiErr := NewBillingSession(ctx, info, estimate)
+		require.Nil(t, apiErr)
+		info.Billing = session
+		return session, info
+	}
+
+	operation_setting.SetQuotaTierEnabled(true)
+	session, info := open("trusted", true, 9000)
+	assert.True(t, session.trusted)
+	assert.EqualValues(t, 1, used(), "only a 1-unit hold while the request runs")
+	assert.Equal(t, 1, info.FinalPreConsumedQuota)
+	require.NoError(t, session.Reserve(20000), "a later reserve, like a tiered group refresh, adds nothing")
+	assert.EqualValues(t, 1, used())
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	require.NoError(t, SettleBilling(ctx, info, 300))
+	assert.EqualValues(t, 300, used(), "settled to the actual charge")
+
+	failed, _ := open("trusted-failed", true, 9000)
+	failed.Refund(ctx)
+	require.Eventually(t, func() bool { return used() == 300 }, 5*time.Second, 20*time.Millisecond, "a failed request gives its hold back")
+
+	open("limited-key", false, 9000)
+	assert.EqualValues(t, 9300, used(), "a key below the trust amount still reserves the estimate")
+
+	operation_setting.SetQuotaTierEnabled(false)
+	open("tiers-off", true, 9000)
+	assert.EqualValues(t, 18300, used(), "with tiers off a subscription is refused when used up, so it reserves the estimate")
+}
+
+func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
+	db := useQuotaTierTestDB(t, "raise_used_up_quota_tiers")
+	var err error
 	setQuotaIncreaseNotifyEnv(t, "https://cloud.example.com/notify", "")
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeCNY
 	operation_setting.SetQuotaTierEnabled(true)
@@ -219,8 +339,8 @@ func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 	// An automatic raise is told to the user and to the TL.
 	autoRaised := func(email, name string) quotaIncreaseNotice {
 		return quotaIncreaseNotice{Email: email,
-			Message:       "【Maas平台额度自动提升通知】您已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000，使用不受影响",
-			LeaderMessage: "【Maas平台额度自动提升通知】您的团队成员 " + name + "（" + email + "）已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000，使用不受影响"}
+			Message:       "【Maas平台额度自动提升通知】您本月已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000（使用不受影响）",
+			LeaderMessage: "【Maas平台额度自动提升通知】您的团队成员 " + name + "（" + email + "）本月已使用 ¥3100，原额度 ¥3000 已用完，额度已自动提升至 ¥6000（使用不受影响）"}
 	}
 	require.Equal(t, []quotaIncreaseNotice{autoRaised("zhangsan@example.com", "张三")}, notices)
 
@@ -235,8 +355,15 @@ func TestUsedUpQuotaTierIsRaisedAndNotified(t *testing.T) {
 	assert.Equal(t, []quotaIncreaseNotice{
 		autoRaised("zhangsan@example.com", "张三"),
 		autoRaised("wangwu@example.com", "王五"),
-		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您当前额度已使用超过80%：已使用 ¥2500，总额度 ¥3000，剩余 ¥500。超出额度后仍可正常使用"},
+		{Email: "lisi@example.com", Message: "【Maas平台额度使用提醒】您本月额度已使用超过80%：已使用 ¥2500，本月额度 ¥3000，剩余 ¥500（超出后额度将自动提升并通知TL，使用不受影响）"},
 	}, notices)
+	// Each user's console lists their own notice once.
+	raisedNotice := func(used int) []string {
+		return []string{fmt.Sprintf(`subscription.quota_auto_increase {"amount":410958904,"plan":"v2","previous_amount":205479452,"used":%d}`, used)}
+	}
+	assert.Equal(t, raisedNotice(212_328_767), consoleQuotaNotices(t, 51))
+	assert.Equal(t, raisedNotice(212_328_767), consoleQuotaNotices(t, 53))
+	assert.Equal(t, []string{`subscription.quota_usage_alert {"amount":205479452,"percent":80,"used":171232878}`}, consoleQuotaNotices(t, 52))
 }
 
 func TestNotifyQuotaIncreaseFailures(t *testing.T) {

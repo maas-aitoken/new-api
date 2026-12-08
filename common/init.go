@@ -144,6 +144,9 @@ func InitEnv() {
 	SearchRateLimitNum = GetEnvOrDefault("SEARCH_RATE_LIMIT", 10)
 	SearchRateLimitDuration = int64(GetEnvOrDefault("SEARCH_RATE_LIMIT_DURATION", 60))
 
+	UsageAPIRateLimitNum = GetEnvOrDefault("USAGE_API_RATE_LIMIT", 30)
+	UsageAPIRateLimitDuration = int64(GetEnvOrDefault("USAGE_API_RATE_LIMIT_DURATION", 60))
+
 	HoidcEnabled = GetEnvOrDefaultBool("HOIDC_ENABLED", false)
 	HoidcLoginPage = GetEnvOrDefaultString("HOIDC_LOGIN_PAGE", "")
 	HoidcSsoApi = GetEnvOrDefaultString("HOIDC_SSO_API", "")
@@ -205,6 +208,7 @@ func initConstantEnv() {
 	constant.StreamScannerMaxBufferMB = GetEnvOrDefault("STREAM_SCANNER_MAX_BUFFER_MB", 128)
 	// MaxRequestBodyMB 请求体最大大小（解压后），用于防止超大请求/zip bomb导致内存暴涨
 	constant.MaxRequestBodyMB = GetEnvOrDefault("MAX_REQUEST_BODY_MB", 128)
+	constant.PluginMemoryLimitMB = GetEnvOrDefault("PLUGIN_MEMORY_LIMIT_MB", 512)
 	constant.AnonymousRequestBodyLimitKB = GetEnvOrDefault("ANONYMOUS_REQUEST_BODY_LIMIT_KB", 512)
 	// ForceStreamOption 覆盖请求参数，强制返回usage信息
 	constant.ForceStreamOption = GetEnvOrDefaultBool("FORCE_STREAM_OPTION", true)

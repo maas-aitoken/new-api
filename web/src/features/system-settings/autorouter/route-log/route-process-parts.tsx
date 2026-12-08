@@ -18,13 +18,35 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { LucideIcon } from 'lucide-react'
 import { Fragment, type ReactNode } from 'react'
+import { useTranslation } from 'react-i18next'
 
 import { ChainOfThoughtStep } from '@/components/ai-elements/chain-of-thought'
 import { StatusBadge } from '@/components/status-badge'
+import { Button } from '@/components/ui/button'
 
 import type { RouteTone } from './labels'
 
 export type FactRow = [label: string, value: ReactNode]
+
+/** The failure of an attempt: a link to the usage logs of the request, or plain text without one. */
+export function ErrorEntry(props: { onOpenErrorLog?: () => void }) {
+  const { t } = useTranslation()
+  if (!props.onOpenErrorLog) {
+    return <span className='text-destructive font-mono text-xs'>error</span>
+  }
+  return (
+    <Button
+      type='button'
+      variant='link'
+      size='xs'
+      className='text-destructive h-auto p-0 font-mono text-xs'
+      aria-label={t('View error in usage logs')}
+      onClick={props.onOpenErrorLog}
+    >
+      error
+    </Button>
+  )
+}
 
 export function ToneBadge(props: { tone: RouteTone; label: string }) {
   return (

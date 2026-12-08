@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, test, vi } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
@@ -30,6 +30,16 @@ import type {
   RouteTrace,
   RouteTraceMode,
 } from '../types'
+
+const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useNavigate: () => navigate,
+}))
+
+afterEach(() => {
+  navigate.mockReset()
+})
 
 const logItem = {
   id: 1,
@@ -1116,7 +1126,16 @@ test('a channel-capacity comparison omits historical request counts and explains
   expect(
     screen.queryByRole('columnheader', { name: 'Requests' })
   ).not.toBeInTheDocument()
-  expect(screen.getByRole('columnheader', { name: 'Samples' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'Samples' })
+  ).not.toBeInTheDocument()
+  expect(screen.getByRole('columnheader', { name: 'TTFT' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'TTFT score' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('columnheader', { name: 'TTFT penalty' })
+  ).not.toBeInTheDocument()
   expect(
     screen.getByText(
       'Capacity is the lowest remaining fraction of configured RPM, TPM and in-flight limits. Scheduler and affinity use their concrete channel; native estimates use first-attempt probabilities. No effective limit or estimate means full capacity; an exhausted pool means none.'
@@ -1124,7 +1143,7 @@ test('a channel-capacity comparison omits historical request counts and explains
   ).toBeVisible()
 })
 
-test('a historical request-share comparison keeps its request and outcome evidence', async () => {
+test('a historical request-share comparison keeps its request evidence', async () => {
   const historical = structuredClone(routed) as RouteLog
   const band = historical.detail?.result?.pick?.band
   if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
@@ -1135,15 +1154,68 @@ test('a historical request-share comparison keeps its request and outcome eviden
 
   await screen.findByText('Chosen')
   expect(screen.getByRole('columnheader', { name: 'Requests' })).toBeVisible()
-  expect(screen.getByRole('columnheader', { name: 'Samples' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'Samples' })
+  ).not.toBeInTheDocument()
   const chosenRow = screen.getByText('Chosen').closest('tr') as HTMLElement
   expect(within(chosenRow).getByText('0')).toBeVisible()
-  expect(within(chosenRow).getByText('20')).toBeVisible()
   expect(
     screen.getByText(
-      'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes; Samples shows the evidence strength.'
+      'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes.'
     )
   ).toBeVisible()
+})
+
+test('a comparison with measured TTFT shows each model’s time', async () => {
+  const measured = structuredClone(routed) as RouteLog
+  const band = measured.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].ttft_ms = 800
+  band[0].ttft_samples = 20
+  band[1].ttft_ms = 1600
+  band[1].ttft_samples = 20
+  if (!measured.detail?.result?.pick) throw new Error('the fixture has no pick')
+  measured.detail.result.pick.ttft_reference_ms = 800
+  measured.detail.result.pick.ttft_penalty = 0.15
+  mockLog(measured)
+  renderDrawer({})
+
+  await screen.findByText('Chosen')
+  const chosenRow = screen.getByText('Chosen').closest('tr') as HTMLElement
+  expect(within(chosenRow).getByText('0.8 s')).toBeVisible()
+  const otherRow = screen.getByText('haiku').closest('tr') as HTMLElement
+  expect(within(otherRow).getByText('1.6 s')).toBeVisible()
+  expect(within(otherRow).queryByText('0.6000')).not.toBeInTheDocument()
+  expect(
+    screen.getByText(
+      'TTFT score is the fastest TTFT 0.8 s divided by each model’s own; a model loses (1 - score) times the latency weight 0.1500.'
+    )
+  ).toBeVisible()
+})
+
+test('a model with no measured TTFT sorts last in both directions like the dash it shows', async () => {
+  const user = userEvent.setup()
+  const unmeasured = structuredClone(routed) as RouteLog
+  const band = unmeasured.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].ttft_ms = 2400
+  band[1].ttft_ms = 0
+  mockLog(unmeasured)
+  renderDrawer({})
+
+  const models = () =>
+    screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.querySelector('span.font-mono')?.textContent)
+
+  await screen.findByText('Chosen')
+  const otherRow = screen.getByText('haiku').closest('tr') as HTMLElement
+  expect(within(otherRow).getByText('-')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'TTFT' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+  await user.click(screen.getByRole('button', { name: 'TTFT: Descending' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
 })
 
 test('a compacted current comparison states its retained count and omitted probability', async () => {
@@ -1386,3 +1458,274 @@ test('non-finite metric values sort last in both directions, and switching reque
   await screen.findByRole('columnheader', { name: 'Price discount' })
   expect(models()).toEqual(['sonnet', 'haiku'])
 })
+
+test('a failed initial attempt shows a red indicator and a clickable error under the model that opens usage logs for the request', async () => {
+  const user = userEvent.setup()
+  const onClose = vi.fn()
+  const retriedLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-retry-1',
+    outcome: 'routed',
+    model: 'glm-5.3-flash',
+    effort: 'high',
+    detail: {
+      result: {
+        resolved_model: 'glm-5.3-flash',
+        model: 'glm-5.3-flash',
+        profile: 'code.build',
+        source: 'jev',
+        preference: 'balanced',
+        effort: 'high',
+        effort_in_body: true,
+        effort_action: 'set',
+        applied_effort: 'high',
+        decision: routed.detail?.result?.decision,
+        pick: {
+          chosen: 'deepseek-v4.1-flash-1017',
+          dimensions,
+          band: [
+            candidate('deepseek-v4.1-flash-1017', 0.95, 2, 0.7),
+            candidate('glm-5.3-flash', 0.92, 1, 0.3),
+          ],
+        },
+      },
+      trace: {
+        ...routedTrace,
+        ladder: [
+          {
+            profile: 'code.build',
+            models: 2,
+            outcome: 'compared',
+            model: 'deepseek-v4.1-flash-1017',
+          },
+        ],
+      },
+      attempts: [
+        {
+          retry_index: 0,
+          route: {
+            profile: 'code.build',
+            model: 'deepseek-v4.1-flash-1017',
+            effort: 'high',
+          },
+          resolved_model: 'deepseek-v4.1-flash-1017',
+          status: 'failed',
+          ladder: [
+            {
+              profile: 'code.build',
+              models: 2,
+              outcome: 'compared',
+              model: 'deepseek-v4.1-flash-1017',
+            },
+          ],
+        },
+        {
+          retry_index: 1,
+          route: {
+            profile: 'code.build',
+            model: 'glm-5.3-flash',
+            effort: 'high',
+          },
+          resolved_model: 'glm-5.3-flash',
+          status: 'succeeded',
+          ladder: [
+            {
+              profile: 'code.build',
+              models: 2,
+              outcome: 'compared',
+              model: 'glm-5.3-flash',
+              skipped: [
+                {
+                  model: 'deepseek-v4.1-flash-1017',
+                  score: 0.95,
+                  reason: 'unavailable',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  }
+  mockLog(retriedLog)
+  renderDrawer({ requestId: 'req-retry-1', onClose })
+
+  const failedStepModel = await screen.findByText('→ deepseek-v4.1-flash-1017')
+  expect(failedStepModel).toHaveClass('text-destructive')
+
+  // 重试 #1 的模型已在基准候选表内，不再单独渲染榜单行，只并入这张表。
+  expect(screen.queryByText('→ glm-5.3-flash')).not.toBeInTheDocument()
+
+  // 重试并入基准候选表：失败模型标红并带 error，成功模型保留 Chosen 徽标。
+  expect(screen.queryByText('Failed')).not.toBeInTheDocument()
+  expect(screen.getByText('Chosen')).toBeVisible()
+  const failedBandRow = screen
+    .getAllByRole('row')
+    .find((row) => row.textContent?.includes('deepseek-v4.1-flash-1017'))
+  expect(failedBandRow).toHaveClass('bg-destructive/10')
+
+  const errorButtons = screen.getAllByRole('button', {
+    name: 'View error in usage logs',
+  })
+  expect(errorButtons.length).toBeGreaterThanOrEqual(1)
+  expect(errorButtons[0]).toHaveTextContent('error')
+
+  await user.click(errorButtons[0])
+  expect(onClose).toHaveBeenCalledTimes(1)
+  expect(navigate).toHaveBeenCalledWith({
+    to: '/usage-logs/$section',
+    params: { section: 'common' },
+    search: { requestId: 'req-retry-1' },
+  })
+})
+
+test('when an inherited route fails and retries by comparing models, both attempts and the final failure state are shown', async () => {
+  const allFailedLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-all-failed',
+    outcome: 'failed',
+    model: '',
+    effort: '',
+    detail: {
+      result: {
+        resolved_model: 'deepseek-v4.1-flash-1017',
+        model: 'deepseek-v4.1-flash-1017',
+        source: 'inherit',
+        preference: 'balanced',
+      },
+      trace: {
+        request: {
+          protocol: 'chat',
+          human_turns: 2,
+          text_runes: 20,
+          session: true,
+        },
+        judgment: 'session',
+      },
+      error: 'upstream timeout',
+      attempts: [
+        {
+          retry_index: 0,
+          route: { model: 'deepseek-v4.1-flash-1017' },
+          resolved_model: 'deepseek-v4.1-flash-1017',
+          status: 'failed',
+        },
+        {
+          retry_index: 1,
+          route: { profile: 'code', model: 'glm-5.3-flash' },
+          resolved_model: 'glm-5.3-flash',
+          status: 'failed',
+          ladder: [
+            {
+              profile: 'code',
+              models: 1,
+              outcome: 'first_available',
+              model: 'glm-5.3-flash',
+            },
+          ],
+        },
+      ],
+    },
+  }
+  mockLog(allFailedLog)
+  renderDrawer({ requestId: 'req-all-failed' })
+
+  expect(await screen.findByText('→ deepseek-v4.1-flash-1017')).toHaveClass(
+    'text-destructive'
+  )
+  expect(screen.getByText('→ glm-5.3-flash')).toHaveClass('text-destructive')
+  // inherit 首轮没有候选表，两个失败尝试各带一个 error 入口。
+  expect(
+    screen.getAllByRole('button', { name: 'View error in usage logs' })
+  ).toHaveLength(2)
+  expect(screen.getByText('upstream timeout')).toBeVisible()
+  expect(screen.queryByText('Routed to')).not.toBeInTheDocument()
+})
+
+test('minimal fallback detail without trace still renders attempts, and compacted ladders keep the candidate table without crashing on malformed entries', async () => {
+  const minimalFallbackLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-minimal-attempts',
+    outcome: 'routed',
+    model: 'glm-5.3-flash',
+    detail: {
+      result: {
+        resolved_model: 'glm-5.3-flash',
+        model: 'glm-5.3-flash',
+        pick: {
+          chosen: 'deepseek-v4.1-flash-1017',
+          dimensions,
+          band: [
+            candidate('deepseek-v4.1-flash-1017', 0.95, 2, 0.7),
+            candidate('glm-5.3-flash', 0.92, 1, 0.3),
+          ],
+        },
+      },
+      attempts: [
+        {
+          retry_index: 0,
+          route: undefined as unknown as { model: string },
+          resolved_model: 'deepseek-v4.1-flash-1017',
+          status: 'failed',
+        },
+        {
+          retry_index: 1,
+          route: { model: 'glm-5.3-flash' },
+          resolved_model: 'glm-5.3-flash',
+          status: 'succeeded',
+        },
+      ],
+      truncated: {
+        fields: ['attempts.ladder', 'trace.ladder'],
+      },
+    },
+  }
+  mockLog(minimalFallbackLog)
+  renderDrawer({ requestId: 'req-minimal-attempts' })
+
+  expect(await screen.findByText('Model selection')).toBeVisible()
+  expect(screen.getByText('→ deepseek-v4.1-flash-1017')).toHaveClass(
+    'text-destructive'
+  )
+  expect(screen.getByText('Retry #1')).toBeVisible()
+  expect(screen.getByText('Chosen')).toBeVisible()
+  const failedRow = screen
+    .getAllByRole('row')
+    .find((row) => row.textContent?.includes('deepseek-v4.1-flash-1017'))
+  expect(failedRow).toHaveClass('bg-destructive/10')
+})
+
+test('non-array pick.band in corrupted detail does not crash selection rendering', async () => {
+  const corruptedBandLog: RouteLog = {
+    ...logItem,
+    request_id: 'req-corrupted-band',
+    outcome: 'routed',
+    model: 'glm-5.3-flash',
+    detail: {
+      result: {
+        resolved_model: 'glm-5.3-flash',
+        model: 'glm-5.3-flash',
+        pick: {
+          chosen: 'sonnet',
+          dimensions,
+          band: { length: 1 } as unknown as ReturnType<typeof candidate>[],
+        },
+      },
+      trace: routedTrace,
+      attempts: [
+        {
+          retry_index: 0,
+          route: { profile: 'code.build', model: 'sonnet' },
+          resolved_model: 'sonnet',
+          status: 'succeeded',
+        },
+      ],
+    },
+  }
+  mockLog(corruptedBandLog)
+  renderDrawer({ requestId: 'req-corrupted-band' })
+
+  expect(await screen.findByText('Model selection')).toBeVisible()
+  expect(screen.getByText('Routed to')).toBeVisible()
+})
+
