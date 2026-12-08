@@ -93,12 +93,12 @@ notify.quota_low_gotify: "{{.Prompt}}，目前剩餘額度為 {{.Quota}}，請�
 notify.quota_low_email: "{{.Prompt}}，目前剩餘額度為 {{.Quota}}，為了不影響您的使用，請及時儲值。<br/>儲值連結：<a href='{{.Link}}'>{{.Link}}</a>"
 
 # Quota increase notices sent to the cloud platform
-notify.quota_increased: "【Maas平台使用者提額通知】{{.Name}}（{{.Email}}）申請提額，額度已由 {{.From}} 提升至 {{.To}}"
-notify.quota_increased_first: "【Maas平台使用者提額通知】{{.Name}}（{{.Email}}）申請提額，額度已提升至 {{.To}}"
-notify.quota_auto_increased: "【Maas平台額度自動提升通知】您已使用 {{.Used}}，原額度 {{.From}} 已用完，額度已自動提升至 {{.To}}。(使用不受影響)"
-notify.quota_auto_increased_leader: "【Maas平台額度自動提升通知】您的團隊成員 {{.Name}}（{{.Email}}）已使用 {{.Used}}，原額度 {{.From}} 已用完，額度已自動提升至 {{.To}}。(使用不受影響)"
+notify.quota_increased: "【Maas平台使用者提額通知】您的團隊成員 {{.Name}}（{{.Email}}）申請提額，額度已由 {{.From}} 提升至 {{.To}}（已生效，無需處理）"
+notify.quota_increased_first: "【Maas平台使用者提額通知】您的團隊成員 {{.Name}}（{{.Email}}）申請提額，額度已提升至 {{.To}}（已生效，無需處理）"
+notify.quota_auto_increased: "【Maas平台額度自動提升通知】您本月已使用 {{.Used}}，原額度 {{.From}} 已用完，額度已自動提升至 {{.To}}（使用不受影響）"
+notify.quota_auto_increased_leader: "【Maas平台額度自動提升通知】您的團隊成員 {{.Name}}（{{.Email}}）本月已使用 {{.Used}}，原額度 {{.From}} 已用完，額度已自動提升至 {{.To}}（使用不受影響）"
 notify.quota_unlimited: "不限"
-notify.quota_usage_alert: "【Maas平台額度使用提醒】您目前額度已使用超過{{.Percent}}%：已使用 {{.Used}}，總額度 {{.Total}}，剩餘 {{.Remaining}}。(超出後將自動升級額度並通知TL)"
+notify.quota_usage_alert: "【Maas平台額度使用提醒】您本月額度已使用超過{{.Percent}}%：已使用 {{.Used}}，本月額度 {{.Total}}，剩餘 {{.Remaining}}（超出後額度將自動提升並通知TL，使用不受影響）"
 
 # Resource pool water level notices sent to the WeCom group bot
 resource_pool.alert_header: "【資源池水位告警】{{.Site}} {{.Time}}"
