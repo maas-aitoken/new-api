@@ -33,6 +33,7 @@ func adminToken(c *gin.Context) (*model.Token, bool) {
 func AdminListTokens(c *gin.Context) {
 	filter := model.AdminTokenFilter{
 		Keyword: c.Query("keyword"),
+		Owner:   c.Query("owner"),
 		Key:     c.Query("token"),
 	}
 	if userIdParam := c.Query("user_id"); userIdParam != "" {

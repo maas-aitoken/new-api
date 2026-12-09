@@ -9,8 +9,9 @@ import (
 
 // AdminTokenFilter root 视角的令牌筛选，不限定归属人。
 type AdminTokenFilter struct {
-	UserId      int // 0 表示不限用户
-	Keyword     string
+	UserId      int    // 0 表示不限用户
+	Keyword     string // 按 Key 名称模糊搜
+	Owner       string // 按归属人用户名/显示名模糊搜
 	Key         string
 	Scene       common.TokenScene
 	RoutingMode common.TokenRoutingMode
@@ -27,6 +28,15 @@ func (f AdminTokenFilter) apply(query *gorm.DB) (*gorm.DB, error) {
 			return nil, err
 		}
 		query = query.Where("name LIKE ? ESCAPE '!'", pattern)
+	}
+	if f.Owner != "" {
+		pattern, err := sanitizeLikePattern(f.Owner)
+		if err != nil {
+			return nil, err
+		}
+		ownerSub := DB.Model(&User{}).Select("id").
+			Where("username LIKE ? ESCAPE '!' OR display_name LIKE ? ESCAPE '!'", pattern, pattern)
+		query = query.Where("user_id IN (?)", ownerSub)
 	}
 	if f.Key != "" {
 		pattern, err := sanitizeLikePattern(strings.TrimPrefix(f.Key, "sk-"))
