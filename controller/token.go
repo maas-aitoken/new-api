@@ -94,6 +94,8 @@ func (r tokenRequest) validAutoPreference() bool {
 type tokenResponse struct {
 	*model.Token
 	AutoGroups []string `json:"auto_groups"`
+	// GrantedGroups 管理员授权给这把 Key 的分组
+	GrantedGroups []string `json:"granted_groups,omitempty"`
 	// ModelChannels: 模型公开名 -> 锁定的 channel id 列表
 	ModelChannels map[string][]int `json:"model_channels,omitempty"`
 	// ModelChannelNames: channel id -> 渠道名
@@ -166,6 +168,7 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	return &tokenResponse{
 		Token:             &maskedToken,
 		AutoGroups:        autoGroups,
+		GrantedGroups:     token.GetGrantedGroups(),
 		ModelChannels:     channelMap,
 		ModelChannelNames: channelNames,
 		PreferenceMode:    token.GetRoutingPreferenceMode(),
@@ -642,7 +645,8 @@ func GetSelfModelChannels(c *gin.Context) {
 		return
 	}
 	userGroup, _ := model.GetUserGroup(userId, false)
-	if !operation_setting.ChannelLockAllowedForGroup(userGroup) {
+	isAdmin := c.GetInt("role") >= common.RoleAdminUser
+	if !isAdmin && !operation_setting.ChannelLockAllowedForGroup(userGroup) {
 		common.ApiErrorT(c, "Channel selection is not enabled for your group")
 		return
 	}
@@ -652,13 +656,13 @@ func GetSelfModelChannels(c *gin.Context) {
 	var targetGroups []string
 	if group == "auto" {
 		autoGroups := service.GetUserAutoGroup(userGroup)
-		if _, ok := service.GetUserUsableGroups(userGroup)["auto"]; !ok && len(autoGroups) == 0 {
+		if _, ok := service.GetUserUsableGroups(userGroup)["auto"]; !ok && len(autoGroups) == 0 && !isAdmin {
 			common.ApiErrorT(c, "Channel selection is not enabled for this group")
 			return
 		}
 		targetGroups = autoGroups
 	} else {
-		if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok {
+		if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok && !isAdmin {
 			common.ApiErrorT(c, "Channel selection is not enabled for this group")
 			return
 		}
@@ -841,6 +845,11 @@ func DeleteToken(c *gin.Context) {
 	}
 	params := tokenAuditParams(c)
 	params["id"], params["name"] = token.Id, token.Name
+	if token.ConfigLocked {
+		params["failure_reason"] = "config_locked"
+		common.ApiErrorT(c, "This key is locked by an administrator and cannot be deleted")
+		return
+	}
 	err = token.Delete()
 	if err != nil {
 		common.ApiError(c, err)
@@ -895,6 +904,11 @@ func UpdateToken(c *gin.Context) {
 		// 非创建人代操作时留下可归因的审计字段
 		params["target_user_id"] = cleanToken.UserId
 		params["acted_as"] = model.TokenRoleFor(cleanToken, userId)
+	}
+	if cleanToken.ConfigLocked && statusOnly == "" {
+		params["failure_reason"] = "config_locked"
+		common.ApiErrorT(c, "This key is locked by an administrator and its configuration cannot be changed")
+		return
 	}
 	params["name"] = cleanToken.Name
 	previous := *cleanToken
@@ -1226,12 +1240,18 @@ func attachTokenMonthlyUsage(responses []*tokenResponse) {
 		common.SysError(common.LogText("failed to load token monthly usage: %s", err.Error()))
 		return
 	}
+	periodStart := model.MonthlyQuotaPeriodStart()
 	for _, response := range responses {
 		if response == nil || response.Token == nil {
 			continue
 		}
 		row := usage[response.Id]
-		response.MonthlyCalls, response.MonthlyQuota = &row.Calls, &row.Quota
+		response.MonthlyCalls = &row.Calls
+		monthlyQuota := int64(0)
+		if response.Token.MonthlyResetAt >= periodStart {
+			monthlyQuota = int64(response.Token.MonthlyQuotaUsed)
+		}
+		response.MonthlyQuota = &monthlyQuota
 	}
 }
 

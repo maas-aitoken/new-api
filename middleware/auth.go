@@ -640,8 +640,7 @@ func TokenAuth() func(c *gin.Context) {
 		userGroup := userCache.Group
 		tokenGroup := token.Group
 		if tokenGroup != "" {
-			// check common.UserUsableGroups[userGroup]
-			if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok {
+			if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok && !token.HasGrantedGroup(tokenGroup) {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupForbidden, map[string]any{"Group": tokenGroup}))
 				return
 			}
@@ -699,6 +698,10 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	c.Set("token_unlimited_quota", token.UnlimitedQuota)
 	if !token.UnlimitedQuota {
 		c.Set("token_quota", token.RemainQuota)
+	}
+	common.SetContextKey(c, constant.ContextKeyTokenMonthlyQuotaLimit, token.MonthlyQuotaLimit)
+	if granted := token.GetGrantedGroups(); len(granted) > 0 {
+		common.SetContextKey(c, constant.ContextKeyTokenGrantedGroups, granted)
 	}
 	if token.ModelLimitsEnabled {
 		c.Set("token_model_limit_enabled", true)
