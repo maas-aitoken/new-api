@@ -357,6 +357,10 @@ func SetApiRouter(router *gin.Engine) {
 			tokenAdminRoute.GET("", controller.AdminListTokens)
 			tokenAdminRoute.PATCH("/:id/status", controller.AdminUpdateTokenStatus)
 			tokenAdminRoute.PATCH("/:id/rate-limit", controller.AdminUpdateTokenRateLimit)
+			tokenAdminRoute.PATCH("/:id/quota-limit", controller.AdminUpdateTokenQuotaLimit)
+			tokenAdminRoute.GET("/group-models", controller.AdminListGroupModels)
+			tokenAdminRoute.POST("", controller.AdminCreateToken)
+			tokenAdminRoute.PUT("/:id", controller.AdminUpdateTokenConfig)
 			tokenAdminRoute.DELETE("/:id", controller.AdminDeleteToken)
 		}
 
