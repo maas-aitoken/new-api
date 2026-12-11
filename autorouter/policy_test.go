@@ -52,7 +52,7 @@ func TestSelectRoute(t *testing.T) {
 	}{
 		{"task picks model, difficulty picks effort", decide("code.build", 2, 1, 0.1), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "medium"}, false, true},
 		{"simple question", decide("general.chat", 1, 1, 0.1), nil, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
-		{"larger model benefit raises effort", decide("code.build", 3, 1, 0.7), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
+		{"larger model benefit does not raise effort without a previous route to raise from", decide("code.build", 3, 1, 0.7), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "high"}, false, true},
 		{"rung past the table uses the last effort", decide("code.build", 6, 1, 0.1), nil, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
 		{"skips unavailable task model", decide("code.build", 1, 1, 0.1), nil, []string{"coder-b-low", "general"}, Route{Profile: "code.build", Model: "coder-b", Effort: "low"}, false, true},
 		{"unavailable task models use the class", decide("code.ops", 1, 1, 0.1), nil, []string{"code-class", "general"}, Route{Profile: "code", Model: "code-class", Effort: "low"}, false, true},
@@ -67,8 +67,9 @@ func TestSelectRoute(t *testing.T) {
 		{"repeated dissatisfaction keeps raising above the previous effort", decide("general.chat", 1, 0.1, 0.7), &Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, nil, Route{Profile: "code.build", Model: "coder", Effort: "max"}, false, true},
 		{"a difficulty already above the previous effort is not raised again", decide("code.build", 4, 0.1, 0.7), &Route{Profile: "code.build", Model: "coder", Effort: "medium"}, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
 		{"larger model benefit raises an unknown task above the previous effort", decide(TaskTypeUnknown, 1, 0.1, 0.7), coderHigh, nil, Route{Profile: "code.build", Model: "coder", Effort: "xhigh"}, false, true},
-		{"larger model benefit raises an unknown task without previous on the defaults", decide(TaskTypeUnknown, 2, 1, 0.7), nil, nil, Route{Model: "general", Effort: "high"}, false, true},
+		{"larger model benefit does not raise an unknown task without previous on the defaults", decide(TaskTypeUnknown, 2, 1, 0.7), nil, nil, Route{Model: "general", Effort: "medium"}, false, true},
 		{"new task switches model", decide("general.chat", 1, 0.9, 0.1), coderHigh, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
+		{"a new route's larger model benefit does not raise its effort", decide("general.chat", 1, 0.9, 0.7), coderHigh, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
 		{"continuation leaves an unavailable model", decide("general.chat", 1, 0.1, 0.1), coderHigh, []string{"chat"}, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
 		{"unknown inherits previous", decide(TaskTypeUnknown, 1, 0.1, 0.1), coderHigh, nil, *coderHigh, true, true},
 		{"low probability still leaves the previous route", &Decision{TaskType: "general.chat", TaskTypeProbability: 0.3, Difficulty: 1}, coderHigh, nil, Route{Profile: "general.chat", Model: "chat", Effort: "low"}, false, true},
@@ -128,7 +129,7 @@ func TestSelectRouteJudgesOverridingAndFallbackCandidatesSeparately(t *testing.T
 	assert.Equal(t, Route{Model: "coder", Effort: "high"}, route, "上一轮的 coder 只在 overridable 下可用，仍沿用它")
 	route, _, ok, _ = SelectRoute(unknown, nil, policy, candidates, nil)
 	assert.True(t, ok)
-	assert.Equal(t, Route{Model: "general", Effort: "high"}, route, "没有上一轮时按 overridable 取默认模型")
+	assert.Equal(t, Route{Model: "general", Effort: "medium"}, route, "没有上一轮时按 overridable 取默认模型，收益不升档")
 }
 
 func pickForTest(models []string, scores map[string]float64, weight float64, available func(string) bool, price func(string) (float64, bool), costs func([]string) (map[string]Cost, *PreviewOutcome), why ...func(string) string) (Pick, bool) {
@@ -198,6 +199,92 @@ func TestPickModelsScoresAllDimensionsAndSamples(t *testing.T) {
 	assert.Equal(t, int64(100), busy.Samples)
 	assert.InDelta(t, 0.8439784598, idle.Utility, 1e-9)
 	assert.InDelta(t, 0.5108412610, busy.Utility, 1e-9)
+}
+
+func TestPickModelsScoresTtftAgainstTheFastestModel(t *testing.T) {
+	latency := func(w float64) *float64 { return &w }
+	for _, tt := range []struct {
+		name       string
+		latency    *float64
+		scores     map[string]float64
+		ttft       map[string]int64
+		samples    int64
+		wantChosen string
+		wantRefMs  int64
+		wantScore  map[string]float64
+	}{
+		{
+			name:       "twice as slow scores half and loses half the weight",
+			scores:     map[string]float64{"fast": 0.9, "slow": 0.9},
+			ttft:       map[string]int64{"fast": 1000, "slow": 2000},
+			wantChosen: "fast",
+			wantRefMs:  1000,
+			wantScore:  map[string]float64{"fast": 1, "slow": 0.5},
+		},
+		{
+			name:       "a much slower top model gives way to the next one",
+			scores:     map[string]float64{"top": 0.9521, "next": 0.8692},
+			ttft:       map[string]int64{"top": 12000, "next": 300},
+			wantChosen: "next",
+			wantRefMs:  300,
+			wantScore:  map[string]float64{"top": 0.025, "next": 1},
+		},
+		{
+			name:       "a zero latency weight turns TTFT off",
+			latency:    latency(0),
+			scores:     map[string]float64{"top": 0.95, "next": 0.90},
+			ttft:       map[string]int64{"top": 12000, "next": 300},
+			wantChosen: "top",
+			wantRefMs:  300,
+			wantScore:  map[string]float64{"top": 0.025, "next": 1},
+		},
+		{
+			name:       "too few samples are not compared",
+			scores:     map[string]float64{"top": 0.95, "next": 0.90},
+			ttft:       map[string]int64{"top": 12000, "next": 300},
+			samples:    ttftMinSamples - 1,
+			wantChosen: "top",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var models []string
+			for model := range tt.scores {
+				models = append(models, model)
+			}
+			slices.Sort(models)
+			samples := tt.samples
+			if samples == 0 {
+				samples = ttftMinSamples
+			}
+			metrics := func([]string) map[string]MetricSample {
+				result := map[string]MetricSample{}
+				for _, model := range models {
+					sample := MetricSample{Successes: 10}
+					if ms, found := tt.ttft[model]; found {
+						sample.TtftSumMs, sample.TtftCount = ms*samples, samples
+					}
+					result[model] = sample
+				}
+				return result
+			}
+			weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Latency: tt.latency}
+			pick, ok := pickModels(models, tt.scores, weights, func(string) bool { return true },
+				func(string) (float64, bool) { return 1, true }, nil, metrics, nil)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantChosen, pick.Chosen)
+			assert.Equal(t, tt.wantRefMs, pick.TtftReferenceMs)
+			assert.InDelta(t, weights.LatencyWeight(), pick.TtftPenalty, 1e-9)
+			for _, candidate := range pick.Band {
+				want := tt.wantScore[candidate.Model]
+				assert.InDelta(t, want, candidate.TtftScore, 1e-9, candidate.Model)
+				if want > 0 {
+					assert.InDelta(t, pick.TtftPenalty*(1-want), candidate.TtftPenalty, 1e-9, candidate.Model)
+				} else {
+					assert.Zero(t, candidate.TtftPenalty, candidate.Model)
+				}
+			}
+		})
+	}
 }
 
 func TestPickModelsNormalizesFourDimensionWeights(t *testing.T) {
@@ -690,10 +777,10 @@ func TestSelectRouteTrace(t *testing.T) {
 		assert.Equal(t, []LadderStep{{Profile: "general.chat", Models: 1, Outcome: OutcomeFirstAvailable, Model: "chat"}}, trace.Ladder)
 	})
 
-	t.Run("a large benefit from a bigger model raises the effort one rung", func(t *testing.T) {
+	t.Run("a large benefit from a bigger model does not raise the effort without a previous route", func(t *testing.T) {
 		route, trace := run(decide("code.build", 2, 1, 0.7), nil, candidates)
-		assert.Equal(t, "high", route.Effort)
-		assert.Equal(t, &EffortTrace{Difficulty: 2, Base: "medium", Benefit: ptr(0.7), Threshold: 0.5, Upgraded: true}, trace.Effort)
+		assert.Equal(t, "medium", route.Effort)
+		assert.Equal(t, &EffortTrace{Difficulty: 2, Base: "medium", Benefit: ptr(0.7), Threshold: 0.5}, trace.Effort)
 	})
 
 	t.Run("a difficulty one rung above the previous effort counts as the raise", func(t *testing.T) {

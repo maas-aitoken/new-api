@@ -98,7 +98,7 @@ type InstructionPayload struct {
 	SessionKeySource string `json:"session_key_source,omitempty"`
 	HumanTurns       int    `json:"human_turns"`
 	IsAgent          bool   `json:"is_agent,omitempty"`
-	IsAuxiliary      bool   `json:"is_auxiliary,omitempty"`
+	IsCompaction     bool   `json:"is_compaction,omitempty"`
 }
 
 // TurnSignals 表达单靠消息正文难以直接获知的跨轮前缀重合度与当前步态。
@@ -296,10 +296,12 @@ type SanitizedPart struct {
 	Signed      bool   `json:"signed,omitempty"`
 }
 
-// MetricSample 是模型近 5 分钟的成败计数快照。
+// MetricSample 是模型近 5 分钟的成败与 TTFT 聚合快照。
 type MetricSample struct {
 	Successes int64 `json:"successes"`
 	Failures  int64 `json:"failures"`
+	TtftSumMs int64 `json:"ttft_sum_ms,omitempty"`
+	TtftCount int64 `json:"ttft_count,omitempty"`
 }
 
 // CatalogModel 汇总一个基础模型的分词家族、定价、容量上限、渠道分布与运行时指标。
