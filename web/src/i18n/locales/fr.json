@@ -8831,6 +8831,7 @@
     "No routing process details were stored for this request": "Aucun détail du processus de routage n’a été enregistré pour cette requête",
     "Platform cost weights": "Poids de coût de la plateforme",
     "Pool pressure": "Pression du pool",
+    "Skipped after failing in this conversation: {{models}}": "Ignorés après un échec dans cette conversation : {{models}}",
     "Previous model {{model}} is within the no-premium knee.": "Le modèle précédent {{model}} reste sous le seuil sans supplément.",
     "Previous model {{model}} was not reused: pool pressure {{value}} exceeds the knee {{knee}}.": "Le modèle précédent {{model}} n’a pas été réutilisé : la pression du pool {{value}} dépasse le seuil {{knee}}.",
     "Quality weight": "Poids de qualité",

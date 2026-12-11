@@ -8831,6 +8831,7 @@
     "No routing process details were stored for this request": "Không có chi tiết quy trình định tuyến nào được lưu cho yêu cầu này",
     "Platform cost weights": "Trọng số chi phí của nền tảng",
     "Pool pressure": "Áp lực nhóm tài nguyên",
+    "Skipped after failing in this conversation: {{models}}": "Đã bỏ qua vì từng lỗi trong cuộc hội thoại này: {{models}}",
     "Previous model {{model}} is within the no-premium knee.": "Mô hình trước {{model}} vẫn trong ngưỡng không áp dụng phụ phí.",
     "Previous model {{model}} was not reused: pool pressure {{value}} exceeds the knee {{knee}}.": "Không tái sử dụng mô hình trước {{model}}: áp lực nhóm tài nguyên {{value}} vượt ngưỡng {{knee}}.",
     "Quality weight": "Trọng số chất lượng",

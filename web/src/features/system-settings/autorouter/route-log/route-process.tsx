@@ -113,6 +113,7 @@ function ProcessStep(props: {
           attempts={attempts}
           pick={result?.pick}
           pressure={trace?.continuation ? undefined : trace?.previous_pressure}
+          failedModels={trace?.failed_models}
           truncated={truncated}
           onOpenErrorLog={props.onOpenErrorLog}
         />

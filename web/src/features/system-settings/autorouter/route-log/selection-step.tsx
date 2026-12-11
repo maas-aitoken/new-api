@@ -174,11 +174,13 @@ export function SelectionStep(props: {
   attempts?: RouteAttempt[]
   pick?: RoutePick
   pressure?: RoutePreviousPressure
+  failedModels?: string[]
   truncated?: RouteLogTruncation
   onOpenErrorLog?: () => void
 }) {
   const { t } = useTranslation()
   const attempts = props.attempts ?? []
+  const failedModels = props.failedModels ?? []
   // 各模型的最终结果：同模型任一次尝试成功即成功。
   const outcomes = new Map<string, RouteAttemptStatus>()
   for (const attempt of attempts) {
@@ -203,6 +205,13 @@ export function SelectionStep(props: {
 
   return (
     <StepFrame icon={ListOrdered} title={t('Model selection')}>
+      {failedModels.length > 0 && (
+        <p className='text-muted-foreground text-xs'>
+          {t('Skipped after failing in this conversation: {{models}}', {
+            models: failedModels.join(', '),
+          })}
+        </p>
+      )}
       {props.pressure && !props.pressure.reused && (
         <p className='text-muted-foreground text-xs'>
           {t(

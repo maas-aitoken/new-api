@@ -66,6 +66,9 @@ type Trace struct {
 	Continuation *Continuation `json:"continuation,omitempty"`
 	Effort       *EffortTrace  `json:"effort,omitempty"`
 	Ladder       []LadderStep  `json:"ladder,omitempty"`
+	// FailedModels are the ranked models a recent request of the same conversation
+	// failed on; this request's selection left them out.
+	FailedModels []string `json:"failed_models,omitempty"`
 }
 
 // RequestTrace holds what the instruction looked like, never its text.
