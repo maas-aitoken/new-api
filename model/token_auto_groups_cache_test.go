@@ -78,24 +78,33 @@ func TestTokenSceneRoundTripsThroughRedisHashCache(t *testing.T) {
 // the hash at its Go zero value, and 0 means "inherit the platform default".
 // Dropping RPM from cacheInitToken would therefore silently ignore every key's
 // own limit without raising an error, and -1 would flip from "never throttled"
-// to "throttled at the platform rate".
+// to "throttled at the platform rate". UserRPM, the ceiling the key's owner set
+// for themselves, is lost the same way and in the same direction.
 func TestTokenRPMRoundTripsThroughRedisHashCache(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		rpm  int
+		name    string
+		rpm     int
+		userRPM int
+		userTPM int
 	}{
 		{name: "own limit", rpm: 120},
 		{name: "opted out", rpm: -1},
 		{name: "inherits platform default", rpm: 0},
+		{name: "owner ceiling only", rpm: 0, userRPM: 30},
+		{name: "owner ceiling under an admin limit", rpm: 120, userRPM: 30},
+		{name: "owner ceiling on an opted-out key", rpm: -1, userRPM: 30},
+		{name: "owner token ceiling", rpm: 0, userRPM: 30, userTPM: 50000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := useUserCacheMiniRedis(t)
 			token := Token{
-				Id:     46,
-				UserId: 7,
-				Key:    "token-rpm-cache-key-" + tc.name,
-				Name:   "rpm-cache",
-				RPM:    tc.rpm,
+				Id:      46,
+				UserId:  7,
+				Key:     "token-rpm-cache-key-" + tc.name,
+				Name:    "rpm-cache",
+				RPM:     tc.rpm,
+				UserRPM: tc.userRPM,
+				UserTPM: tc.userTPM,
 			}
 
 			initialized, err := cacheInitToken(token)
@@ -104,6 +113,8 @@ func TestTokenRPMRoundTripsThroughRedisHashCache(t *testing.T) {
 			cached, err := cacheGetTokenByKey(token.Key)
 			require.NoError(t, err)
 			assert.Equal(t, tc.rpm, cached.RPM)
+			assert.Equal(t, tc.userRPM, cached.UserRPM)
+			assert.Equal(t, tc.userTPM, cached.UserTPM)
 			assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)), "新字段占了 ARGV 位置，过期时间的下标要跟着后移")
 
 			refreshed, err := cacheInitToken(token)
@@ -113,6 +124,63 @@ func TestTokenRPMRoundTripsThroughRedisHashCache(t *testing.T) {
 			cached, err = cacheGetTokenByKey(token.Key)
 			require.NoError(t, err, "刷新 TTL 不得删除哈希")
 			assert.Equal(t, tc.rpm, cached.RPM)
+			assert.Equal(t, tc.userRPM, cached.UserRPM)
+			assert.Equal(t, tc.userTPM, cached.UserTPM)
+		})
+	}
+}
+
+// MonthlyQuotaLimit is the admin-set monthly spend cap, and losing it in the cache
+// fails in two directions at once. The cache MAC covers the whole Token struct, so
+// a limit written by cacheInitToken but missing from the hash comes back as 0 and
+// the recomputed MAC no longer matches: every read of a capped key fails the
+// integrity check and silently falls back to the database, while keys with no cap
+// (0 on both sides) keep hitting the cache. Dropping it from the HSET would
+// therefore both disable the cap and quietly de-cache exactly the keys using it.
+func TestTokenMonthlyQuotaLimitRoundTripsThroughRedisHashCache(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{name: "no cap"},
+		{name: "capped", limit: 500000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := useUserCacheMiniRedis(t)
+			token := Token{
+				Id:                49,
+				UserId:            7,
+				Key:               "token-monthly-quota-cache-key-" + tc.name,
+				Name:              "monthly-quota-cache",
+				UnlimitedQuota:    true,
+				MonthlyQuotaLimit: tc.limit,
+			}
+
+			// 月度计数器刻意不进缓存哈希（闸门一律读库），所以它带着值也不能破坏签名。
+			token.MonthlyQuotaUsed, token.MonthlyResetAt = 777, MonthlyQuotaPeriodStart()
+			// 这两个是配置字段，必须原样进出缓存：AdminGrantedGroup 丢了会让这把 Key 的
+			// 请求被拥有者的可用分组校验误拒，ConfigLocked 丢了锁就形同不存在。
+			token.ConfigLocked = true
+			require.NoError(t, token.SetGrantedGroups([]string{"hidden-vip"}))
+
+			initialized, err := cacheInitToken(token)
+			require.NoError(t, err)
+			require.Equal(t, 1, initialized)
+			cached, err := cacheGetTokenByKey(token.Key)
+			require.NoError(t, err, "一个带月度上限的 Key 必须能通过完整性校验")
+			assert.Equal(t, tc.limit, cached.MonthlyQuotaLimit)
+			assert.True(t, cached.ConfigLocked, "锁标记必须从缓存原样回来")
+			assert.Equal(t, []string{"hidden-vip"}, cached.GetGrantedGroups(),
+				"分组授权必须从缓存原样回来，否则请求被误拒")
+			assert.Zero(t, cached.MonthlyQuotaUsed, "热计数器不该从缓存回来，免得闸门读到旧值")
+			assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)), "新字段占了 ARGV 位置，过期时间的下标要跟着后移")
+
+			refreshed, err := cacheInitToken(token)
+			require.NoError(t, err)
+			require.Equal(t, 2, refreshed)
+			cached, err = cacheGetTokenByKey(token.Key)
+			require.NoError(t, err, "刷新 TTL 不得删除哈希")
+			assert.Equal(t, tc.limit, cached.MonthlyQuotaLimit)
 		})
 	}
 }

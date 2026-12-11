@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -155,9 +156,18 @@ export function useRouteLogColumns(
       cell: (row) => (
         <div className='space-y-0.5'>
           <div className='flex items-center gap-1'>
-            <span className='font-mono text-xs break-all'>
-              {row.request_id || '-'}
-            </span>
+            {row.request_id ? (
+              <Link
+                to='/usage-logs/$section'
+                params={{ section: 'common' }}
+                search={{ requestId: row.request_id }}
+                className='text-primary font-mono text-xs break-all hover:underline'
+              >
+                {row.request_id}
+              </Link>
+            ) : (
+              <span className='font-mono text-xs'>-</span>
+            )}
             {row.request_id && (
               <CopyButton
                 value={row.request_id}

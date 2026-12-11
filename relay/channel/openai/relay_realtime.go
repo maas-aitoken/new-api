@@ -2,12 +2,14 @@ package openai
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/attemptlog"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -36,6 +38,39 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	localUsage := &dto.RealtimeUsage{}
 	sumUsage := &dto.RealtimeUsage{}
 
+	// The request plugins answer the client and cancel upstream responses
+	// from either reader, so each socket takes one writer at a time.
+	var clientWriteMu, targetWriteMu sync.Mutex
+	writeClient := func(message []byte) error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		return helper.WssString(c, clientConn, string(message))
+	}
+	writeTarget := func(message []byte) error {
+		targetWriteMu.Lock()
+		defer targetWriteMu.Unlock()
+		return helper.WssString(c, targetConn, string(message))
+	}
+	plugins := requestplugin.NewRealtime(c, info, func(message []byte) {
+		if err := writeClient(message); err != nil {
+			select {
+			case errChan <- fmt.Errorf("error writing to client: %v", err):
+			default:
+			}
+		}
+	}, func(message []byte) {
+		if err := writeTarget(message); err != nil {
+			select {
+			case errChan <- fmt.Errorf("error writing to target: %v", err):
+			default:
+			}
+		}
+	})
+	if plugins != nil {
+		// The consume log reads what the plugins did once the session ends.
+		defer plugins.Close(info)
+	}
+
 	gopool.Go(func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -62,6 +97,19 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					errChan <- fmt.Errorf("error unmarshalling message: %v", err)
 					return
 				}
+				if plugins != nil {
+					patched, dropped := plugins.ClientEvent(realtimeEvent.Type, message)
+					if dropped {
+						continue
+					}
+					if patched != nil {
+						message, realtimeEvent = patched, &dto.RealtimeEvent{}
+						if err = common.Unmarshal(message, realtimeEvent); err != nil {
+							errChan <- fmt.Errorf("error unmarshalling message: %v", err)
+							return
+						}
+					}
+				}
 
 				if realtimeEvent.Type == dto.RealtimeEventTypeSessionUpdate {
 					if realtimeEvent.Session != nil {
@@ -82,7 +130,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				localUsage.InputTokenDetails.TextTokens += textToken
 				localUsage.InputTokenDetails.AudioTokens += audioToken
 
-				err = helper.WssString(c, targetConn, string(message))
+				err = writeTarget(message)
 				if err != nil {
 					errChan <- fmt.Errorf("error writing to target: %v", err)
 					return
@@ -124,22 +172,25 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					return
 				}
 
+				// 用量在会话结束后由 BillingSession 一次结算，response.done 不单独扣费，
+				// 所以这里报给请求插件的单次扣费是 0。
+				quota := 0
 				if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
 					realtimeUsage := realtimeEvent.Response.Usage
 					if realtimeUsage != nil {
-					usage.TotalTokens += realtimeUsage.TotalTokens
-					usage.InputTokens += realtimeUsage.InputTokens
-					usage.OutputTokens += realtimeUsage.OutputTokens
-					usage.InputTokenDetails.AudioTokens += realtimeUsage.InputTokenDetails.AudioTokens
-					usage.InputTokenDetails.CachedTokens += realtimeUsage.InputTokenDetails.CachedTokens
-					usage.InputTokenDetails.TextTokens += realtimeUsage.InputTokenDetails.TextTokens
-					usage.OutputTokenDetails.AudioTokens += realtimeUsage.OutputTokenDetails.AudioTokens
-					usage.OutputTokenDetails.TextTokens += realtimeUsage.OutputTokenDetails.TextTokens
-					// duration_details 与 token 同层，随段一起累计进 sumUsage
-					if realtimeUsage.DurationDetails != nil {
-						usage.DurationDetails = realtimeUsage.DurationDetails
-					}
-					err := accumulateUsage(usage, sumUsage)
+						usage.TotalTokens += realtimeUsage.TotalTokens
+						usage.InputTokens += realtimeUsage.InputTokens
+						usage.OutputTokens += realtimeUsage.OutputTokens
+						usage.InputTokenDetails.AudioTokens += realtimeUsage.InputTokenDetails.AudioTokens
+						usage.InputTokenDetails.CachedTokens += realtimeUsage.InputTokenDetails.CachedTokens
+						usage.InputTokenDetails.TextTokens += realtimeUsage.InputTokenDetails.TextTokens
+						usage.OutputTokenDetails.AudioTokens += realtimeUsage.OutputTokenDetails.AudioTokens
+						usage.OutputTokenDetails.TextTokens += realtimeUsage.OutputTokenDetails.TextTokens
+						// duration_details 与 token 同层，随段一起累计进 sumUsage
+						if realtimeUsage.DurationDetails != nil {
+							usage.DurationDetails = realtimeUsage.DurationDetails
+						}
+						err := accumulateUsage(usage, sumUsage)
 						if err != nil {
 							errChan <- fmt.Errorf("error consume usage: %v", err)
 							return
@@ -192,8 +243,13 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					localUsage.OutputTokenDetails.AudioTokens += audioToken
 				}
 
-				err = helper.WssString(c, clientConn, string(message))
-				if err != nil {
+				if plugins != nil {
+					var responseUsage *dto.RealtimeUsage
+					if realtimeEvent.Response != nil {
+						responseUsage = realtimeEvent.Response.Usage
+					}
+					plugins.ServerEvent(realtimeEvent.Type, message, responseUsage, quota)
+				} else if err = writeClient(message); err != nil {
 					errChan <- fmt.Errorf("error writing to client: %v", err)
 					return
 				}

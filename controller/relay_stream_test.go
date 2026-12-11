@@ -215,6 +215,56 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 		}
 	}
 
+	t.Run("native retries of a model come before the next model", func(t *testing.T) {
+		common.RetryTimes = 2
+		t.Cleanup(func() { common.RetryTimes = 0 })
+		strategyModels = []string{"failed-model", "last-model"}
+		autoSetting.MaxRetries = 5
+		// failedModelFailures 429s of failed-model come before it answers.
+		var models []string
+		failedModelFailures := 0
+		scripted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var sent struct {
+				Model string `json:"model"`
+			}
+			assert.NoError(t, common.Unmarshal(body, &sent))
+			models = append(models, sent.Model)
+			if sent.Model == "failed-model" && failedModelFailures > 0 {
+				failedModelFailures--
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"ok","object":"chat.completion","created":1,"model":"`+sent.Model+`","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+		}))
+		defer scripted.Close()
+		require.NoError(t, database.Model(&model.Channel{}).Where("id IN ?", []int{1, 3}).Update("base_url", scripted.URL).Error)
+		model.InitChannelCache()
+		t.Cleanup(func() {
+			require.NoError(t, database.Model(&model.Channel{}).Where("id IN ?", []int{1, 3}).Update("base_url", upstream.URL).Error)
+			model.InitChannelCache()
+		})
+		serve := func(content string) {
+			models = nil
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"`+content+`"}]}`))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(response, request)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		}
+
+		failedModelFailures = 2
+		serve("native retries first")
+		assert.Equal(t, []string{"failed-model", "failed-model", "failed-model"}, models,
+			"a model that recovers within the native retry budget keeps the request")
+
+		failedModelFailures = 3
+		serve("native budget used up")
+		assert.Equal(t, []string{"failed-model", "failed-model", "failed-model", "last-model"}, models,
+			"auto moves to the next model only after RetryTimes native retries")
+	})
+
 	t.Run("client cancellation stops subsequent auto retries", func(t *testing.T) {
 		requests = nil
 		strategyModels = []string{"failed-model", "available-model", "last-model"}
@@ -772,7 +822,7 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://provider.example")
 			common.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, "https://provider.example")
 			apiError := types.NewErrorWithStatusCode(errors.New("upstream rejected input at https://provider.example/v1/messages"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
-			writeRelayStreamError(c, format, apiError)
+			helper.StreamErrorData(c, format, apiError)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
 			require.Contains(t, recorder.Body.String(), "upstream rejected input")
@@ -811,4 +861,132 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	_, err := c.Writer.WriteString("data: done\n\n")
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(recorder.Body.String(), "data: done\n\n"))
+}
+
+func TestRelayClaudeStreamErrorHonorsResponseHoldAndCircuitBreaker(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	disableRelayTestPerfMetrics(t)
+
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	previousRetryTimes := common.RetryTimes
+	previousStreamingTimeout := constant.StreamingTimeout
+	previousRefusalEnabled := operation_setting.UpstreamRefusalRetryEnabled
+	previousMonitor := *operation_setting.GetMonitorSetting()
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	previousCompletions := ratio_setting.CompletionRatio2JSONString()
+	previousGroups := ratio_setting.GroupRatio2JSONString()
+
+	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/claude_stream.db"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Channel{}, &model.Ability{}, &model.ChannelModelStatus{}, &model.ChannelModelCapability{}, &model.User{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.QuotaData{}, &model.Log{}, &model.Token{}))
+
+	model.DB, model.LOG_DB = database, database
+	common.MemoryCacheEnabled, common.RedisEnabled = true, false
+	common.RetryTimes = 1
+	constant.StreamingTimeout = 30
+	operation_setting.UpstreamRefusalRetryEnabled = true
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		model.InitChannelCache()
+		common.RetryTimes = previousRetryTimes
+		constant.StreamingTimeout = previousStreamingTimeout
+		operation_setting.UpstreamRefusalRetryEnabled = previousRefusalEnabled
+		*operation_setting.GetMonitorSetting() = previousMonitor
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(previousCompletions))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroups))
+	})
+
+	const modelName = "claude-sonnet-4-5"
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"`+modelName+`":1}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"`+modelName+`":1}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+	var firstChannelMode string
+	var hitKeys []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("x-api-key")
+		hitKeys = append(hitKeys, key)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if key == "sk-ch1" {
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\""+modelName+"\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
+			if firstChannelMode == "after_thinking" {
+				_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n")
+			}
+			_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"model\":\""+modelName+"\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n")
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered\"}}\n\n")
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer upstream.Close()
+
+	user := &model.User{Id: 1, Username: "u1", Group: "default", Status: common.UserStatusEnabled, Quota: 1_000_000}
+	require.NoError(t, database.Create(user).Error)
+	ch1 := &model.Channel{Name: "ch1", Key: "sk-ch1", Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Group: "default", Models: modelName, BaseURL: &upstream.URL, Priority: common.GetPointer(int64(20))}
+	ch2 := &model.Channel{Name: "ch2", Key: "sk-ch2", Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Group: "default", Models: modelName, BaseURL: &upstream.URL, Priority: common.GetPointer(int64(10))}
+	require.NoError(t, ch1.Insert())
+	require.NoError(t, ch2.Insert())
+	model.InitChannelCache()
+
+	router := gin.New()
+	router.POST("/v1/messages", func(c *gin.Context) {
+		c.Set("id", user.Id)
+		common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserQuota, user.Quota)
+		common.SetContextKey(c, constant.ContextKeyTokenUnlimited, true)
+		c.Next()
+	}, middleware.Distribute(), func(c *gin.Context) {
+		Relay(c, types.RelayFormatClaude)
+	})
+
+	t.Run("held message_start error discards buffer and retries backup channel", func(t *testing.T) {
+		firstChannelMode = "before_output"
+		hitKeys = nil
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"`+modelName+`","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, []string{"sk-ch1", "sk-ch2"}, hitKeys)
+		assert.Contains(t, rec.Body.String(), "recovered")
+		assert.NotContains(t, rec.Body.String(), "Overloaded")
+		assert.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"message_start"`), "buffered first attempt must not splice duplicate message_start")
+	})
+
+	t.Run("mid-stream error after output does not retry or reset circuit breaker streak", func(t *testing.T) {
+		monitor := operation_setting.GetMonitorSetting()
+		monitor.ChannelModelCircuitBreakerEnabled = true
+		monitor.ChannelErrorThreshold = 0
+		monitor.ChannelErrorConsecutiveThreshold = 2
+		monitor.ChannelErrorStatusCodes = "400-599"
+		service.ClearChannelModelFailureCounters(ch1.Id, modelName)
+		t.Cleanup(func() { service.ClearChannelModelFailureCounters(ch1.Id, modelName) })
+		assert.False(t, service.RecordChannelModelFailure(ch1.Id, modelName), "seed 1 prior failure")
+
+		firstChannelMode = "after_thinking"
+		hitKeys = nil
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"`+modelName+`","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, []string{"sk-ch1"}, hitKeys, "must not retry once thinking delta reached client")
+		assert.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"overloaded_error"`), "error frame written once")
+		// Wait briefly for async gopool circuit-breaker recording in processChannelError, or verify streak was not reset.
+		require.Eventually(t, func() bool {
+			return model.IsChannelModelDisabled(ch1.Id, modelName)
+		}, time.Second, 10*time.Millisecond, "mid-stream upstream error must trip consecutive circuit breaker instead of resetting streak")
+	})
 }

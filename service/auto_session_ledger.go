@@ -120,9 +120,6 @@ func loadAutoSessionLedger(strategyID string, tokenID int, sessionID string, ins
 }
 
 func saveAutoSessionLedger(strategyID string, tokenID int, sessionID string, instruction autorouter.Instruction, rec autoSessionLedgerRecord) {
-	if instruction.Auxiliary {
-		return
-	}
 	cache := getAutoSessionLedgerCache()
 	if sessionID != "" {
 		_ = cache.SetWithTTL(autoSessionLedgerKey(strategyID, "sess", tokenID, sessionID), rec, autoSessionLedgerTTL)

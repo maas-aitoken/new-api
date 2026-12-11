@@ -148,10 +148,11 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 			advancedCustom: true,
 		},
 		{
-			converter: requestConverterResponsesToClaude,
-			from:      types.RelayFormatOpenAIResponses,
-			to:        types.RelayFormatClaude,
-			quality:   RequestConverterQualityFair,
+			converter:      requestConverterResponsesToClaude,
+			from:           types.RelayFormatOpenAIResponses,
+			to:             types.RelayFormatClaude,
+			quality:        RequestConverterQualityFair,
+			advancedCustom: true,
 		},
 		{
 			converter:      ConverterOpenAIResponsesToGemini,
@@ -440,6 +441,42 @@ func TestConvertRequestClaudeAdaptiveThinkingPreservesEffort(t *testing.T) {
 			assert.Equal(t, tt.wantEffort, responsesReq.Reasoning.Effort)
 			assert.Equal(t, "detailed", responsesReq.Reasoning.Summary)
 			assert.Equal(t, tt.wantEffort, info.GetReasoningEffort())
+		})
+	}
+}
+
+func TestConvertRequestClaudeToGeminiStreamsSummarizedThoughts(t *testing.T) {
+	for _, tt := range []struct {
+		model     string
+		wantLevel string
+	}{
+		// A known thinkingLevel model renders the effort beside includeThoughts.
+		{model: "gemini-3.1-pro-preview", wantLevel: "high"},
+		// A model missing from the capability table still streams its thoughts.
+		{model: "gemini-exp-carbon"},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			info := &convmeta.Values{
+				OriginModelName: tt.model,
+				ConversionChain: []types.RelayFormat{types.RelayFormatClaude},
+			}
+			req := &dto.ClaudeRequest{
+				Model:        tt.model,
+				OutputConfig: mustRawMessage(t, map[string]any{"effort": "max"}),
+				Thinking:     &dto.Thinking{Type: "adaptive", Display: "summarized"},
+				Messages:     []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
+			}
+
+			result, err := ConvertRequest(nil, info, types.RelayFormatGemini, req)
+
+			require.NoError(t, err)
+			geminiReq, ok := result.Value.(*dto.GeminiChatRequest)
+			require.True(t, ok)
+			config := geminiReq.GenerationConfig.ThinkingConfig
+			require.NotNil(t, config)
+			require.NotNil(t, config.IncludeThoughts)
+			assert.True(t, *config.IncludeThoughts)
+			assert.Equal(t, tt.wantLevel, config.ThinkingLevel)
 		})
 	}
 }

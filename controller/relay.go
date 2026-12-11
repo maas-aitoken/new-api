@@ -28,6 +28,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -115,6 +116,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		defer ws.Close()
 	}
 
+	var relayInfo *relaycommon.RelayInfo
+	var ingressRecord []relaycommon.RequestPluginRecord
+	// Registered first so that it runs last: the request plugins' report
+	// hooks receive the request once the client has the whole response and
+	// the request has settled.
+	defer func() {
+		reportErr := newAPIError
+		if reportErr == nil && relayInfo != nil {
+			reportErr = relayInfo.SettledStreamError
+		}
+		requestplugin.Report(c, relayFormat, relayInfo, ingressRecord, reportErr)
+	}()
+
 	defer func() {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
@@ -123,7 +137,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				writeRelayStreamError(c, relayFormat, newAPIError)
+				helper.StreamErrorData(c, relayFormat, newAPIError)
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -145,8 +159,27 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 	defer func() {
-		service.FinishAutoRouteRelay(c, newAPIError)
+		finalErr := newAPIError
+		if finalErr == nil && relayInfo != nil {
+			finalErr = relayInfo.SettledStreamError
+		}
+		service.FinishAutoRouteRelay(c, finalErr)
 	}()
+
+	// Ingress takes the request plugin plan and may patch the stored body
+	// before it is parsed. A Realtime session runs its instances on its
+	// events instead.
+	var ingressSteps []relaycommon.RequestPluginStep
+	if relayFormat == types.RelayFormatOpenAIRealtime {
+		requestplugin.StartRealtime(c)
+	} else if ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat); newAPIError != nil {
+		// The request reached no channel; its error log shows what the
+		// plugins did.
+		ingress := &relaycommon.RelayInfo{}
+		ingress.SetRequestPluginIngress(ingressSteps, ingressRecord)
+		service.RecordRelayErrorLog(c, 0, newAPIError, ingress)
+		return
+	}
 
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
 	if err != nil {
@@ -159,11 +192,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
-	relayInfo, err := relaycommon.GenRelayInfo(c, relayFormat, request, ws)
+	relayInfo, err = relaycommon.GenRelayInfo(c, relayFormat, request, ws)
 	if err != nil {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 	otelRuntime := observability.FromContext(c.Request.Context())
 	traceCtx := c.Request.Context()
 	var llmSpan trace.Span
@@ -252,14 +286,18 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		Ctx:         c,
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
-		RequestPath: c.Request.URL.Path,
+		RequestPath: common.NormalizeRelayPath(c.Request.URL.Path),
 		Retry:       common.GetPointer(0),
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
-	// retryParam is reset when an auto group runs out of channels, so the auto
-	// retry limit counts its own retries.
+	// An auto request retries one model the native way: retryParam counts the
+	// model's attempts and picks its priority tier, and is reset when auto moves
+	// to the next model. autoRetries counts every retry of the request against
+	// the auto retry limit; attemptIndex numbers all attempts of the request.
 	autoRetries := 0
+	attemptIndex := 0
+	switchModel := false
 
 	for ; retryParam.GetRetry() <= common.RetryTimes || common.GetContextKeyBool(c, constant.ContextKeyAutoRouted); retryParam.IncreaseRetry() {
 		// 取消可能发生在预扣之后或两次尝试之间。已有错误保留给最终退款和日志；
@@ -274,13 +312,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		relayInfo.StreamStatus = nil
+		relayInfo.SettledStreamError = nil
 		common.SetContextKey(c, constant.ContextKeyResponseStreamFailureWritten, false)
 		relayInfo.PerformanceBusinessRejection = false
 		// 拒答原因按尝试记：上一次被改判的拒答不能带进这次成功的消费日志。
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
 		relayInfo.PerformanceOutputTokens = 0
-		relayInfo.RetryIndex = retryParam.GetRetry()
-		if retryParam.GetRetry() > 0 && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
+		relayInfo.RetryIndex = attemptIndex
+		attemptIndex++
+		if switchModel {
+			switchModel = false
 			nextModel, routeErr := middleware.NextAutoRetryModel(c)
 			if routeErr != nil {
 				newAPIError = routeErr
@@ -350,7 +391,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		capacityLease := channelcapacity.Begin(channel.Id, capacityUpstream, capacityPoolID, relayInfo.GetEstimatePromptTokens())
 		defer channelcapacity.Finish(capacityLease, false, 0, 0)
 		priceData := relayInfo.PriceData
-		attempt := attemptScope.BeginAttempt(c, retryParam.GetRetry(), attemptlog.ChannelTarget{
+		attempt := attemptScope.BeginAttempt(c, relayInfo.RetryIndex, attemptlog.ChannelTarget{
 			ChannelId:         channel.Id,
 			ChannelType:       channel.Type,
 			UpstreamModelName: relayInfo.GetUpstreamModelName(),
@@ -388,6 +429,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				defer responseHold.Abandon()
 			}
 
+			// The request plugins' reply checks read the answer this attempt
+			// writes; without a reply instance nothing changes.
+			finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
 				newAPIError = relay.WssHelper(c, relayInfo)
@@ -398,6 +442,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			default:
 				newAPIError = relayHandler(c, relayInfo)
 			}
+			finishReply()
 			if responseHold != nil {
 				newAPIError = responseHold.Finish(c, newAPIError)
 			}
@@ -406,9 +451,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			// 被改判的尝试已经照常结算；下一次尝试新开计费会话，最终失败时也不会退掉这次的费用。
 			service.CloseSettledAttemptBilling(relayInfo)
 		}
+		settledStreamErr := relayInfo.SettledStreamError
+		attemptOutcomeErr := newAPIError
+		if attemptOutcomeErr == nil {
+			attemptOutcomeErr = settledStreamErr
+		}
 		attemptStatus := http.StatusOK
-		if newAPIError != nil {
-			attemptStatus = newAPIError.StatusCode
+		if attemptOutcomeErr != nil {
+			attemptStatus = attemptOutcomeErr.StatusCode
 		}
 		streamStarted := common.GetContextKeyBool(c, constant.ContextKeySchedulerStreamStarted)
 		if !streamStarted {
@@ -416,8 +466,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		if otelRuntime != nil {
 			var attemptErr error
-			if newAPIError != nil {
-				attemptErr = newAPIError
+			if attemptOutcomeErr != nil {
+				attemptErr = attemptOutcomeErr
 			}
 			var streamStatus *relaycommon.StreamStatus
 			if streamStarted {
@@ -433,25 +483,38 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		// 这里只用上游实际报的用量：没报输入时保留开始时的估算，
 		// 失败且没有任何用量时撤回估算（见 channel_capacity.Finish）。
-		channelcapacity.Finish(capacityLease, newAPIError == nil,
+		channelcapacity.Finish(capacityLease, attemptOutcomeErr == nil,
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerInputTokens),
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
-		finishIn := finishInputFor(c, relayInfo, newAPIError)
+		finishIn := finishInputFor(c, relayInfo, attemptOutcomeErr)
 		attemptSummary := attempt.Summary(finishIn.RelayFirstResponseTime)
 		outcome := attempt.Finish(c, finishIn)
 		if autoModel != "" {
+			ttftMs := int64(-1)
+			if measuredTtft, ok := attempt.TTFTMs(); ok {
+				ttftMs = measuredTtft
+			}
 			switch outcome {
 			case attemptlog.OutcomeClientCancelled, attemptlog.OutcomeInvalidRequest,
 				attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
 			default:
-				autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK)
+				autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK, ttftMs)
 			}
 		}
 
 		if newAPIError == nil {
+			if settledStreamErr != nil {
+				settledStreamErr = service.NormalizeViolationFeeError(settledStreamErr)
+				service.RecordAutoRouteAttemptOutcome(c, settledStreamErr)
+				relayInfo.LastError = settledStreamErr
+				decision := service.PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
+				service.RecordPolicyFailure(c, channel.Id, settledStreamErr, decision)
+				processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), settledStreamErr, relayInfo)
+				return
+			}
 			service.RecordAutoRouteAttemptOutcome(c, nil)
-			if retryParam.GetRetry() > 0 {
+			if relayInfo.RetryIndex > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
 			service.RecordAutoSessionSuccess(c, attemptSummary, retryParam.GetRetry())
@@ -483,20 +546,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 
-		retryTimes := common.RetryTimes - retryParam.GetRetry()
+		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
 		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
-			// The ordinary budget applies to channels of one model. Auto retries
-			// instead continue until every eligible model has had one attempt or
-			// the auto retry limit is used up.
-			retryTimes = max(retryTimes, 1)
-		}
-		decision := service.DecideRelayRetry(c, newAPIError, retryTimes)
-		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && decision.Action == "retry" {
-			if autoRetries >= autorouter_setting.GetAutoRouterSetting().MaxRetries {
-				decision = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
-			} else {
+			// Native retries of this model come first; auto moves to the next
+			// model only once native gives up on this one.
+			if next, moves := service.AutoNextModelDecision(newAPIError, decision); moves {
+				decision, switchModel = next, true
+			}
+			if decision.Action == "retry" && autoRetries >= autorouter_setting.GetAutoRouterSetting().MaxRetries {
+				decision, switchModel = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "auto"}, false
+			}
+			if decision.Action == "retry" {
 				autoRetries++
+			}
+			if switchModel {
 				service.ExcludeAutoModel(c, relayInfo.OriginModelName)
+				// The next model starts its own native retries from the top
+				// priority tier, with no session binding left from this model.
+				retryParam.SetRetry(0)
+				retryParam.ResetRetryNextTry()
+				service.ResetChannelAffinityAttempt(c)
 			}
 		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
@@ -536,27 +605,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			})
 		}
 	}
-}
-
-func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
-	// 心跳提交响应头后，最终错误继续通过同一个流返回。
-	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
-	if status == nil {
-		status = relaycommon.NewStreamStatus()
-		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
-	}
-	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
-	// 适配器已把协议级失败事件写给客户端时只记状态，不再重复写错误帧。
-	if common.GetContextKeyBool(c, constant.ContextKeyResponseStreamFailureWritten) {
-		return
-	}
-	upstreamURLs := common.UpstreamAddresses(c)
-	if format == types.RelayFormatClaude {
-		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
-		return
-	}
-	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
-	helper.Done(c)
 }
 
 // CountClaudeTokens implements Anthropic's token-counting utility endpoint.
@@ -667,6 +715,13 @@ func RelayMidjourney(c *gin.Context) {
 			service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("Midjourney submission failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway, types.ErrOptionWithSkipRetry()))
 		}
 	}()
+	var relayInfo *relaycommon.RelayInfo
+	var reportErr *types.NewAPIError
+	// Registered first so that it runs last: the request plugins' report
+	// hooks receive a submission once the client has the response.
+	defer func() {
+		requestplugin.Report(c, types.RelayFormatMjProxy, relayInfo, nil, reportErr)
+	}()
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatMjProxy, nil, nil)
 
 	if err != nil {
@@ -686,10 +741,24 @@ func RelayMidjourney(c *gin.Context) {
 		mjErr = relay.RelayMidjourneyTask(c, relayInfo.RelayMode)
 	case relayconstant.RelayModeMidjourneyTaskImageSeed:
 		mjErr = relay.RelayMidjourneyTaskImageSeed(c)
-	case relayconstant.RelayModeSwapFace:
-		mjErr = relay.RelaySwapFace(c, relayInfo)
 	default:
-		mjErr = relay.RelayMidjourneySubmit(c, relayInfo)
+		if reportErr = midjourneyRequestPlugins(c, relayInfo); reportErr != nil {
+			code := constant.MjRequestError
+			if reportErr.StatusCode >= http.StatusInternalServerError {
+				code = constant.MjErrorUnknown
+			}
+			c.JSON(reportErr.StatusCode, gin.H{
+				"description": common.MessageWithRequestId(reportErr.Error(), c.GetString(common.RequestIdKey)),
+				"type":        string(reportErr.GetErrorCode()),
+				"code":        code,
+			})
+			return
+		}
+		if relayInfo.RelayMode == relayconstant.RelayModeSwapFace {
+			mjErr = relay.RelaySwapFace(c, relayInfo)
+		} else {
+			mjErr = relay.RelayMidjourneySubmit(c, relayInfo)
+		}
 	}
 	//err = relayMidjourneySubmit(c, relayMode)
 	log.Println(mjErr)
@@ -700,6 +769,7 @@ func RelayMidjourney(c *gin.Context) {
 			mjErr.Result = i18n.T(c, i18n.MsgRelayGroupSaturated)
 			statusCode = http.StatusTooManyRequests
 		}
+		reportErr = types.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), types.ErrorCodeBadResponseStatusCode, statusCode)
 		c.JSON(statusCode, gin.H{
 			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
 			"type":        "upstream_error",
@@ -708,6 +778,27 @@ func RelayMidjourney(c *gin.Context) {
 		channelId := c.GetInt("channel_id")
 		logger.LogError(c, common.LogText("relay error (channel #%d, status code %d): %s", channelId, statusCode, fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)))
 	}
+}
+
+// midjourneyRequestPlugins runs the request plugins of a Midjourney
+// submission on its client body before the body is read: the request's
+// ingress, then the late ingress of its channel. A Midjourney submission
+// has one attempt, so the late record stays with the request's. A stop is
+// written to the error log.
+func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	_, steps, record, apiErr := requestplugin.SubmitIngress(c, types.RelayFormatMjProxy, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	relayInfo.SetRequestPluginIngress(steps, record)
+	channelID := 0
+	if apiErr == nil {
+		relayInfo.InitChannelMeta(c)
+		channelID = relayInfo.ChannelId
+		_, apiErr = requestplugin.TaskAttempt(c, relayInfo)
+		relayInfo.SetRequestPluginIngress(relayInfo.RequestPluginSteps, relayInfo.RequestPluginRecord)
+	}
+	if apiErr != nil {
+		service.RecordRelayErrorLog(c, channelID, apiErr, relayInfo)
+	}
+	return apiErr
 }
 
 func RelayNotImplemented(c *gin.Context) {
@@ -791,6 +882,13 @@ type taskSubmissionOutcome struct {
 }
 
 func RelayTask(c *gin.Context) {
+	var relayInfo *relaycommon.RelayInfo
+	var taskErr *taskdto.TaskError
+	// Registered first so that it runs last: the request plugins' report
+	// hooks receive the submission once the client has the response.
+	defer func() {
+		requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
+	}()
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
 		respondTaskSubmissionError(c, &taskdto.TaskError{
@@ -804,21 +902,35 @@ func RelayTask(c *gin.Context) {
 		relayInfo.Action = action
 	}
 
-	if taskErr := relay.ResolveOriginTask(c, relayInfo); taskErr != nil {
+	if taskErr = relay.ResolveOriginTask(c, relayInfo); taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
 		return
 	}
-	if taskErr := relay.ApplyOriginTaskAffinity(c, relayInfo); taskErr != nil {
+	if taskErr = relay.ApplyOriginTaskAffinity(c, relayInfo); taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
 		return
 	}
 
-	outcome, taskErr := executeTaskSubmission(c, relayInfo)
+	var outcome *taskSubmissionOutcome
+	outcome, taskErr = executeTaskSubmission(c, relayInfo)
 	if taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
 		return
 	}
 	presentTaskSubmission(c, outcome)
+}
+
+// taskReportError is the error a task submission's client received, as the
+// request plugins' report record shows it; nil when it succeeded.
+func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
+	if taskErr == nil {
+		return nil
+	}
+	err := taskErr.Error
+	if err == nil {
+		err = errors.New(taskErr.Message)
+	}
+	return types.NewErrorWithStatusCode(err, types.ErrorCode(taskErr.Code), taskErr.StatusCode)
 }
 
 // executeTaskSubmission owns the retry, billing, and persistence lifecycle.
@@ -858,15 +970,50 @@ func executeTaskSubmissionWith(
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 	}
 
+	// The request plugins' ingress runs once, on the client body, before the
+	// submission is validated, priced or reserved; a changed body is decoded
+	// again.
+	stage = "request_plugins"
+	var format types.RelayFormat = types.RelayFormatTask
+	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
+		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && (pinned.Protocol == string(types.RelayFormatOpenAIResponses) || pinned.Protocol == pluginruntime.ProtocolOpenAIImage) {
+			format = types.RelayFormat(pinned.Protocol)
+		}
+	}
+	ingressModel := relayInfo.OriginModelName
+	if ingressModel == "" {
+		ingressModel = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+	changed, ingressSteps, ingressRecord, ingressErr := requestplugin.SubmitIngress(c, format, ingressModel)
+	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+	if ingressErr != nil {
+		// The submission reached no channel and reserved nothing; its error
+		// log shows what the plugins did.
+		service.RecordRelayErrorLog(c, 0, ingressErr, relayInfo)
+		taskErr = requestplugin.TaskError(ingressErr)
+		diagnostics.failed(stage, "request_plugin", taskErr, false)
+		return nil, taskErr
+	}
+	if changed {
+		if taskErr = middleware.RefreshTaskPluginRequest(c); taskErr != nil {
+			diagnostics.failed(stage, "request_decode", taskErr, false)
+			return nil, taskErr
+		}
+	}
+
 	retryParam := &service.RetryParam{
 		Ctx:         c,
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
-		RequestPath: c.Request.URL.Path,
+		RequestPath: common.NormalizeRelayPath(c.Request.URL.Path),
 		Retry:       common.GetPointer(0),
 	}
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+		relayInfo.RetryIndex = retryParam.GetRetry()
+		relayInfo.RuntimeHeadersOverride = nil
+		relayInfo.UseRuntimeHeadersOverride = false
+
 		stage = "select_channel"
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
@@ -930,6 +1077,10 @@ func executeTaskSubmissionWith(
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				taskAPIError,
 				relayInfo)
+		} else if requestplugin.Stopped(taskErr) {
+			// A request plugin stopped the attempt; its error log shows what
+			// the plugins did.
+			service.RecordRelayErrorLog(c, channel.Id, taskReportError(taskErr), relayInfo)
 		}
 
 		willRetry := decision.Action == "retry"
@@ -1006,6 +1157,9 @@ func executeTaskSubmissionWith(
 	if len(result.PluginState) > 0 {
 		task.PrivateData.PluginState = result.PluginState
 	}
+	// A request plugin instance that may report the task gets it once, at
+	// its final state.
+	task.PrivateData.RequestPlugins = requestplugin.TaskReport(c, relayInfo)
 	task.Action = relayInfo.Action
 	if immediate := result.Immediate; immediate != nil {
 		task.Status = model.TaskStatus(immediate.Status)
@@ -1022,31 +1176,16 @@ func executeTaskSubmissionWith(
 			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
 		}
 	}
-	// A native submit route may declare retainResult: false. It applies only
-	// to immediate terminal results: the client receives the complete response
-	// once, the upstream snapshot is never persisted, and the task is not
-	// retrievable afterwards. An asynchronous result on such a route keeps its
-	// snapshot because polling and retrieval need it. The OpenAI Images
-	// protocol delivers its images inline in the same HTTP response, so its
-	// immediate results follow the same rule; an asynchronous image task is
-	// expected there and is polled inside the request.
+	// The presenter reads the in-memory snapshot. Asynchronous tasks also
+	// need it in storage for polling and retrieval.
 	var insertOmits []string
 	immediateTerminal := result.Immediate != nil && (result.Immediate.Status == model.TaskStatusSuccess || result.Immediate.Status == model.TaskStatusFailure)
-	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedRoute); exists {
-		pinned, ok := pinnedValue.(pluginruntime.PinnedRoute)
-		if ok && pinned.Route.RetainResult != nil && !*pinned.Route.RetainResult {
-			if immediateTerminal {
-				task.PrivateData.ResultDiscarded = true
-				insertOmits = append(insertOmits, "data")
-			} else {
-				logger.LogWarn(c, common.LogText("task plugin route %s %s declares retainResult: false but returned an asynchronous result; retaining task %s", pinned.Route.Method, pinned.Route.Path, task.TaskID))
-			}
-		}
-	}
-	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists && immediateTerminal {
-		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Protocol == pluginruntime.ProtocolOpenAIImage {
+	if pluginruntime.DiscardsImmediateResult(c) {
+		if immediateTerminal {
 			task.PrivateData.ResultDiscarded = true
 			insertOmits = append(insertOmits, "data")
+		} else if pinned, ok := common.GetContextKeyType[pluginruntime.PinnedRoute](c, pluginruntime.ContextKeyPinnedRoute); ok {
+			logger.LogWarn(c, common.LogText("task plugin route %s %s declares retainResult: false but returned an asynchronous result; retaining task %s", pinned.Route.Method, pinned.Route.Path, task.TaskID))
 		}
 	}
 	diagnostics.insertStart(task)
@@ -1066,6 +1205,11 @@ func executeTaskSubmissionWith(
 		return nil, taskErr
 	}
 	durable = true
+	requestplugin.TaskCreated(c)
+	if immediateTerminal {
+		// Reported once settled, whatever the settlement did.
+		defer requestplugin.ReportTask(task)
+	}
 	stage = "settle"
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
@@ -1191,6 +1335,8 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "request_completed"
 	case taskErr.NoRetry:
 		stop.Reason = "task_accepted"
+	case requestplugin.Stopped(taskErr):
+		stop.Reason, stop.Source = "local_rejection", "plugin"
 	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):
 		stop.Reason, stop.Source = "strict_session", "session_rule"
 		if source := service.RequestPolicy(c).SessionModeSource; source != "" {

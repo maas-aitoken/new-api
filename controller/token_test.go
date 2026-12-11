@@ -606,6 +606,163 @@ func TestUpdateTokenMasksKeyInResponse(t *testing.T) {
 	}
 }
 
+// user_rpm is the ceiling a key's owner sets for themselves, independent of the
+// admin-only rpm column. Three things have to hold: a client that does not know
+// the field cannot clear it (hence the pointer in tokenRequest), the owner can
+// set it back to 0 (hence the single-column write, since Update()'s Select list
+// skips zero values), and -1 stays an administrator's privilege.
+func TestUpdateTokenAppliesTheOwnersOwnRateLimit(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "self-limited-token", "selfrpm1234token567")
+
+	updateBody := func(extra map[string]any) map[string]any {
+		body := map[string]any{
+			"id":                   token.Id,
+			"name":                 "self-limited-token",
+			"expired_time":         -1,
+			"unlimited_quota":      true,
+			"model_limits_enabled": false,
+			"model_limits":         "",
+			"group":                "default",
+			"cross_group_retry":    false,
+		}
+		maps.Copy(body, extra)
+		return body
+	}
+	update := func(extra map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", updateBody(extra), 1)
+		UpdateToken(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	stored := func() (int, int) {
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		return row.UserRPM, row.UserTPM
+	}
+	assertStored := func(wantRPM, wantTPM int, msg string) {
+		t.Helper()
+		gotRPM, gotTPM := stored()
+		assert.Equal(t, wantRPM, gotRPM, "user_rpm: "+msg)
+		assert.Equal(t, wantTPM, gotTPM, "user_tpm: "+msg)
+	}
+
+	require.True(t, update(map[string]any{"user_rpm": 30, "user_tpm": 50000}).Success)
+	assertStored(30, 50000, "both ceilings are stored")
+
+	require.True(t, update(nil).Success)
+	assertStored(30, 50000, "a request without the fields must keep both ceilings")
+
+	require.True(t, update(map[string]any{"user_tpm": 0}).Success)
+	assertStored(30, 0, "an explicit 0 clears only the field it names")
+
+	require.True(t, update(map[string]any{"user_rpm": 0}).Success)
+	assertStored(0, 0, "an explicit 0 must clear the ceiling")
+
+	require.True(t, update(map[string]any{"user_rpm": 45, "user_tpm": 8000}).Success)
+	for _, field := range []string{"user_rpm", "user_tpm"} {
+		rejected := update(map[string]any{field: -1})
+		assert.False(t, rejected.Success, "%s: -1 means unlimited and is the administrator's to set", field)
+	}
+	assertStored(45, 8000, "a refused request must not touch either stored ceiling")
+}
+
+// The three quota modes are mutually exclusive and share three columns, so every
+// switch has to clear the two columns it no longer owns. A leftover remain_quota
+// would keep charging a monthly key against a stale one-time balance, and a
+// leftover monthly_quota_limit would keep refusing a key switched back to
+// unlimited. This is what UpdateQuotaLimit's explicit Select protects.
+func TestAdminUpdateTokenQuotaLimitKeepsTheThreeModesExclusive(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "quota-limited-token", "quotalimit1234token5")
+
+	setLimit := func(body map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPatch, "/api/token/admin/1/quota-limit", body, 1)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+		AdminUpdateTokenQuotaLimit(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	assertStored := func(wantUnlimited bool, wantRemain int, wantMonthly int, msg string) {
+		t.Helper()
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		assert.Equal(t, wantUnlimited, row.UnlimitedQuota, "unlimited_quota: "+msg)
+		assert.Equal(t, wantRemain, row.RemainQuota, "remain_quota: "+msg)
+		assert.Equal(t, wantMonthly, row.MonthlyQuotaLimit, "monthly_quota_limit: "+msg)
+	}
+
+	require.True(t, setLimit(map[string]any{"mode": "monthly", "amount": 500000}).Success)
+	assertStored(true, 0, 500000, "a monthly cap leaves the one-time balance gate open")
+
+	require.True(t, setLimit(map[string]any{"mode": "onetime", "amount": 1200}).Success)
+	assertStored(false, 1200, 0, "switching to one-time must clear the monthly cap")
+
+	require.True(t, setLimit(map[string]any{"mode": "none"}).Success)
+	assertStored(true, 0, 0, "switching to unlimited must clear both")
+
+	require.True(t, setLimit(map[string]any{"mode": "monthly", "amount": 800}).Success)
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "unknown mode", body: map[string]any{"mode": "weekly", "amount": 100}},
+		{name: "monthly without an amount", body: map[string]any{"mode": "monthly", "amount": 0}},
+		{name: "one-time without an amount", body: map[string]any{"mode": "onetime", "amount": 0}},
+		{name: "negative amount", body: map[string]any{"mode": "monthly", "amount": -1}},
+		{name: "amount above the token ceiling", body: map[string]any{"mode": "monthly", "amount": maxTokenQuota() + 1}},
+	} {
+		assert.False(t, setLimit(tc.body).Success, tc.name)
+	}
+	assertStored(true, 0, 800, "a refused request must not touch any of the three columns")
+}
+
+// 管理员锁定的 Key 是「给用户单开一把能用隐藏分组模型、但他复刻不了」的载体，所以
+// 拥有者既不能改配置也不能删除（删掉重建就绕过了管理员配的分组授权和额度），但必须
+// 还能停用——Key 泄露时拥有者要能自己止损。
+func TestConfigLockedKeyRejectsOwnerEditsButStillAllowsDisabling(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "locked-token", "locked1234token5678")
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).
+		Update("config_locked", true).Error)
+
+	body := map[string]any{
+		"id": token.Id, "name": "renamed-by-owner", "expired_time": -1,
+		"unlimited_quota": true, "group": "default",
+	}
+
+	// 改配置：拒。断言到具体文案，免得这个用例因为别的校验失败而误过。
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
+	UpdateToken(ctx)
+	editResp := decodeAPIResponse(t, recorder)
+	assert.False(t, editResp.Success, "锁定的 Key 不允许拥有者改配置")
+	assert.Contains(t, editResp.Message, "locked by an administrator")
+
+	// 删除：拒。
+	ctx, recorder = newAuthenticatedContext(t, http.MethodDelete, "/api/token/", nil, 1)
+	ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+	DeleteToken(ctx)
+	deleteResp := decodeAPIResponse(t, recorder)
+	assert.False(t, deleteResp.Success, "锁定的 Key 不允许拥有者删除")
+	assert.Contains(t, deleteResp.Message, "locked by an administrator")
+
+	// 批量删除也要挡住，否则单删的限制从这条路被绕过。
+	deleted, err := model.BatchDeleteTokens([]int{token.Id}, 1)
+	require.NoError(t, err)
+	assert.Zero(t, deleted, "批量删除必须跳过锁定的 Key")
+
+	var row model.Token
+	require.NoError(t, db.First(&row, token.Id).Error)
+	assert.Equal(t, "locked-token", row.Name, "被拒的请求不该改到任何字段")
+
+	// 停用：放行（status_only）。
+	ctx, recorder = newAuthenticatedContext(t, http.MethodPut,
+		"/api/token/?status_only=1", map[string]any{"id": token.Id, "status": 2}, 1)
+	ctx.Request.URL.RawQuery = "status_only=1"
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success, "锁定的 Key 仍要能被拥有者停用")
+	require.NoError(t, db.First(&row, token.Id).Error)
+	assert.Equal(t, 2, row.Status)
+}
+
 func TestGetTokenKeyRequiresOwnershipAndReturnsFullKey(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	token := seedToken(t, db, 1, "owned-token", "owner1234token5678")
@@ -941,11 +1098,28 @@ func TestTokenListShowsThisMonthsUsage(t *testing.T) {
 		{TokenID: busy.Id, CreatedAt: monthStart - 3600, Count: 9, Quota: 900},               // 上个月
 	}).Error)
 
+	// 调用次数来自汇总表（没有对应的实时计数器）。
 	items = listUsage()
 	assert.EqualValues(t, 5, items["busy-token"]["monthly_calls"])
-	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"])
 	assert.EqualValues(t, 0, items["idle-token"]["monthly_calls"], "a key without calls this month shows 0, not a placeholder")
+
+	// 本月费用取令牌上的实时计数器，不取汇总表：这样列表显示的数就是月度上限闸门
+	// 拦截用的同一个数。汇总表那 350 不参与。
+	assert.EqualValues(t, 0, items["busy-token"]["monthly_quota"], "汇总表不再是本月费用的来源")
+
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).Updates(map[string]any{
+		"monthly_quota_used": 420,
+		"monthly_reset_at":   monthStart,
+	}).Error)
+	items = listUsage()
+	assert.EqualValues(t, 420, items["busy-token"]["monthly_quota"])
 	assert.EqualValues(t, 0, items["idle-token"]["monthly_quota"])
+
+	// 上个计费月的陈旧计数不能显示成本月费用。
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).
+		Update("monthly_reset_at", monthStart-1).Error)
+	items = listUsage()
+	assert.EqualValues(t, 0, items["busy-token"]["monthly_quota"], "跨月后陈旧计数按 0 显示")
 }
 
 func TestGetTokenUsageFollowsTheUserQuotaSwitchAndIPWhitelist(t *testing.T) {

@@ -373,6 +373,8 @@ func migrateDB() error {
 		&ExternalPeakTPM{},
 		&ExternalChannelCapability{},
 		&ExternalFlowData{},
+		&IselfHourlyUsage{},
+		&IselfHourlyFill{},
 		&Task{},
 		&TaskPlugin{},
 		&Model{},
@@ -410,10 +412,8 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
-	if DB.Migrator().HasIndex(&Supplier{}, "uk_supplier_name_deleted") {
-		if err := DB.Migrator().DropIndex(&Supplier{}, "uk_supplier_name_deleted"); err != nil {
-			return err
-		}
+	if err := dropReplacedUniqueIndexes(); err != nil {
+		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
@@ -471,6 +471,8 @@ func migrateDBFast() error {
 		{&ExternalPeakTPM{}, "ExternalPeakTPM"},
 		{&ExternalChannelCapability{}, "ExternalChannelCapability"},
 		{&ExternalFlowData{}, "ExternalFlowData"},
+		{&IselfHourlyUsage{}, "IselfHourlyUsage"},
+		{&IselfHourlyFill{}, "IselfHourlyFill"},
 		{&Task{}, "Task"},
 		{&Model{}, "Model"},
 		{&Vendor{}, "Vendor"},
@@ -524,10 +526,8 @@ func migrateDBFast() error {
 			return err
 		}
 	}
-	if DB.Migrator().HasIndex(&Supplier{}, "uk_supplier_name_deleted") {
-		if err := DB.Migrator().DropIndex(&Supplier{}, "uk_supplier_name_deleted"); err != nil {
-			return err
-		}
+	if err := dropReplacedUniqueIndexes(); err != nil {
+		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err

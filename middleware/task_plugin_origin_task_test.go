@@ -386,6 +386,8 @@ func TestDistributeTokenPinBeatsOriginPin(t *testing.T) {
 	require.NoError(t, appI18n.Init())
 	setupOriginTaskDB(t)
 	tokenChannel := insertOriginTaskChannel(t, common.ChannelStatusEnabled)
+	tokenChannel.Models = "resolved-model"
+	require.NoError(t, model.DB.Model(tokenChannel).Update("models", tokenChannel.Models).Error)
 	originChannel := insertOriginTaskChannel(t, common.ChannelStatusEnabled)
 
 	var warnBuf bytes.Buffer

@@ -4,10 +4,14 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -33,6 +37,7 @@ func adminToken(c *gin.Context) (*model.Token, bool) {
 func AdminListTokens(c *gin.Context) {
 	filter := model.AdminTokenFilter{
 		Keyword: c.Query("keyword"),
+		Owner:   c.Query("owner"),
 		Key:     c.Query("token"),
 	}
 	if userIdParam := c.Query("user_id"); userIdParam != "" {
@@ -174,6 +179,308 @@ func AdminUpdateTokenRateLimit(c *gin.Context) {
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
 	common.ApiSuccess(c, buildMaskedTokenResponse(token))
+}
+
+// AdminUpdateTokenQuotaLimit 设该 Key 的额度模式
+//
+//	none    不限额
+//	onetime 一次性额度：remain_quota，不自动刷新
+//	monthly 每月上限：用 monthly_quota_limit，每月 1 号归零
+func AdminUpdateTokenQuotaLimit(c *gin.Context) {
+	token, ok := adminToken(c)
+	if !ok {
+		return
+	}
+	request := struct {
+		Mode   string `json:"mode"`
+		Amount *int   `json:"amount"` // quota 单位；none 时忽略
+	}{}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	amount := 0
+	if request.Amount != nil {
+		amount = *request.Amount
+	}
+	if amount < 0 {
+		common.ApiErrorT(c, "Quota value cannot be negative")
+		return
+	}
+	if maxQuotaValue := maxTokenQuota(); amount > maxQuotaValue {
+		common.ApiErrorT(c, "Quota value exceeds valid range, maximum is {{max}}",
+			map[string]any{"max": logger.FormatQuota(maxQuotaValue)})
+		return
+	}
+
+	params := tokenAuditParams(c)
+	params["from"] = map[string]any{
+		"unlimited_quota":     token.UnlimitedQuota,
+		"remain_quota":        token.RemainQuota,
+		"monthly_quota_limit": token.MonthlyQuotaLimit,
+	}
+	switch request.Mode {
+	case "none":
+		token.UnlimitedQuota, token.RemainQuota, token.MonthlyQuotaLimit = true, 0, 0
+	case "onetime":
+		if amount <= 0 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		token.UnlimitedQuota, token.RemainQuota, token.MonthlyQuotaLimit = false, amount, 0
+	case "monthly":
+		if amount <= 0 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		token.UnlimitedQuota, token.RemainQuota, token.MonthlyQuotaLimit = true, 0, amount
+	default:
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	params["mode"] = request.Mode
+	params["to"] = map[string]any{
+		"unlimited_quota":     token.UnlimitedQuota,
+		"remain_quota":        token.RemainQuota,
+		"monthly_quota_limit": token.MonthlyQuotaLimit,
+	}
+
+	if err := token.UpdateQuotaLimit(); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+	common.ApiSuccess(c, buildMaskedTokenResponse(token))
+}
+
+type adminTokenConfigRequest struct {
+	UserId        int               `json:"user_id"`
+	Name          string            `json:"name"`
+	Group         string            `json:"group"`
+	Scene         *string           `json:"scene"`
+	RoutingMode   *string           `json:"routing_mode"`
+	Description   *string           `json:"description"`
+	ExpiredTime   *int64            `json:"expired_time"`
+	ModelLimits   *string           `json:"model_limits"`
+	ModelChannels *map[string][]int `json:"model_channels"`
+	QuotaMode     *string           `json:"quota_mode"`
+	QuotaAmount   *int              `json:"quota_amount"`
+	ConfigLocked  *bool             `json:"config_locked"`
+	GrantedGroups *[]string         `json:"granted_groups"`
+	AutoGroups    *[]string         `json:"auto_groups"`
+}
+
+func (r adminTokenConfigRequest) applyQuotaMode(c *gin.Context, token *model.Token) bool {
+	if r.QuotaMode == nil {
+		return true
+	}
+	amount := 0
+	if r.QuotaAmount != nil {
+		amount = *r.QuotaAmount
+	}
+	if amount < 0 {
+		common.ApiErrorT(c, "Quota value cannot be negative")
+		return false
+	}
+	if maxQuotaValue := maxTokenQuota(); amount > maxQuotaValue {
+		common.ApiErrorT(c, "Quota value exceeds valid range, maximum is {{max}}",
+			map[string]any{"max": logger.FormatQuota(maxQuotaValue)})
+		return false
+	}
+	switch *r.QuotaMode {
+	case "none":
+		token.UnlimitedQuota, token.RemainQuota, token.MonthlyQuotaLimit = true, 0, 0
+	case "onetime":
+		if amount <= 0 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return false
+		}
+		token.UnlimitedQuota, token.RemainQuota, token.MonthlyQuotaLimit = false, amount, 0
+	case "monthly":
+		if amount <= 0 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return false
+		}
+		token.UnlimitedQuota, token.RemainQuota, token.MonthlyQuotaLimit = true, 0, amount
+	default:
+		common.ApiErrorT(c, "Invalid parameters")
+		return false
+	}
+	return true
+}
+
+func (r adminTokenConfigRequest) applyConfig(c *gin.Context, token *model.Token) bool {
+	if name := strings.TrimSpace(r.Name); name != "" {
+		if len(name) > 50 {
+			common.ApiErrorT(c, "Token name is too long")
+			return false
+		}
+		token.Name = name
+	}
+	if r.Group != "" {
+		if r.Group != "auto" && !ratio_setting.ContainsGroupRatio(r.Group) {
+			common.ApiErrorT(c, "Group {{group}} does not exist", map[string]any{"group": r.Group})
+			return false
+		}
+		token.Group = r.Group
+	}
+	if r.Scene != nil {
+		token.Scene = common.NormalizeTokenScene(*r.Scene)
+	}
+	if r.RoutingMode != nil {
+		token.RoutingMode = common.NormalizeTokenRoutingMode(*r.RoutingMode)
+	}
+	if token.Scene == common.TokenSceneBusiness {
+		token.RoutingMode = common.TokenRoutingModeFixed
+	}
+	if r.Description != nil {
+		token.Description = *r.Description
+	}
+	if r.ExpiredTime != nil {
+		token.ExpiredTime = *r.ExpiredTime
+	}
+	if r.ModelLimits != nil {
+		limits := strings.TrimSpace(*r.ModelLimits)
+		token.ModelLimits = limits
+		token.ModelLimitsEnabled = limits != ""
+	}
+	if r.ModelChannels != nil {
+		if err := token.SetModelChannelMap(*r.ModelChannels); err != nil {
+			common.ApiError(c, err)
+			return false
+		}
+	}
+	if r.ConfigLocked != nil {
+		token.ConfigLocked = *r.ConfigLocked
+	}
+	if r.GrantedGroups != nil {
+		for _, group := range *r.GrantedGroups {
+			if group != "auto" && !ratio_setting.ContainsGroupRatio(group) {
+				common.ApiErrorT(c, "Group {{group}} does not exist", map[string]any{"group": group})
+				return false
+			}
+		}
+		if err := token.SetGrantedGroups(*r.GrantedGroups); err != nil {
+			common.ApiError(c, err)
+			return false
+		}
+	}
+	if r.AutoGroups != nil {
+		if err := token.SetAutoGroups(*r.AutoGroups); err != nil {
+			common.ApiError(c, err)
+			return false
+		}
+	}
+	return r.applyQuotaMode(c, token)
+}
+
+func AdminCreateToken(c *gin.Context) {
+	request := adminTokenConfigRequest{}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if request.UserId <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if strings.TrimSpace(request.Name) == "" {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	owner, err := model.GetUserById(request.UserId, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	key, err := common.GenerateKey()
+	if err != nil {
+		common.ApiErrorT(c, "Failed to generate token")
+		common.SysLog(common.LogText("failed to generate token key: %s", err.Error()))
+		return
+	}
+
+	token := model.Token{
+		UserId:              owner.Id,
+		Key:                 key,
+		CreatedTime:         common.GetTimestamp(),
+		AccessedTime:        common.GetTimestamp(),
+		ExpiredTime:         -1,
+		UnlimitedQuota:      true,
+		Status:              common.TokenStatusEnabled,
+		AllowUserQuotaQuery: true,
+	}
+	if !request.applyConfig(c, &token) {
+		return
+	}
+
+	params := tokenAuditParams(c)
+	params["name"], params["target_user_id"] = token.Name, token.UserId
+	params["group"], params["config_locked"] = token.Group, token.ConfigLocked
+	params["granted_groups"] = token.GetGrantedGroups()
+
+	if err := token.Insert(); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	params["id"] = token.Id
+	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+	common.ApiSuccess(c, buildMaskedTokenResponse(&token))
+}
+
+func AdminUpdateTokenConfig(c *gin.Context) {
+	token, ok := adminToken(c)
+	if !ok {
+		return
+	}
+	request := adminTokenConfigRequest{}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	params := tokenAuditParams(c)
+	params["from"] = map[string]any{
+		"group": token.Group, "config_locked": token.ConfigLocked,
+		"granted_groups":      token.GetGrantedGroups(),
+		"monthly_quota_limit": token.MonthlyQuotaLimit, "remain_quota": token.RemainQuota,
+	}
+	if !request.applyConfig(c, token) {
+		return
+	}
+	params["to"] = map[string]any{
+		"group": token.Group, "config_locked": token.ConfigLocked,
+		"granted_groups":      token.GetGrantedGroups(),
+		"monthly_quota_limit": token.MonthlyQuotaLimit, "remain_quota": token.RemainQuota,
+	}
+
+	if err := token.AdminUpdateConfig(); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+	common.ApiSuccess(c, buildMaskedTokenResponse(token))
+}
+
+func AdminListGroupModels(c *gin.Context) {
+	all := make([]string, 0)
+	for group := range ratio_setting.GetGroupRatioCopy() {
+		all = append(all, group)
+	}
+	slices.Sort(all)
+
+	groups := make([]string, 0)
+	for _, group := range strings.Split(c.Query("groups"), ",") {
+		if group = strings.TrimSpace(group); group != "" {
+			groups = append(groups, group)
+		}
+	}
+	if len(groups) == 0 {
+		groups = all
+	}
+	common.ApiSuccess(c, gin.H{
+		"groups": all,
+		"models": service.GetGroupsEnabledModels(groups),
+	})
 }
 
 func AdminDeleteToken(c *gin.Context) {

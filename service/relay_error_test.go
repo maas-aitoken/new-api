@@ -226,14 +226,7 @@ func TestDecideRelayRetryReasons(t *testing.T) {
 			c.Set(ginKeyChannelAffinitySkipRetry, true)
 			RequestPolicy(c).SessionModeSource = "global"
 		}, want: PolicyDecision{Action: "stop", Reason: "strict_session", Source: "global"}},
-		{name: "auto retries another model despite strict session", err: upstream(http.StatusTooManyRequests), retries: 1, setup: func(c *gin.Context) {
-			c.Set(ginKeyChannelAffinitySkipRetry, true)
-			common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
-		}, want: PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"}},
-		{name: "auto retries another model on upstream 400", err: upstream(http.StatusBadRequest), retries: 1, setup: func(c *gin.Context) {
-			common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
-		}, want: PolicyDecision{Action: "retry", Reason: "auto_model_rejected", Source: "system"}},
-		{name: "auto keeps local 400 final", err: types.NewErrorWithStatusCode(errors.New("local"), types.ErrorCodeInvalidRequest, http.StatusBadRequest), retries: 1, setup: func(c *gin.Context) {
+		{name: "auto keeps the native decision for its model", err: upstream(http.StatusBadRequest), retries: 1, setup: func(c *gin.Context) {
 			common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
 		}, want: PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}},
 		{name: "nil error", retries: 1, want: PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}},
@@ -246,6 +239,54 @@ func TestDecideRelayRetryReasons(t *testing.T) {
 			decision := DecideRelayRetry(c, tc.err, tc.retries)
 			assert.Equal(t, tc.want, decision)
 			assert.Equal(t, tc.want.Action == "retry", ShouldRetryRelayError(c, tc.err, tc.retries))
+		})
+	}
+}
+
+func TestAutoNextModelDecisionMovesOnOnlyWhenNativeGivesUpOnTheModel(t *testing.T) {
+	upstream := func(status int) *types.NewAPIError {
+		return types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, status)
+	}
+	local := types.NewErrorWithStatusCode(errors.New("local"), types.ErrorCodeInvalidRequest, http.StatusBadRequest)
+	next := PolicyDecision{Action: "retry", Reason: "auto_next_model", Source: "auto"}
+	for _, tc := range []struct {
+		name   string
+		err    *types.NewAPIError
+		native PolicyDecision
+		want   PolicyDecision
+		moves  bool
+	}{
+		{name: "a native retry stays on the model", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"},
+			want:   PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"}},
+		{name: "a channel error stays on the model", err: types.NewError(errors.New("no key"), types.ErrorCodeChannelNoAvailableKey),
+			native: PolicyDecision{Action: "retry", Reason: "channel_error", Source: "system"},
+			want:   PolicyDecision{Action: "retry", Reason: "channel_error", Source: "system"}},
+		{name: "the model's attempt budget is used up", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}, want: next, moves: true},
+		{name: "a strict session pins the failed channel", err: upstream(http.StatusTooManyRequests),
+			native: PolicyDecision{Action: "stop", Reason: "strict_session", Source: "session_rule"}, want: next, moves: true},
+		{name: "the upstream rejects the request", err: upstream(http.StatusBadRequest),
+			native: PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}, want: next, moves: true},
+		{name: "a refusal moves on at once", err: types.NewOpenAIError(errors.New("refused"), types.ErrorCodeUpstreamRefusal, http.StatusBadRequest),
+			native: PolicyDecision{Action: "retry", Reason: "upstream_refusal", Source: "global"}, want: next, moves: true},
+		{name: "a local rejection stops", err: local,
+			native: PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"},
+			want:   PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}},
+		{name: "a started response stops", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"},
+			want:   PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}},
+		{name: "a cancelled client stops", err: upstream(http.StatusInternalServerError),
+			native: PolicyDecision{Action: "stop", Reason: "client_cancelled", Source: "client"},
+			want:   PolicyDecision{Action: "stop", Reason: "client_cancelled", Source: "client"}},
+		{name: "a gateway timeout stops", err: upstream(http.StatusGatewayTimeout),
+			native: PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"},
+			want:   PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decision, moves := AutoNextModelDecision(tc.err, tc.native)
+			assert.Equal(t, tc.want, decision)
+			assert.Equal(t, tc.moves, moves)
 		})
 	}
 }
@@ -429,4 +470,50 @@ func TestRequestPolicyEventsReachLogAdminInfo(t *testing.T) {
 	other := model.NewLogOther()
 	AppendRelayLogAdminInfo(untouched, nil, other)
 	assert.NotContains(t, other.Snapshot()["admin_info"], "request_policy", "requests without decisions do not carry an empty record")
+}
+
+// Automatic disabling only reacts to failures that say something about the
+// channel. Errors new-api raised itself before or without an upstream answer
+// never disable it, even when their text matches a disable keyword, while
+// upstream credential failures and channel errors still do.
+func TestShouldDisableChannelIgnoresLocalErrors(t *testing.T) {
+	previousAutoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = previousAutoDisable })
+	upstreamKeyErr := types.WithOpenAIError(types.OpenAIError{Message: "Incorrect API key provided", Type: "invalid_request_error", Code: "invalid_api_key"}, http.StatusUnauthorized)
+	for _, tc := range []struct {
+		name        string
+		err         *types.NewAPIError
+		source      string
+		wantDisable bool
+		wantRetry   bool
+	}{
+		{name: "upstream invalid key", err: upstreamKeyErr, source: "upstream", wantDisable: true, wantRetry: true},
+		{name: "upstream keyword in a 403 response", err: types.NewOpenAIError(errors.New("Permission denied"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden), source: "upstream", wantDisable: true, wantRetry: true},
+		{name: "upstream keyword in an adaptor-parsed body", err: types.NewError(errors.New("Your credit balance is too low"), types.ErrorCodeBadResponseBody), source: "upstream", wantDisable: true, wantRetry: false},
+		{name: "channel key error", err: types.NewError(errors.New("invalid auth"), types.ErrorCodeChannelInvalidKey), source: "channel", wantDisable: true, wantRetry: true},
+		{name: "channel model mapping error", err: types.NewError(errors.New("bad mapping"), types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry()), source: "channel", wantDisable: true, wantRetry: true},
+		{name: "local 401 from request conversion", err: types.NewErrorWithStatusCode(errors.New("bad image"), types.ErrorCodeConvertRequestFailed, http.StatusUnauthorized), source: "local", wantDisable: false, wantRetry: true},
+		{name: "local error carrying a disable keyword from client input", err: types.NewError(errors.New("fetch https://x.invalid/Permission denied failed"), types.ErrorCodeConvertRequestFailed), source: "local", wantDisable: false, wantRetry: true},
+		{name: "override condition type mismatch", err: types.NewErrorWithStatusCode(errors.New("comparison failed for path temperature"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry()), source: "local", wantDisable: false, wantRetry: false},
+		{name: "local wrapper around an upstream key error", err: types.NewErrorWithStatusCode(upstreamKeyErr, types.ErrorCodeInvalidRequest, http.StatusUnauthorized), source: "upstream", wantDisable: true, wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			assert.Equal(t, tc.source, RelayErrorSource(tc.err))
+			assert.Equal(t, tc.wantDisable, ShouldDisableChannel(tc.err))
+			assert.Equal(t, tc.wantRetry, DecideRelayRetry(c, tc.err, 1).Action == "retry")
+
+			c.Set("auto_ban", true)
+			RecordPolicyFailure(c, 7, tc.err, DecideRelayRetry(c, tc.err, 1))
+			events := RequestPolicy(c).Events()
+			require.Len(t, events, 2)
+			assert.Equal(t, tc.source, events[0].ErrorSource)
+			wantHealth := "unchanged"
+			if tc.wantDisable {
+				wantHealth = "channel_disable_requested"
+			}
+			assert.Equal(t, wantHealth, events[1].Health, "the logged health matches the disable decision")
+		})
+	}
 }

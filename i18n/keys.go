@@ -22,6 +22,7 @@ const (
 	MsgRateLimitReached         = "rate_limit.reached"
 	MsgRateLimitTotalReached    = "rate_limit.total_reached"
 	MsgRateLimitTokenRPMReached = "rate_limit.token_rpm_reached"
+	MsgRateLimitTokenTPMReached = "rate_limit.token_tpm_reached"
 
 	MsgDistributorInvalidRequest                 = "distributor.invalid_request"
 	MsgDistributorInvalidChannelId               = "distributor.invalid_channel_id"
@@ -37,6 +38,7 @@ const (
 	MsgDistributorInvalidPlayground              = "distributor.invalid_playground_request"
 	MsgDistributorGroupAccessDenied              = "distributor.group_access_denied"
 	MsgDistributorGetChannelFailed               = "distributor.get_channel_failed"
+	MsgDistributorModelNotFound                  = "distributor.model_not_found"
 	MsgDistributorNoAvailableChannel             = "distributor.no_available_channel"
 	MsgDistributorNoAvailableChannelTaskPlugin   = "distributor.no_available_channel_task_plugin"
 	MsgDistributorInvalidParseModel              = "distributor.invalid_request_parse_model"
@@ -48,12 +50,16 @@ const (
 	MsgRelayModelPriceNotConfiguredAdmin     = "relay.model_price_not_configured_admin"
 	MsgRelayTaskUsagePriceUnsupported        = "relay.task_usage_price_unsupported"
 	MsgRelaySharedTaskPriceNeedsOverride     = "relay.shared_task_price_needs_override"
+	MsgRelayTaskPriceNotConfigured           = "relay.task_price_not_configured"
 	MsgRelayTaskChannelDisabled              = "relay.task_channel_disabled"
 	MsgRelayGroupSaturated                   = "relay.group_saturated"
 	MsgRelayGroupUpstreamSaturated           = "relay.group_upstream_saturated"
 	MsgRelayRetryGetChannelFailed            = "relay.retry_get_channel_failed"
 	MsgRelayRetryNoAvailableChannel          = "relay.retry_no_available_channel"
 	MsgRelayAccessTokenUnsupported           = "relay.access_token_unsupported"
+	MsgRelayRequestRejected                  = "relay.request_rejected"
+	MsgRelayRequestPluginFailed              = "relay.request_plugin_failed"
+	MsgRelayResponseRejected                 = "relay.response_rejected"
 	MsgRelaySmartKeyResponsesWSUnsupported   = "relay.smart_key_responses_websocket_unsupported"
 	MsgRelayHybridAutoResponsesWSUnsupported = "relay.hybrid_auto_responses_websocket_unsupported"
 	MsgRelayUpstreamRefused                  = "relay.upstream_refused"
@@ -96,6 +102,24 @@ const (
 	MsgSecurityEventLoginLinked          = "email.security_event.login_linked"
 	MsgSecurityEventLoginUnlinked        = "email.security_event.login_unlinked"
 	MsgSecurityEventWeChatLinked         = "email.security_event.wechat_linked"
+)
+
+// Usage API (GET /api/usage/analytics) errors returned to scripts
+const (
+	MsgUsageAPIInvalidUser      = "usage_api.invalid_user"
+	MsgUsageAPIInvalidScope     = "usage_api.invalid_scope"
+	MsgUsageAPIInvalidStart     = "usage_api.invalid_start"
+	MsgUsageAPIInvalidEnd       = "usage_api.invalid_end"
+	MsgUsageAPIInvalidRange     = "usage_api.invalid_range"
+	MsgUsageAPIRangeTooLong     = "usage_api.range_too_long"
+	MsgUsageAPIUnknownPlatform  = "usage_api.unknown_platform"
+	MsgUsageAPIOrgRequiresTeam  = "usage_api.org_requires_team"
+	MsgUsageAPIAllUsersRequired = "usage_api.all_users_required"
+	MsgUsageAPINoTeam           = "usage_api.no_team"
+	MsgUsageAPIOrgForbidden     = "usage_api.org_forbidden"
+	MsgUsageAPIFailed           = "usage_api.failed"
+	MsgUsageAPIInvalidMonth     = "usage_api.invalid_month"
+	MsgUsageAPIUnbilled         = "usage_api.unbilled"
 )
 
 // Low-quota notices, in the recipient's saved language
@@ -143,13 +167,14 @@ const (
 // Channel notices sent to administrators who receive them and to model update
 // watchers
 const (
-	MsgChannelNotifyDisabledSubject = "channel.notify_disabled_subject"
-	MsgChannelNotifyDisabledContent = "channel.notify_disabled_content"
-	MsgChannelNotifyEnabledSubject  = "channel.notify_enabled_subject"
-	MsgChannelNotifyEnabledContent  = "channel.notify_enabled_content"
-	MsgChannelTestCompletedSubject  = "channel.test_completed_subject"
-	MsgChannelTestCompletedContent  = "channel.test_completed_content"
-	MsgChannelResponseTimeExceeded  = "channel.response_time_exceeded"
+	MsgChannelNotifyDisabledSubject  = "channel.notify_disabled_subject"
+	MsgChannelNotifyDisabledContent  = "channel.notify_disabled_content"
+	MsgChannelNotifyEnabledSubject   = "channel.notify_enabled_subject"
+	MsgChannelNotifyEnabledContent   = "channel.notify_enabled_content"
+	MsgChannelNotifyScheduledSubject = "channel.notify_scheduled_subject"
+	MsgChannelTestCompletedSubject   = "channel.test_completed_subject"
+	MsgChannelTestCompletedContent   = "channel.test_completed_content"
+	MsgChannelResponseTimeExceeded   = "channel.response_time_exceeded"
 
 	MsgChannelUpstreamUpdateNotifySubject   = "channel.upstream_update_notify_subject"
 	MsgChannelUpstreamUpdateSummary         = "channel.upstream_update_summary"

@@ -81,10 +81,11 @@ func Distribute() func(c *gin.Context) {
 				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
 			}
 		}()
+		requestPath := common.NormalizeRelayPath(c.Request.URL.Path)
 		constraints := service.GetChannelConstraints(c)
 		constraints.AddFilter(taskdto.ChannelFilter{
 			Kind:        taskdto.FilterRequestPath,
-			RequestPath: c.Request.URL.Path,
+			RequestPath: requestPath,
 		})
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
@@ -97,7 +98,7 @@ func Distribute() func(c *gin.Context) {
 		}
 		// 能力门控在模型确定前构建：auto 用它筛候选模型，选定模型后再做渠道级收窄。
 		// 未配置、请求体不可用或没有任何模型级声明时返回 nil，行为与改动前一致。
-		_, pinned, _ := constraints.ResolvedPin()
+		pin, pinned, _ := constraints.ResolvedPin()
 		// 令牌的模型配置方式（只在令牌鉴权的请求上有）。智能路由 key 在 chat / responses / messages 上
 		// 不管客户端传什么模型都改走 auto，模型池仍是 auto 的候选范围；hybrid key 允许 auto 或模型池内的
 		// 具体模型；embedding、图片等 auto 不支持的接口按模型池直接调。smartKeyBlockedFormats 里的格式也是
@@ -123,6 +124,10 @@ func Distribute() func(c *gin.Context) {
 		autoRouting := shouldSelectChannel && service.IsAutoRouterRequest(c, modelRequest.Model)
 		if pinned && autoRouting {
 			abortWithOpenAiMessage(c, http.StatusBadRequest, "model auto is not supported for a token pinned to a channel")
+			return
+		}
+		if pinned && shouldSelectChannel && modelRequest.Model == "" && pin.Source != taskdto.PinSourceOriginTask {
+			abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
 			return
 		}
 		// auto_enforce 打开时 auto 路由请求在全局 shadow 下也按 enforce 处置；
@@ -234,7 +239,7 @@ func Distribute() func(c *gin.Context) {
 					channelsOf := func(candidate string) []int {
 						channelIDs, seen := channels[candidate]
 						if !seen {
-							channelIDs = usableChannelIDs(c, candidate, usingGroup, c.Request.URL.Path, model.GetEnabledChannelIDsForGroupModel)
+							channelIDs = usableChannelIDs(c, candidate, usingGroup, requestPath, model.GetEnabledChannelIDsForGroupModel)
 							channels[candidate] = channelIDs
 						}
 						return channelIDs
@@ -358,7 +363,7 @@ func Distribute() func(c *gin.Context) {
 						if err := patchAutoRoutedBody(c, next); err != nil {
 							return "", types.NewError(err, types.ErrorCodeInvalidRequest)
 						}
-						allowedChannels := usableChannelIDs(c, next.ResolvedModel, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
+						allowedChannels := usableChannelIDs(c, next.ResolvedModel, usingGroup, requestPath, model.GetRoutableChannelIDsForGroupModel)
 						constraints.Filters = slices.DeleteFunc(constraints.Filters, func(filter taskdto.ChannelFilter) bool {
 							return filter.Kind == taskdto.FilterCapability
 						})
@@ -380,24 +385,20 @@ func Distribute() func(c *gin.Context) {
 		if !pinned && shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectGroup string
-			allowedChannels := usableChannelIDs(c, modelRequest.Model, usingGroup, c.Request.URL.Path, model.GetRoutableChannelIDsForGroupModel)
-			if raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels)); ok {
-				if lockMap, ok := raw.(map[string][]int); ok {
-					if locked := lockMap[modelRequest.Model]; len(locked) > 0 {
-						restricted := make([]int, 0, len(allowedChannels))
-						for _, id := range allowedChannels {
-							if slices.Contains(locked, id) {
-								restricted = append(restricted, id)
-							}
-						}
-						if len(restricted) == 0 {
-							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorLockedChannelUnavailable), types.ErrorCodeModelNotFound)
-							return
-						}
-						constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: restricted})
-						allowedChannels = restricted
+			allowedChannels := usableChannelIDs(c, modelRequest.Model, usingGroup, requestPath, model.GetRoutableChannelIDsForGroupModel)
+			if locked, hasLock := service.TokenLockedChannels(c, modelRequest.Model); hasLock {
+				restricted := make([]int, 0, len(allowedChannels))
+				for _, id := range allowedChannels {
+					if slices.Contains(locked, id) {
+						restricted = append(restricted, id)
 					}
 				}
+				if len(restricted) == 0 {
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorLockedChannelUnavailable), types.ErrorCodeModelNotFound)
+					return
+				}
+				constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: restricted})
+				allowedChannels = restricted
 			}
 			if capabilityGate != nil {
 				narrowed := capabilityGate.FilterChannels(c, modelRequest.Model, allowedChannels)
@@ -445,7 +446,7 @@ func Distribute() func(c *gin.Context) {
 					}
 					candidateChannel, candidateErr := model.GetChannelById(candidate.ChannelID, true)
 					if candidateErr != nil || candidateChannel == nil || candidateChannel.Status != common.ChannelStatusEnabled ||
-						!channelSupportsRequestPath(candidateChannel, c.Request.URL.Path, modelRequest.Model) {
+						!channelPassesRoutingFilters(c, candidateChannel, requestPath, modelRequest.Model) {
 						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, fmt.Sprintf("scheduler candidate channel %d unavailable", candidate.ChannelID), types.ErrorCodeModelNotFound)
 						return
 					}
@@ -488,11 +489,15 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 			if channel == nil {
-				channel, _, selectErr = service.SelectChannelForRequest(c, modelRequest.Model, &service.RetryParam{
+				selectModel := modelRequest.Model
+				if !shouldSelectChannel {
+					selectModel = ""
+				}
+				channel, _, selectErr = service.SelectChannelForRequest(c, selectModel, &service.RetryParam{
 					Ctx:         c,
-					ModelName:   modelRequest.Model,
+					ModelName:   selectModel,
 					TokenGroup:  usingGroup,
-					RequestPath: c.Request.URL.Path,
+					RequestPath: requestPath,
 					Retry:       common.GetPointer(0),
 				})
 			}
@@ -502,7 +507,7 @@ func Distribute() func(c *gin.Context) {
 				}
 				message := selectErr.Message
 				if selectErr.NoAvailableChannel {
-					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model)
+					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model, selectErr.MessageID)
 				} else if selectErr.MessageID != "" {
 					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
 				}
@@ -545,7 +550,7 @@ func usableChannelIDs(c *gin.Context, modelName, usingGroup, requestPath string,
 		for _, channelID := range lookup(group, modelName) {
 			channel, err := model.CacheGetChannel(channelID)
 			if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled ||
-				!channelSupportsRequestPath(channel, requestPath, modelName) {
+				!channelPassesRoutingFilters(c, channel, requestPath, modelName) {
 				continue
 			}
 			allowed[channelID] = struct{}{}
@@ -565,10 +570,9 @@ func usableChannelIDs(c *gin.Context, modelName, usingGroup, requestPath string,
 // - application/x-www-form-urlencoded
 // - multipart/form-data
 
-// noAvailableChannelMessage explains a 503 for a task-plugin-claimed model.
-// The response tells the caller the model is plugin-claimed without naming the
-// plugin; the candidate plugin keys go to the server log under the request id.
-func noAvailableChannelMessage(c *gin.Context, group, modelName string) string {
+// noAvailableChannelMessage logs candidate plugin keys under the request ID.
+// A 503 also tells the caller when a task plugin claims the model.
+func noAvailableChannelMessage(c *gin.Context, group, modelName, messageID string) string {
 	value, exists := c.Get(jsplugin.ContextKeyPinnedPlugin)
 	pinned, ok := value.(jsplugin.PinnedPlugin)
 	if exists && ok && pinned.Plugin != nil {
@@ -582,9 +586,11 @@ func noAvailableChannelMessage(c *gin.Context, group, modelName string) string {
 			}
 		}
 		logger.LogWarn(c, common.LogText("task_plugin subsystem=distribution event=no_available_channel group=%q model=%q plugins=%q reason=no_eligible_channel", group, modelName, strings.Join(keys, ",")))
-		return i18n.T(c, i18n.MsgDistributorNoAvailableChannelTaskPlugin, map[string]any{"Group": group, "Model": modelName})
+		if messageID == i18n.MsgDistributorNoAvailableChannel {
+			messageID = i18n.MsgDistributorNoAvailableChannelTaskPlugin
+		}
 	}
-	return i18n.T(c, i18n.MsgDistributorNoAvailableChannel, map[string]any{"Group": group, "Model": modelName})
+	return i18n.T(c, messageID, map[string]any{"Group": group, "Model": modelName})
 }
 
 func channelMatchesExpectedTaskPlugin(c *gin.Context, channel *model.Channel, expected string) bool {
@@ -610,8 +616,7 @@ func channelMatchesExpectedTaskPlugin(c *gin.Context, channel *model.Channel, ex
 	if !exists || !ok || pinned.Generation == nil || pinned.Plugin == nil || pinned.Plugin.Meta.Key != expected {
 		return false
 	}
-	plugin, ok := pinned.Generation.GetByChannelType(channel.Type)
-	return ok && plugin == pinned.Plugin
+	return slices.Contains(pinned.Plugin.Meta.ChannelTypes, channel.Type)
 }
 
 // channelPassesCapabilityFilter 复核渠道是否落在本请求的能力允许集内。
@@ -629,6 +634,25 @@ func channelPassesCapabilityFilter(c *gin.Context, channelID int) bool {
 		}
 	}
 	return true
+}
+
+// channelPassesRoutingFilters 校验渠道是否满足本请求的非能力类路由过滤条件（含 Advanced Custom
+// 路径匹配、Provider 插件渠道路由开关及任务插件身份匹配）。能力门控由调用方单独收窄或复核。
+func channelPassesRoutingFilters(c *gin.Context, channel *model.Channel, requestPath string, requestModel string) bool {
+	if !channelSupportsRequestPath(channel, requestPath, requestModel) {
+		return false
+	}
+	if c == nil {
+		return true
+	}
+	var nonCapability []taskdto.ChannelFilter
+	for _, filter := range service.GetChannelConstraints(c).Filters {
+		if filter.Kind != taskdto.FilterCapability {
+			nonCapability = append(nonCapability, filter)
+		}
+	}
+	ok, _ := model.ChannelSatisfiesFilters(channel, requestModel, nonCapability)
+	return ok
 }
 
 // channelSupportsRequestPath reports whether a channel can serve the request path.
@@ -696,18 +720,21 @@ func pinnedEndpointCandidateForChannel(c *gin.Context, channel *model.Channel, e
 		if candidate.Meta.Key == expected {
 			expectedOwned = true
 		}
+		// A New API channel may bind several candidates, and a built-in
+		// channel type may be declared by several. The first candidate in
+		// generation order that the channel serves executes, so the billing
+		// provider depends only on the channel and the request, never on
+		// which channels an earlier retry attempt happened to try.
+		if selected >= 0 {
+			continue
+		}
 		if channel.Type == constant.ChannelTypeTaskPlugin || channel.Type == constant.ChannelTypeNewAPI {
-			// A New API channel may bind several candidates. The first bound
-			// candidate in generation order executes, so the billing provider
-			// depends only on the channel and the request, never on which
-			// channels an earlier retry attempt happened to try.
-			if selected < 0 && setting.BindsTaskPlugin(candidate.Meta.Key) {
+			if setting.BindsTaskPlugin(candidate.Meta.Key) {
 				selected = index
 			}
 			continue
 		}
-		plugin, indexed := generation.GetByChannelType(channel.Type)
-		if indexed && plugin == candidate {
+		if slices.Contains(candidate.Meta.ChannelTypes, channel.Type) {
 			selected = index
 		}
 	}
@@ -743,18 +770,37 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	requestBody, err := storage.Bytes()
+	var keys jsonModelKeyCounter
+	if storage.IsDisk() {
+		reader, err := storage.NewReader()
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		valid, err := ojson.ValidReader(io.TeeReader(reader, &keys))
+		if err != nil {
+			return nil, err
+		}
+		if !valid {
+			return nil, errors.New("invalid JSON request body")
+		}
+	} else {
+		requestBody, err := storage.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		if !ojson.ValidBytes(requestBody) {
+			return nil, errors.New("invalid JSON request body")
+		}
+		_, _ = keys.Write(requestBody)
+	}
+	if keys.count > 1 {
+		return nil, errors.New("model must be provided once")
+	}
+	values, err := common.ReadBodyJSONFields(storage, "model", "group", "provider", "workload")
 	if err != nil {
 		return nil, err
 	}
-	if !ojson.ValidBytes(requestBody) {
-		return nil, errors.New("invalid JSON request body")
-	}
-	if countTopLevelJSONKey(requestBody, "model") > 1 {
-		return nil, errors.New("model must be provided once")
-	}
-
-	values := ojson.GetManyBytes(requestBody, "model", "group", "provider", "workload")
 	modelName, err := getJSONStringValue(values[0], "model")
 	if err != nil {
 		return nil, err
@@ -764,11 +810,15 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 		return nil, err
 	}
 	providerPresent := values[2].Exists() && values[2].Type != ojson.Null
-	cleanedBody, err := sjson.DeleteBytes(requestBody, "provider")
-	if err != nil {
-		return nil, fmt.Errorf("failed to remove provider field: %w", err)
-	}
-	if string(cleanedBody) != string(requestBody) {
+	if values[2].Exists() {
+		requestBody, err := storage.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		cleanedBody, err := sjson.DeleteBytes(requestBody, "provider")
+		if err != nil {
+			return nil, fmt.Errorf("failed to remove provider field: %w", err)
+		}
 		replacement, err := common.CreateBodyStorage(cleanedBody)
 		if err != nil {
 			return nil, err
@@ -801,62 +851,74 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	}, nil
 }
 
-func countTopLevelJSONKey(data []byte, target string) int {
-	depth := 0
-	inString := false
-	escaped := false
-	stringStart := 0
-	expectingKey := false
-	count := 0
-	for index, current := range data {
-		if inString {
-			if escaped {
-				escaped = false
+// jsonModelKeyCounter counts top-level model keys while JSON validation reads
+// the body. An escaped spelling of "model" occupies at most 32 bytes with quotes.
+type jsonModelKeyCounter struct {
+	depth        int
+	rootObject   bool
+	inString     bool
+	escaped      bool
+	expectingKey bool
+	isKey        bool
+	key          [32]byte
+	keyLen       int
+	count        int
+}
+
+func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
+	for _, current := range data {
+		if c.inString {
+			if c.isKey {
+				if c.keyLen < len(c.key) {
+					c.key[c.keyLen] = current
+				}
+				c.keyLen++
+			}
+			if c.escaped {
+				c.escaped = false
 				continue
 			}
 			if current == '\\' {
-				escaped = true
+				c.escaped = true
 				continue
 			}
 			if current != '"' {
 				continue
 			}
-			inString = false
-			if depth == 1 && expectingKey {
-				key := string(data[stringStart:index])
-				var decodedKey string
-				if common.Unmarshal(data[stringStart-1:index+1], &decodedKey) == nil {
-					key = decodedKey
+			c.inString = false
+			if c.isKey {
+				var key string
+				if c.keyLen <= len(c.key) && common.Unmarshal(c.key[:c.keyLen], &key) == nil && key == "model" {
+					c.count++
 				}
-				cursor := index + 1
-				for cursor < len(data) && (data[cursor] == ' ' || data[cursor] == '\t' || data[cursor] == '\r' || data[cursor] == '\n') {
-					cursor++
-				}
-				if cursor < len(data) && data[cursor] == ':' && key == target {
-					count++
-				}
-				expectingKey = false
+				c.expectingKey = false
+				c.isKey = false
 			}
 			continue
 		}
 		switch current {
 		case '"':
-			inString = true
-			stringStart = index + 1
-		case '{':
-			depth++
-			if depth == 1 {
-				expectingKey = true
+			c.inString = true
+			c.isKey = c.rootObject && c.depth == 1 && c.expectingKey
+			if c.isKey {
+				c.key[0], c.keyLen = '"', 1
 			}
-		case '}':
-			depth--
+		case '{':
+			c.depth++
+			if c.depth == 1 {
+				c.rootObject, c.expectingKey = true, true
+			}
+		case '[':
+			c.depth++
+		case '}', ']':
+			c.depth--
 		case ',':
-			if depth == 1 {
-				expectingKey = true
+			if c.depth == 1 {
+				c.expectingKey = true
 			}
 		}
 	}
-	return count
+	return len(data), nil
 }
 
 func getJSONStringValue(result ojson.Result, field string) (string, error) {
@@ -1130,7 +1192,19 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	// 请求名还是请求名；结束时再查，拿到的是映射后、甚至被流式响应改过的上游名。
 	common.SetContextKey(c, constant.ContextKeyChannelCostMultiplier,
 		channelSetting.CostMultiplierForModel(model.CostMultiplierModel(channel.GetModels(), modelName)))
-	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, channel.GetOtherSettings())
+	otherSettings := channel.GetOtherSettings()
+	// An ordinary request on a task plugin channel runs on the relay routes of
+	// its plugin, pinned for the request like a task relay pins its plugin.
+	var providerPlugin any
+	if channel.Type == constant.ChannelTypeTaskPlugin && c.GetString("expected_task_plugin_key") == "" {
+		generation := jsplugin.DefaultRegistry.Generation()
+		if plugin, ok := generation.Get(channelSetting.TaskPluginKey); ok && plugin.Meta.HasProviderPart() {
+			providerPlugin = jsplugin.PinnedPlugin{Generation: generation, Plugin: plugin}
+			otherSettings.AdvancedCustom = plugin.Meta.ChannelRelayConfig(plugin.ChannelConfigFor(otherSettings.PluginConfig), otherSettings.PluginRoutes)
+		}
+	}
+	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, otherSettings)
+	common.SetContextKey(c, constant.ContextKeyProviderPlugin, providerPlugin)
 	switch channel.Type {
 	case constant.ChannelTypeTaskPlugin:
 		c.Set("task_plugin_key", channelSetting.TaskPluginKey)

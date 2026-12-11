@@ -13,8 +13,35 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
+
+// TokenLockedChannels 返回当前请求令牌针对 modelName 锁定的渠道 ID 列表。
+// 先精确查请求原名，未命中时再按原生选路同款 RoutingMatchModelName 回退查基础名，
+// 防止给 gpt-5 锁了渠道后请求 gpt-5-high 逃出锁定范围。
+func TokenLockedChannels(c *gin.Context, modelName string) ([]int, bool) {
+	if c == nil || modelName == "" {
+		return nil, false
+	}
+	raw, ok := c.Get(string(constant.ContextKeyTokenModelChannels))
+	if !ok {
+		return nil, false
+	}
+	lockMap, ok := raw.(map[string][]int)
+	if !ok || len(lockMap) == 0 {
+		return nil, false
+	}
+	if locked := lockMap[modelName]; len(locked) > 0 {
+		return locked, true
+	}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		if locked := lockMap[normalized]; len(locked) > 0 {
+			return locked, true
+		}
+	}
+	return nil, false
+}
 
 func GetChannelConstraints(c *gin.Context) *dto.ChannelConstraints {
 	if c == nil {
@@ -33,12 +60,17 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 		return
 	}
 	channelTypes, pluginKeys := pinnedTaskPluginIdentities(c, pluginKey)
-	GetChannelConstraints(c).AddFilter(dto.ChannelFilter{
+	filter := dto.ChannelFilter{
 		Kind:                   dto.FilterTaskPluginIdentity,
 		TaskPluginKey:          pluginKey,
 		TaskPluginChannelTypes: channelTypes,
 		TaskPluginKeys:         pluginKeys,
-	})
+	}
+	if c.Request != nil && c.Request.URL != nil {
+		// An ordinary request may run on a plugin channel whose relay routes serve its path.
+		filter.RequestPath = common.NormalizeRelayPath(c.Request.URL.Path)
+	}
+	GetChannelConstraints(c).AddFilter(filter)
 }
 
 type RetryParam struct {
@@ -112,17 +144,14 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
-	var channel *model.Channel
-	var err error
-	selectGroup := param.TokenGroup
-	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {
+		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
 		if len(autoGroups) == 0 {
-			return nil, selectGroup, errors.New("auto groups is not enabled")
+			return nil, param.TokenGroup, errors.New("auto groups is not enabled")
 		}
 
 		// startGroupIndex: the group index to start searching from
@@ -136,6 +165,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 		}
 
+		// A later group can still serve the model after an earlier lookup fails.
+		var lookupErr error
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
 			// Calculate priorityRetry for current group
@@ -148,8 +179,16 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			channel, _ = model.GetRandomSatisfiedChannel(autoGroup, param.ModelName, priorityRetry, filters)
-			if channel == nil {
+			candidate, groupErr := model.GetRandomSatisfiedChannel(
+				autoGroup,
+				param.ModelName,
+				priorityRetry,
+				filters,
+			)
+			if groupErr != nil {
+				lookupErr = groupErr
+			}
+			if groupErr != nil || candidate == nil {
 				// Current group has no available channel for this model, try next group
 				// 当前分组没有该模型的可用渠道，尝试下一个分组
 				logger.LogDebug(param.Ctx, "No available channel in group %s for model %s at priorityRetry %d, trying next group", autoGroup, param.ModelName, priorityRetry)
@@ -164,7 +203,6 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				continue
 			}
 			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
-			selectGroup = autoGroup
 			logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
 
 			// Prepare state for next retry
@@ -186,15 +224,21 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				// 保持在当前分组，保存当前状态
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
 			}
-			break
+			return candidate, autoGroup, nil
 		}
-	} else {
-		channel, err = model.GetRandomSatisfiedChannel(param.TokenGroup, param.ModelName, max(param.GetRetry()-affinityRetryOffset, 0), filters)
-		if err != nil {
-			return nil, param.TokenGroup, err
-		}
+		return nil, param.TokenGroup, lookupErr
 	}
-	return channel, selectGroup, nil
+
+	channel, err := model.GetRandomSatisfiedChannel(
+		param.TokenGroup,
+		param.ModelName,
+		max(param.GetRetry()-affinityRetryOffset, 0),
+		filters,
+	)
+	if err != nil {
+		return nil, param.TokenGroup, err
+	}
+	return channel, param.TokenGroup, nil
 }
 
 func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []string) {
@@ -234,16 +278,11 @@ func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []strin
 			}
 			pluginKeys = append(pluginKeys, candidate.Meta.Key)
 			for _, channelType := range candidate.Meta.ChannelTypes {
-				if channelType == 0 || channelType == constant.ChannelTypeTaskPlugin {
-					continue
-				}
 				if _, duplicate := seen[channelType]; duplicate {
 					continue
 				}
-				if plugin, indexed := generation.GetByChannelType(channelType); indexed && plugin == candidate {
-					seen[channelType] = struct{}{}
-					channelTypes = append(channelTypes, channelType)
-				}
+				seen[channelType] = struct{}{}
+				channelTypes = append(channelTypes, channelType)
 			}
 		}
 		if expectedFound {
@@ -279,8 +318,7 @@ type ChannelSelectError struct {
 	// FilterKind and Channel identify a candidate rejected by request filters.
 	FilterKind dto.ChannelFilterKind
 	Channel    *model.Channel
-	// NoAvailableChannel marks the "no channel for this group and model"
-	// outcome so the distributor can name the claiming task plugin.
+	// NoAvailableChannel lets the distributor log any plugins claiming the model.
 	NoAvailableChannel bool
 }
 
@@ -307,18 +345,19 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
-			// 锁定的渠道虽然启用，但不能服务本次请求（能力/路径等过滤未过）：对令牌锁渠道
-			// 同样归到"锁定渠道不可用"，别报成普通的"该模型无可用渠道"让人以为是路由问题。
-			if pin.Source == dto.PinSourceTokenConfig {
-				return nil, "", &ChannelSelectError{
-					StatusCode: http.StatusBadRequest, Code: "locked_channel_unavailable", MessageID: i18n.MsgDistributorLockedChannelUnavailable,
-					FilterKind: kind, Channel: channel,
-				}
-			}
 			return nil, "", &ChannelSelectError{
 				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
 				FilterKind: kind, Channel: channel,
+			}
+		}
+		// 指定渠道（如 sk-xxx-<channelId>）仍须校验该渠道模型列表确实包含请求模型；
+		// 已提交异步任务回原渠道轮询/续操作（origin_task）豁免，避免下架模型后在途任务无法收尾。
+		if modelName != "" && pin.Source != dto.PinSourceOriginTask && !channel.SupportsModel(modelName) {
+			return nil, "", &ChannelSelectError{
+				StatusCode: http.StatusBadRequest, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
+				Params:  map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
+				Channel: channel,
 			}
 		}
 		return channel, "", nil
@@ -366,7 +405,15 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 
 	if channel == nil {
 		var err error
+		var configured bool
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
+		if channel == nil && err == nil {
+			groups := []string{usingGroup}
+			if usingGroup == "auto" {
+				groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+			}
+			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+		}
 		if err != nil {
 			showGroup := usingGroup
 			if usingGroup == "auto" {
@@ -378,8 +425,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 		}
 		if channel == nil {
+			status, messageID := http.StatusNotFound, i18n.MsgDistributorModelNotFound
+			if configured {
+				status, messageID = http.StatusServiceUnavailable, i18n.MsgDistributorNoAvailableChannel
+			}
 			return nil, selectGroup, &ChannelSelectError{
-				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
+				StatusCode: status, Code: types.ErrorCodeModelNotFound, MessageID: messageID,
 				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
 			}
 		}
@@ -399,10 +450,6 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 func pinnedChannelUnavailable(pin dto.ChannelPin, statusCode int, messageID string) *ChannelSelectError {
 	if pin.Source == dto.PinSourceOriginTask {
 		return &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: "origin_task_channel_disabled", Message: "origin_task_channel_disabled"}
-	}
-	// 令牌「按模型锁渠道」锁的渠道不可用时，给一条能和普通"无可用渠道"区分开的明确提示。
-	if pin.Source == dto.PinSourceTokenConfig {
-		return &ChannelSelectError{StatusCode: statusCode, Code: "locked_channel_unavailable", MessageID: i18n.MsgDistributorLockedChannelUnavailable}
 	}
 	return &ChannelSelectError{StatusCode: statusCode, MessageID: messageID}
 }

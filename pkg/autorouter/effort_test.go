@@ -81,6 +81,12 @@ func TestPatchBody(t *testing.T) {
 		{"anthropic writes output_config.effort and drops thinking", ProtocolAnthropic,
 			`{"model":"auto","thinking":{"type":"enabled","budget_tokens":4000}}`, "m", EffortSet, "high",
 			`{"model":"m","output_config":{"effort":"high"}}`},
+		{"anthropic keeps the thinking display so thoughts still stream", ProtocolAnthropic,
+			`{"model":"auto","thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}`, "m", EffortSet, "max",
+			`{"model":"m","thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"max"}}`},
+		{"anthropic drops disabled thinking when auto sets an effort", ProtocolAnthropic,
+			`{"model":"auto","thinking":{"type":"disabled"}}`, "m", EffortSet, "high",
+			`{"model":"m","output_config":{"effort":"high"}}`},
 		{"anthropic keeps the other output_config members", ProtocolAnthropic,
 			`{"model":"auto","output_config":{"format":{"type":"json_schema"},"effort":"low"}}`, "m", EffortSet, "xhigh",
 			`{"model":"m","output_config":{"format":{"type":"json_schema"},"effort":"xhigh"}}`},
@@ -145,10 +151,10 @@ func TestAggregateCapacityUsesWeightedLimitsAndBottleneck(t *testing.T) {
 func TestMemoryMetricsWindow(t *testing.T) {
 	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
 	metrics := NewMemoryMetricsClock(5*time.Minute, func() time.Time { return now })
-	metrics.Finish("a", true)
+	metrics.Finish("a", true, 120)
 	now = now.Add(2 * time.Minute)
-	metrics.Finish("a", false)
-	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1}}, metrics.Snapshot([]string{"a", "b"}))
+	metrics.Finish("a", false, -1)
+	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1, TtftSumMs: 120, TtftCount: 1}}, metrics.Snapshot([]string{"a", "b"}))
 	now = now.Add(5 * time.Minute)
 	assert.Empty(t, metrics.Snapshot([]string{"a"}))
 }

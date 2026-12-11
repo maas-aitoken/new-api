@@ -578,7 +578,6 @@ func (s *autoRouteSession) buildRouteRequest(
 			SessionKeySource: s.sessionKeySource,
 			HumanTurns:       s.instruction.HumanTurns,
 			IsAgent:          s.instruction.Agent,
-			IsAuxiliary:      s.instruction.Auxiliary,
 		},
 		TurnSignals: autorouter.TurnSignals{
 			IsToolResultTurn:             inspection.IsToolResultTurn,
@@ -1065,7 +1064,6 @@ func (s *autoRouteSession) finalizeRemotePick(
 func buildRequestTraceFromPayload(protocol autorouter.Protocol, instruction autorouter.Instruction, truncated bool) autorouter.RequestTrace {
 	return autorouter.RequestTrace{
 		Protocol:      protocol,
-		Auxiliary:     instruction.Auxiliary,
 		Agent:         instruction.Agent,
 		HumanTurns:    instruction.HumanTurns,
 		Session:       instruction.Session != "",
@@ -1191,9 +1189,6 @@ func RecordAutoSessionSuccess(c *gin.Context, summary attemptlog.AttemptSummary,
 		protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
 		prefix, _ = attemptlog.ComputePrefixHashesWithSize(body, relayFormatFromAutoProtocol(protocol))
 		sessionID, _ = resolveAutoSessionIdentity(c, body, instruction, prefix)
-	}
-	if instruction.Auxiliary {
-		return
 	}
 
 	prevRec, found := loadAutoSessionLedger(strategyID, tokenID, sessionID, instruction)

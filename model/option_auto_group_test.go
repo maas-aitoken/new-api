@@ -24,3 +24,13 @@ func TestValidateOptionValueChecksAutoRouterOptions(t *testing.T) {
 	require.NoError(t, validateOptionValue("autorouter_setting.max_retries", "10"))
 	require.NoError(t, validateOptionValue("autorouter_setting.strategies", `[{"id":"autorouter_v1","type":"remote_http","endpoint":"http://127.0.0.1:8310/v1/route"}]`))
 }
+
+func TestValidateOptionValueRejectsSystemTaskRetentionBelowOneDay(t *testing.T) {
+	for _, value := range []string{"", "0", "-1", "1.5", "invalid"} {
+		t.Run(value, func(t *testing.T) {
+			assert.Error(t, validateOptionValue("system_task_setting.retention_days", value))
+		})
+	}
+	require.NoError(t, validateOptionValue("system_task_setting.retention_days", "1"))
+	require.NoError(t, validateOptionValue("system_task_setting.retention_days", "30"))
+}

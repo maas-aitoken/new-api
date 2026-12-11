@@ -584,6 +584,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
+
+	ChargeTokenTPM(ctx, relayInfo.TokenId, summary.TotalTokens)
 	if ctx != nil && ctx.Request != nil {
 		if runtime := observability.FromContext(ctx.Request.Context()); runtime != nil {
 			runtime.RecordUsageWithCosts(ctx.Request.Context(), summary.PromptTokens, summary.CompletionTokens, summary.TotalTokens, summary.Quota, summary.ModelPrice, relayInfo.PriceData.UsePrice, textBillingCostDetails(summary, originUsage != nil))

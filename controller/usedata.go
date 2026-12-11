@@ -107,7 +107,11 @@ func GetUserQuotaDates(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": dates})
 		return
 	}
-	dates, err := model.GetQuotaDataByUserId(userId, startTimestamp, endTimestamp)
+	iself, ok := usageIselfFromQuery(c)
+	if !ok {
+		return
+	}
+	dates, err := model.GetQuotaDataByUserIdFiltered(userId, startTimestamp, endTimestamp, c.Query("model"), usageTokenIDFromQuery(c), iself)
 	if err != nil {
 		common.ApiError(c, err)
 		return

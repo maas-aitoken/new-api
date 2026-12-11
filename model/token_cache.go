@@ -15,6 +15,8 @@ func (token Token) cacheMAC() (string, error) {
 	token.RemainQuota = 0
 	token.UsedQuota = 0
 	token.AccessedTime = 0
+	token.MonthlyQuotaUsed = 0
+	token.MonthlyResetAt = 0
 	if token.AllowIps != nil && *token.AllowIps == "" {
 		token.AllowIps = nil
 	}
@@ -111,6 +113,9 @@ redis.call('HSET', KEYS[1],
   'AutoGroups', ARGV[14], 'AllowUserQuotaQuery', ARGV[17],
   'RoutingPreference', ARGV[18], 'AutoPreference', ARGV[19], 'Scene', ARGV[20],
   'RPM', ARGV[21], 'RoutingMode', ARGV[22],
+  'UserRPM', ARGV[28], 'UserTPM', ARGV[29],
+  'MonthlyQuotaLimit', ARGV[30],
+  'ConfigLocked', ARGV[31], 'GrantedGroups', ARGV[32],
   'CacheExpiresAt', ARGV[24], 'CacheMAC', ARGV[25])
 for _, counter in ipairs({{'AccessedTime', ARGV[6]}, {'RemainQuota', ARGV[15]}, {'UsedQuota', ARGV[16]}}) do
   if not string.match(redis.call('HGET', KEYS[1], counter[1]) or '', '^-?%d+$') then
@@ -141,6 +146,9 @@ return 1`
 		string(token.RoutingMode),
 		tokenCacheTTLSeconds(),
 		token.CacheExpiresAt, mac, strconv.FormatBool(repair), existing.CacheMAC,
+		token.UserRPM, token.UserTPM,
+		token.MonthlyQuotaLimit,
+		strconv.FormatBool(token.ConfigLocked), token.GrantedGroups,
 	).Int()
 }
 

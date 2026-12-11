@@ -82,6 +82,12 @@ func (a *Attempt) Finish(c *gin.Context, in FinishInput) string {
 	}
 
 	firstTokenTime := a.resolveFirstTokenTime(in.RelayFirstResponseTime)
+	if firstTokenTime != nil {
+		if ttftMs := firstTokenTime.Sub(a.startTime).Milliseconds(); ttftMs >= 0 {
+			a.ttftMs = ttftMs
+			a.hasTtft = true
+		}
+	}
 	sentFirstToken := firstTokenTime != nil
 	classifyIn := ClassifyInput{
 		Err:             in.Err,
