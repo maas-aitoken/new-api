@@ -1,3 +1,5 @@
 /autorouterd
 /autorouterd.exe
 *.jsonl
+.env
+config.json
