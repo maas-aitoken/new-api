@@ -578,6 +578,7 @@ func (s *autoRouteSession) buildRouteRequest(
 			SessionKeySource: s.sessionKeySource,
 			HumanTurns:       s.instruction.HumanTurns,
 			IsAgent:          s.instruction.Agent,
+			IsCompaction:     s.instruction.Compaction,
 		},
 		TurnSignals: autorouter.TurnSignals{
 			IsToolResultTurn:             inspection.IsToolResultTurn,

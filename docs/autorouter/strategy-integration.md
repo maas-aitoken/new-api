@@ -215,7 +215,8 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
     "session_id": "sess_91a8c2f0",
     "session_key_source": "client_metadata",
     "human_turns": 2,
-    "is_agent": true
+    "is_agent": true,
+    "is_compaction": false
   },
   "turn_signals": {
     "is_tool_result_turn": true,
@@ -317,6 +318,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 - `previous`：上一条人类指令文本（首轮为空）。
 - `session_id` & `session_key_source`：网关提取的会话标识及来源（`client_metadata` / `prompt_cache_key` / `affinity_header` / `prefix_chain` / `instruction_chain`）。
 - `is_agent`：是否识别为多工具 Agent 循环流量（如 Claude Code / Codex / Cursor 等）。
+- `is_compaction`：是否为客户端上下文压缩（Context Compaction）请求；压缩请求用于总结当前会话上下文，建议直接沿用 `session_context.last_turn.model` 避免中途切模。
 
 #### （4）`turn_signals`：步态与跨轮前缀重合度
 - `is_tool_result_turn`：最后一条消息是否为纯 `tool_result` / `role: "tool"` 回传（即处于同一用户指令下的工具执行中间步）。

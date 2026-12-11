@@ -98,6 +98,7 @@ type InstructionPayload struct {
 	SessionKeySource string `json:"session_key_source,omitempty"`
 	HumanTurns       int    `json:"human_turns"`
 	IsAgent          bool   `json:"is_agent,omitempty"`
+	IsCompaction     bool   `json:"is_compaction,omitempty"`
 }
 
 // TurnSignals 表达单靠消息正文难以直接获知的跨轮前缀重合度与当前步态。
