@@ -1118,6 +1118,40 @@ test('a legacy busy pool explains the reselection instead of calling the model u
   ).not.toBeInTheDocument()
 })
 
+test('models the conversation failed on are listed as skipped in the model selection', async () => {
+  mockLog(
+    structuredClone({
+      ...logItem,
+      detail: {
+        result: { resolved_model: 'general', model: 'general' },
+        trace: {
+          request: { human_turns: 1, text_runes: 4, session: true },
+          judgment: 'cache',
+          failed_models: ['grok-4.6', 'coder'],
+          ladder: [{ outcome: 'first_available', models: 1, model: 'general' }],
+        },
+      },
+    }) as RouteLog
+  )
+  renderDrawer({})
+
+  expect(
+    await screen.findByText(
+      'Skipped after failing in this conversation: grok-4.6, coder'
+    )
+  ).toBeVisible()
+})
+
+test('a selection without failed models shows no skipped line', async () => {
+  mockLog(routed)
+  renderDrawer({})
+
+  await screen.findByText('Chosen')
+  expect(
+    screen.queryByText(/Skipped after failing in this conversation/)
+  ).not.toBeInTheDocument()
+})
+
 test('a channel-capacity comparison omits historical request counts and explains its capacity', async () => {
   mockLog(routed)
   renderDrawer({})

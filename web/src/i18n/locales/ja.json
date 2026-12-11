@@ -8831,6 +8831,7 @@
     "No routing process details were stored for this request": "このリクエストのルーティング処理詳細は保存されていません",
     "Platform cost weights": "プラットフォームのコスト重み",
     "Pool pressure": "プール負荷",
+    "Skipped after failing in this conversation: {{models}}": "この会話で失敗したためスキップ：{{models}}",
     "Previous model {{model}} is within the no-premium knee.": "前のモデル {{model}} はプレミアムなしのしきい値内です。",
     "Previous model {{model}} was not reused: pool pressure {{value}} exceeds the knee {{knee}}.": "プール負荷 {{value}} がしきい値 {{knee}} を超えたため、前のモデル {{model}} は再利用しませんでした。",
     "Quality weight": "品質の重み",

@@ -260,6 +260,8 @@ export type RouteTrace = {
   previous_pressure?: RoutePreviousPressure
   effort?: RouteTraceEffort
   ladder?: RouteTraceStep[]
+  /** Models a recent request of the same conversation failed on, left out of this selection. */
+  failed_models?: string[]
 }
 
 export type RouteLogCollectionTruncation = {

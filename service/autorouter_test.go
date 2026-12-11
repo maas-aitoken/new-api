@@ -489,6 +489,79 @@ func TestResolveAutoRetryUpdatesInheritedSessionRoute(t *testing.T) {
 	assert.Equal(t, "general-medium", next.ResolvedModel, "后续无文本子 agent 应继承重试后的会话路由")
 }
 
+func TestResolveAutoModelSkipsModelTheConversationFailedOn(t *testing.T) {
+	var calls atomic.Int32
+	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
+	session := "sess-failed-model"
+	human := `{"client_metadata":{"session_id":"` + session + `"},"messages":[{"role":"user","content":"hard"}]}`
+
+	failedRequest := newAutoRouterContext(9420, human)
+	first, err := ResolveAutoModel(failedRequest, allModelsAvailable)
+	require.NoError(t, err)
+	require.Equal(t, "coder-xhigh", first.ResolvedModel)
+	// The request ends with coder failing.
+	ExcludeAutoModel(failedRequest, first.ResolvedModel)
+
+	again, err := ResolveAutoModel(newAutoRouterContext(9420, human), allModelsAvailable)
+	require.NoError(t, err)
+	assert.Equal(t, autorouter.JudgmentCache, again.Trace.Judgment, "the cached decision is still used")
+	assert.Equal(t, "general-xhigh", again.ResolvedModel, "the cached route of the failed model is not reused")
+	assert.Equal(t, []string{"coder"}, again.Trace.FailedModels)
+	assert.Equal(t, int32(1), calls.Load())
+
+	subAgent, err := ResolveAutoModel(newAutoRouterContext(9420, encryptedSubAgentBody(session)), allModelsAvailable)
+	require.NoError(t, err)
+	assert.NotEqual(t, "coder", subAgent.Route.Model, "a sub-agent does not inherit the failed model")
+
+	other, err := ResolveAutoModel(newAutoRouterContext(9420, `{"client_metadata":{"session_id":"sess-other"},"messages":[{"role":"user","content":"hard"}]}`), allModelsAvailable)
+	require.NoError(t, err)
+	assert.Equal(t, "coder-xhigh", other.ResolvedModel, "another conversation keeps the model")
+
+	t.Run("concurrent requests of a conversation keep each other's failures", func(t *testing.T) {
+		setting := autorouter_setting.GetAutoRouterSetting()
+		previousDefaults := setting.DefaultModels
+		setting.DefaultModels = []string{"general", "backup"}
+		t.Cleanup(func() { setting.DefaultModels = previousDefaults })
+		session := "sess-concurrent-failures"
+		hard := `{"client_metadata":{"session_id":"` + session + `"},"messages":[{"role":"user","content":"hard"}]}`
+		chatty := `{"client_metadata":{"session_id":"` + session + `"},"messages":[{"role":"user","content":"ok"}]}`
+		onCoder := newAutoRouterContext(9422, hard)
+		onGeneral := newAutoRouterContext(9422, chatty)
+		first, err := ResolveAutoModel(onCoder, allModelsAvailable)
+		require.NoError(t, err)
+		require.Equal(t, "coder", first.Route.Model)
+		second, err := ResolveAutoModel(onGeneral, allModelsAvailable)
+		require.NoError(t, err)
+		require.Equal(t, "general", second.Route.Model)
+
+		// Both were in flight before either failed.
+		ExcludeAutoModel(onCoder, first.ResolvedModel)
+		ExcludeAutoModel(onGeneral, second.ResolvedModel)
+
+		next, err := ResolveAutoModel(newAutoRouterContext(9422, hard), allModelsAvailable)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{"coder", "general"}, next.Trace.FailedModels)
+		assert.Equal(t, "backup", next.Route.Model)
+	})
+
+	t.Run("failures that leave no default model are ignored", func(t *testing.T) {
+		session := "sess-all-failed"
+		body := `{"client_metadata":{"session_id":"` + session + `"},"messages":[{"role":"user","content":"hard"}]}`
+		c := newAutoRouterContext(9421, body)
+		_, err := ResolveAutoModel(c, allModelsAvailable)
+		require.NoError(t, err)
+		ExcludeAutoModel(c, "coder")
+		retry, ok := ResolveAutoRetryModel(c, allModelsAvailable)
+		require.True(t, ok)
+		ExcludeAutoModel(c, retry.ResolvedModel)
+
+		next, err := ResolveAutoModel(newAutoRouterContext(9421, body), allModelsAvailable)
+		require.NoError(t, err)
+		assert.Equal(t, "coder-xhigh", next.ResolvedModel)
+		assert.Empty(t, next.Trace.FailedModels)
+	})
+}
+
 func TestResolveAutoRetryDoesNotOverwriteSessionRouteForAgent(t *testing.T) {
 	var calls atomic.Int32
 	useAutoRouterSetting(t, fakeJev(t, &calls, 0).URL, 1000)
@@ -505,12 +578,14 @@ func TestResolveAutoRetryDoesNotOverwriteSessionRouteForAgent(t *testing.T) {
 	_, err = ResolveAutoModel(retryContext, allModelsAvailable)
 	require.NoError(t, err)
 	ExcludeAutoModel(retryContext, "coder")
-	_, ok := ResolveAutoRetryModel(retryContext, allModelsAvailable)
+	retry, ok := ResolveAutoRetryModel(retryContext, allModelsAvailable)
 	require.True(t, ok)
+	assert.Equal(t, "general-xhigh", retry.ResolvedModel)
 
 	next, err := ResolveAutoModel(newAutoRouterContext(9418, encryptedSubAgentBody(session)), allModelsAvailable)
 	require.NoError(t, err)
-	assert.Equal(t, "coder-xhigh", next.ResolvedModel, "带明文任务的子 agent 重试不能覆盖人类轮次的会话路由")
+	assert.NotEqual(t, retry.ResolvedModel, next.ResolvedModel, "带明文任务的子 agent 重试不能覆盖人类轮次的会话路由")
+	assert.Equal(t, "general-medium", next.ResolvedModel, "会话路由的 coder 刚失败过，后续子 agent 改走默认模型")
 }
 
 func TestResolveAutoModelSkipsJevWhenNothingIsRoutable(t *testing.T) {
