@@ -208,6 +208,83 @@ func TestReadinessReportsCatalogSyncFailuresHonestly(t *testing.T) {
 	assert.Contains(t, status.LastSyncError, "HTTP 401")
 }
 
+func TestRouteCompactionFollowsSessionWithoutCallingJev(t *testing.T) {
+	catalogURL, _ := newCatalogAndJev(t)
+	jevCalls := 0
+	jevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		jevCalls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(jevSrv.Close)
+
+	svc := NewService(Config{
+		GatewayBaseURL: catalogURL,
+		CatalogToken:   "cat-tok-xyz",
+		JevEndpoint:    jevSrv.URL,
+	})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+
+	req := newTestRequest()
+	req.Instruction.IsCompaction = true
+	req.SessionContext = &autorouter.SessionContext{
+		TurnCount: 3,
+		LastTurn: &autorouter.LastTurnLedger{
+			Model:      "coder-lite",
+			TaskType:   "code.build",
+			Effort:     "high",
+			Classified: true,
+		},
+	}
+
+	resp := svc.Route(context.Background(), req)
+	require.NotEmpty(t, resp.Decisions)
+	assert.Equal(t, 0, jevCalls, "上下文压缩请求不应重新调用 JEV 分类器")
+	assert.Equal(t, "coder-lite", resp.Decisions[0].Model)
+	assert.Equal(t, autorouter.SourceInherit, resp.Decisions[0].Reason)
+}
+
+func TestRouteUsesCatalogMetrics5mTtftPenalty(t *testing.T) {
+	_, jevURL := newCatalogAndJev(t)
+	snapshot := autorouter.CatalogSnapshot{
+		Version:     "catalog-ttft-v1",
+		GeneratedAt: time.Now().Unix(),
+		GroupRatios: map[string]float64{"default": 1},
+		Models: map[string]autorouter.CatalogModel{
+			"coder-pro": {
+				Pricing:   autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
+				Channels:  []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
+				Metrics5m: autorouter.MetricSample{Successes: 10, TtftSumMs: 12000 * 5, TtftCount: 5},
+			},
+			"coder-lite": {
+				Pricing:   autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
+				Channels:  []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
+				Metrics5m: autorouter.MetricSample{Successes: 10, TtftSumMs: 300 * 5, TtftCount: 5},
+			},
+		},
+	}
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		raw, _ := jsonx.Marshal(snapshot)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	t.Cleanup(catalogSrv.Close)
+
+	svc := NewService(Config{
+		GatewayBaseURL: catalogSrv.URL,
+		JevEndpoint:    jevURL,
+		Ranking: &Ranking{
+			DefaultModels: []string{"coder-pro", "coder-lite"},
+			TaskModels:    map[string][]string{"code.build": {"coder-pro", "coder-lite"}},
+			TaskScores:    map[string]map[string]float64{"code.build": {"coder-pro": 0.92, "coder-lite": 0.89}},
+		},
+	})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+
+	resp := svc.Route(context.Background(), newTestRequest())
+	require.NotEmpty(t, resp.Decisions)
+	assert.Equal(t, "coder-lite", resp.Decisions[0].Model, "显著更慢的 coder-pro 应因 TTFT 惩罚让位给 coder-lite")
+}
+
 func readAll(t *testing.T, body io.Reader) []byte {
 	t.Helper()
 	raw, err := io.ReadAll(body)

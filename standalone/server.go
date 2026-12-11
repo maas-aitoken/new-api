@@ -381,8 +381,20 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	var jevLatencyMs int64
 
 	switch {
-	case req.Instruction.IsAuxiliary:
-		judgment = autorouter.JudgmentAuxiliary
+	case req.Instruction.IsCompaction:
+		judgment = autorouter.JudgmentCompaction
+		if previous != nil {
+			serves := available
+			if hasMemo && memo.EffortOverride {
+				serves = overridable
+			}
+			if serves(previous.Model) {
+				route = *previous
+				effortOverride = hasMemo && memo.EffortOverride
+				source = autorouter.SourceInherit
+				ok = true
+			}
+		}
 
 	case req.Instruction.Text == "" && req.Instruction.SessionID != "":
 		judgment = autorouter.JudgmentSession
@@ -729,7 +741,7 @@ func (s *Service) buildRoutingCandidates(
 		}
 		for _, name := range names {
 			if cm, ok := snap.Models[name]; ok {
-				if cm.Metrics5m.Successes > 0 || cm.Metrics5m.Failures > 0 {
+				if cm.Metrics5m.Successes > 0 || cm.Metrics5m.Failures > 0 || cm.Metrics5m.TtftCount > 0 {
 					out[name] = cm.Metrics5m
 				}
 			}
