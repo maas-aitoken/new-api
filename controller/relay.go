@@ -517,7 +517,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if relayInfo.RetryIndex > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
-			service.RecordAutoSessionSuccess(c, attemptSummary, retryParam.GetRetry())
+			service.RecordAutoSessionSuccess(c, attemptSummary, relayInfo.RetryIndex)
 			if outcome != attemptlog.OutcomeClientCancelled {
 				service.ResetChannelModelFailureConsecutive(channel.Id, relayInfo.OriginModelName)
 			}
