@@ -42,6 +42,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/autorouter"
+	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 )
 
 // profile is how the mock behaves for one model. Durations are milliseconds
@@ -190,6 +192,7 @@ func runMock(args []string) {
 	s.reset()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/jev", s.handleJev)
+	mux.HandleFunc("/v1/route", s.handleRoute)
 	mux.HandleFunc("/v1/chat/completions", s.handleOpenAI)
 	mux.HandleFunc("/_sim/stats", s.handleStats)
 	mux.HandleFunc("/_sim/reset", func(w http.ResponseWriter, r *http.Request) {
@@ -344,6 +347,93 @@ func (s *mockServer) handleJev(w http.ResponseWriter, r *http.Request) {
 		"larger_model_benefit": map[string]any{"type": "noul", "noul": jev.Benefit},
 	}
 	body, _ := common.Marshal(map[string]any{"model": "autosim-jev", "answers": answers})
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
+}
+
+// handleRoute implements the pluggable Protocol v2.1 POST /v1/route endpoint so
+// autosim mock can act directly as a remote_http strategy without autorouterd.
+func (s *mockServer) handleRoute(w http.ResponseWriter, r *http.Request) {
+	var req autorouter.RouteRequest
+	if err := common.DecodeJson(r.Body, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	jev := s.cfg.Jev
+	s.jevCalls++
+	s.mu.Unlock()
+	time.Sleep(time.Duration(jev.LatencyMs) * time.Millisecond)
+	if jev.DisableJev || rand.Float64() < jev.FailureRate {
+		http.Error(w, "strategy disabled by autosim", http.StatusServiceUnavailable)
+		return
+	}
+	if len(req.Candidates) == 0 {
+		http.Error(w, "no candidates", http.StatusBadRequest)
+		return
+	}
+
+	candByModel := make(map[string]autorouter.CandidateRouteInfo, len(req.Candidates))
+	ordered := make([]string, 0, len(req.Candidates))
+	for _, c := range req.Candidates {
+		candByModel[c.Model] = c
+		ordered = append(ordered, c.Model)
+	}
+	slices.Sort(ordered)
+
+	taskType, difficulty := jev.TaskType, jev.Difficulty
+	if match := taskTag.FindStringSubmatch(req.Instruction.Text); match != nil {
+		taskType = match[1]
+	}
+	if match := difficultyTag.FindStringSubmatch(req.Instruction.Text); match != nil {
+		difficulty, _ = strconv.Atoi(match[1])
+	}
+	difficulty = min(max(difficulty, 1), 4)
+	efforts := []string{"low", "medium", "high", "xhigh"}
+	effort := efforts[difficulty-1]
+
+	// Follow the previous session model on compaction or sub-agent continuation.
+	prevModel := ""
+	if req.SessionContext != nil && req.SessionContext.LastTurn != nil {
+		prevModel = req.SessionContext.LastTurn.Model
+	}
+	keepPrev := prevModel != "" && (req.Instruction.IsCompaction || req.Instruction.Text == "" || jev.TaskChange < 0.5)
+
+	var ranked []string
+	if keepPrev {
+		if _, ok := candByModel[prevModel]; ok {
+			ranked = append(ranked, prevModel)
+		}
+	}
+	for _, m := range ordered {
+		if !slices.Contains(ranked, m) {
+			ranked = append(ranked, m)
+		}
+	}
+
+	decisions := make([]autorouter.DecisionItem, 0, min(len(ranked), 5))
+	for i, m := range ranked {
+		if i >= 5 {
+			break
+		}
+		score := 1.0 - float64(i)*0.05
+		reason := "autosim_ranked"
+		if i == 0 && keepPrev && m == prevModel {
+			reason = "inherit"
+		}
+		decisions = append(decisions, autorouter.DecisionItem{
+			Model:      m,
+			EffortMode: autorouter.EffortModeSet,
+			Effort:     effort,
+			Score:      &score,
+			Reason:     reason,
+		})
+	}
+	resp := autorouter.RouteResponse{
+		Decisions: decisions,
+		TaskType:  taskType,
+	}
+	body, _ := common.Marshal(resp)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body)
 }
@@ -546,10 +636,15 @@ func runSeed(args []string) {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
 	dbPath := fs.String("db", "/tmp/autosim/one-api.db", "SQLite file to create; must not exist")
 	mockURL := fs.String("mock", "http://127.0.0.1:18080", "mock upstream base URL")
+	strategyURL := fs.String("strategy", "", "pluggable strategy base URL (defaults to -mock, using its /v1/route endpoint)")
 	configPath := fs.String("config", "", "profile JSON (default: autosim config)")
 	retryTimes := fs.Int("retry-times", 3, "RetryTimes option")
 	_ = fs.Parse(args)
 	cfg := loadConfig(*configPath)
+	resolvedStrategyURL := strings.TrimRight(strings.TrimSpace(*strategyURL), "/")
+	if resolvedStrategyURL == "" {
+		resolvedStrategyURL = strings.TrimRight(strings.TrimSpace(*mockURL), "/")
+	}
 
 	if _, err := os.Stat(*dbPath); err == nil {
 		log.Fatalf("%s already exists; seed only creates a fresh database", *dbPath)
@@ -600,14 +695,25 @@ func runSeed(args []string) {
 	}
 	ratioJSON, _ := common.Marshal(ratios)
 	completionJSON, _ := common.Marshal(completions)
+	strategiesJSON, _ := common.Marshal([]autorouter_setting.StrategyConfig{{
+		ID:        "autosim",
+		Type:      autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:  resolvedStrategyURL + "/v1/route",
+		TimeoutMs: 5000,
+	}})
+	trafficPolicyJSON, _ := common.Marshal(autorouter_setting.TrafficPolicy{
+		ActiveStrategy:   "autosim",
+		FallbackStrategy: autorouter_setting.FallbackDisabled,
+	})
 	options := map[string]string{
-		"autorouter_setting.enabled":              "true",
-		"autorouter_setting.jev_endpoint":         strings.TrimRight(*mockURL, "/") + "/jev",
-		"autorouter_setting.rank_refresh_enabled": "false",
-		"autorouter_setting.route_log_mode":       "all",
-		"RetryTimes":                              strconv.Itoa(*retryTimes),
-		"ModelRatio":                              string(ratioJSON),
-		"CompletionRatio":                         string(completionJSON),
+		"autorouter_setting.enabled":         "true",
+		"autorouter_setting.strategies":      string(strategiesJSON),
+		"autorouter_setting.traffic_policy":  string(trafficPolicyJSON),
+		"autorouter_setting.catalog_api_key": "autosim-catalog-token",
+		"autorouter_setting.route_log_mode":  "all",
+		"RetryTimes":                         strconv.Itoa(*retryTimes),
+		"ModelRatio":                         string(ratioJSON),
+		"CompletionRatio":                    string(completionJSON),
 		// The test machine's own load must not reject simulated traffic.
 		"performance_setting.monitor_enabled": "false",
 	}
