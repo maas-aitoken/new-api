@@ -57,7 +57,7 @@ func AutoRouterListed(visible []string) bool {
 	})
 }
 
-// AutoRankedModel 返回请求模型在 5 分钟成功率统计中归属的基础模型名，供 /api/autorouter/catalog 导出。
+// AutoRankedModel 返回请求模型在 15 分钟成功率统计中归属的基础模型名，供 /api/autorouter/catalog 导出。
 // 内置兜底策略不限候选模型，所以每个模型都计入；策略显式登记的候选名（如 gpt-5.1-codex-max）按原名计，
 // 不把看起来像档位的尾巴剥掉。
 func AutoRankedModel(name string) string {

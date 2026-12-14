@@ -178,5 +178,5 @@ type CatalogModel struct {
 	Pricing         CatalogModelPricing `json:"pricing"`
 	Channels        []CatalogChannel    `json:"channels,omitempty"`
 	Perf1h          *CatalogPerfSummary `json:"perf_1h,omitempty"`
-	Metrics5m       MetricSample        `json:"metrics_5m"`
+	Metrics15m      MetricSample        `json:"metrics_15m"`
 }

@@ -45,13 +45,15 @@ func TestAutoModelMetricsRedisWindow(t *testing.T) {
 	server := useAutoModelMetricsRedis(t)
 	store := newAutoModelMetrics()
 	now := time.Now().Unix()
-	expired := strconv.FormatInt(now-301, 10)
+	expired := strconv.FormatInt(now-901, 10)
+	kept := strconv.FormatInt(now-600, 10)
 	server.HSet(autoModelMetricsKey("model", "outcomes"), expired+":s", "8")
+	server.HSet(autoModelMetricsKey("model", "outcomes"), kept+":s", "3")
 
 	store.Finish("model", false, -1)
 
 	assert.Equal(t, map[string]autorouter.MetricSample{
-		"model": {Failures: 1},
+		"model": {Successes: 3, Failures: 1},
 	}, store.Snapshot([]string{"model"}))
 	assert.Empty(t, server.HGet(autoModelMetricsKey("model", "outcomes"), expired+":s"))
 }

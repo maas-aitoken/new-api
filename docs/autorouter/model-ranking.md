@@ -220,10 +220,11 @@ Utility = QualityScale × Q - CostPenalty - CapacityPenalty - SuccessPenalty
 
 对每个候选模型，按渠道命中概率 `p` 聚合有效上限 `L` 和当前用量 `U`。对存在上限的维度计算 `R = clamp((L - U) / L, 0, 1)`，`Capacity` 取 RPM、TPM、并发三个 `R` 的最小值。没有任何有效上限时容量为 1；资源池耗尽时容量为 0。当前用量沿用模型-渠道能力页的 60 秒 RPM/TPM 窗口和在途并发口径。
 
-**成功率**：使用同一 5 分钟窗口的模型级真实结果和低样本先验：
+**成功率**：使用最近 15 分钟的模型级真实结果。样本不足 20 次时不参与评分，达到后加 4 次先验成功：
 
 ```text
-Success_i = (Successes + 4) / (Samples + 4)
+Success_i = 1                                  (Samples < 20)
+Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 ```
 
 一次失败只在换个模型能服务同一请求时计入，按下面的口径：
@@ -433,7 +434,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 | `pkg/autorouter/select.go`、`policy.go`、`trace.go` | `Candidates.Costs`：一次取齐比较成本；`Excluded` 的模型不参与比较；跳过原因 `scheduler_no_candidate`；`band` 多出成本惩罚、容量惩罚、成功率惩罚和 Utility 字段 |
 | `middleware/auto_route_cost.go`、`middleware/distributor.go` | 实现 `Costs`：调度器预览或原生规则定渠道、按首次命中的分组报价、乘渠道费用倍率，并复用同一批渠道计算容量；预览说没有渠道的模型记进这次请求的拒绝原因 |
 | `web/src/features/system-settings/autorouter/route-log/` | 候选表显示费用倍率、比较成本、成本惩罚、四个运行维度和 Utility；没用上调度器预览时在表上方说明原因，单个模型没用上时写在它的倍率下面 |
-| `pkg/autorouter/metrics.go`、`service/auto_model_metrics.go`、`controller/relay.go` | 按 base model 记录五分钟结果样本；Redis 跨实例共享，读取失败退回节点内存；参数错误只计 auto 请求和 `model_not_found`，客户端取消只计 auto 请求等满 60 秒没收到内容的，上下文超限和额度耗尽不计结果样本 |
+| `pkg/autorouter/metrics.go`、`service/auto_model_metrics.go`、`controller/relay.go` | 按 base model 记录十五分钟结果样本；Redis 跨实例共享，读取失败退回节点内存；参数错误只计 auto 请求和 `model_not_found`，客户端取消只计 auto 请求等满 60 秒没收到内容的，上下文超限和额度耗尽不计结果样本 |
 | `pkg/autorouter/jev.go`、`setting/autorouter_setting/ranking_edit.go`、`config.go` | 第 8.1 节：`RankingProfiles()` 列出全部画像；`EditedRanking` 校验整份手工榜单、与当前榜单比出改动，返回要写的四项榜单和关掉的定时刷新；`Ranking.Profiles()` 是读写共用的画像列表；`encodeOptions` 与恢复内置共用 |
 | `controller/autorouter.go`、`controller/audit.go`、`router/api-router.go`、`middleware/access_token_routes.go` | `PUT /api/autorouter/ranking`（刷新进行中拒绝、审计 `autorouter.rank_edit`、访问令牌作用域 `option:write`）；`GET /api/autorouter/ranking` 按全部画像列出并给每个模型加 `served` |
 | `web/src/features/system-settings/autorouter/` | 榜单编辑（`ranking-viewer.tsx`、`ranking-table.tsx`、`ranking-add-dialog.tsx`，纯逻辑在 `ranking-draft.ts`）；状态卡标出手工编辑过的榜单，立即刷新前确认 |

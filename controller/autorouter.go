@@ -25,7 +25,7 @@ func GetAutoRouterStatus(c *gin.Context) {
 	})
 }
 
-// GetAutoRouterCatalog 导出无敏感密钥的 Auto 选路聚合目录（价格、倍率、生效能力、容量、近 1h 性能与 5m 成功率）。
+// GetAutoRouterCatalog 导出无敏感密钥的 Auto 选路聚合目录（价格、倍率、生效能力、容量、近 1h 性能与 15m 成功率）。
 func GetAutoRouterCatalog(c *gin.Context) {
 	snapshot, err := service.BuildAutoRouterCatalog()
 	if err != nil {
