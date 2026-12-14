@@ -238,7 +238,7 @@ func TestRouteCompactionFollowsSessionWithoutCallingJev(t *testing.T) {
 	assert.Equal(t, autorouter.SourceInherit, resp.Decisions[0].Reason)
 }
 
-func TestRouteUsesCatalogMetrics5mTtftPenalty(t *testing.T) {
+func TestRouteUsesCatalogMetrics15mTtftPenalty(t *testing.T) {
 	_, jevURL := newCatalogAndJev(t)
 	snapshot := autorouter.CatalogSnapshot{
 		Version:     "catalog-ttft-v1",
@@ -246,14 +246,14 @@ func TestRouteUsesCatalogMetrics5mTtftPenalty(t *testing.T) {
 		GroupRatios: map[string]float64{"default": 1},
 		Models: map[string]autorouter.CatalogModel{
 			"coder-pro": {
-				Pricing:   autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
-				Channels:  []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
-				Metrics5m: autorouter.MetricSample{Successes: 10, TtftSumMs: 12000 * 5, TtftCount: 5},
+				Pricing:    autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
+				Channels:   []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
+				Metrics15m: autorouter.MetricSample{Successes: 10, TtftSumMs: 12000 * 10, TtftCount: 10},
 			},
 			"coder-lite": {
-				Pricing:   autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
-				Channels:  []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
-				Metrics5m: autorouter.MetricSample{Successes: 10, TtftSumMs: 300 * 5, TtftCount: 5},
+				Pricing:    autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
+				Channels:   []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
+				Metrics15m: autorouter.MetricSample{Successes: 10, TtftSumMs: 300 * 10, TtftCount: 10},
 			},
 		},
 	}

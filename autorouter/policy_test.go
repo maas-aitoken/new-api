@@ -287,6 +287,52 @@ func TestPickModelsScoresTtftAgainstTheFastestModel(t *testing.T) {
 	}
 }
 
+func TestPickModelsWaitsForEnoughSamples(t *testing.T) {
+	models := []string{"flaky", "steady"}
+	scores := map[string]float64{"flaky": 0.9, "steady": 0.89}
+	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2}
+	pickWith := func(flaky, steady MetricSample) Pick {
+		metrics := func([]string) map[string]MetricSample {
+			return map[string]MetricSample{"flaky": flaky, "steady": steady}
+		}
+		pick, ok := pickModels(models, scores, weights, func(string) bool { return true },
+			func(string) (float64, bool) { return 1, true }, nil, metrics, nil)
+		require.True(t, ok)
+		return pick
+	}
+	byModel := func(pick Pick, model string) Candidate {
+		for _, candidate := range pick.Band {
+			if candidate.Model == model {
+				return candidate
+			}
+		}
+		t.Fatalf("%s is not in the band", model)
+		return Candidate{}
+	}
+
+	pick := pickWith(MetricSample{Failures: 19}, MetricSample{})
+	assert.Equal(t, "flaky", pick.Chosen, "19 outcomes are too few to count")
+	assert.Equal(t, 1.0, byModel(pick, "flaky").Success)
+	assert.Zero(t, byModel(pick, "flaky").SuccessPenalty)
+	assert.Equal(t, int64(19), byModel(pick, "flaky").Samples)
+
+	pick = pickWith(MetricSample{Failures: 20}, MetricSample{})
+	assert.Equal(t, "steady", pick.Chosen, "20 failed outcomes count")
+	assert.InDelta(t, 4.0/24, byModel(pick, "flaky").Success, 1e-9)
+
+	slow := MetricSample{Successes: 9, TtftSumMs: 12000 * 9, TtftCount: 9}
+	fast := MetricSample{Successes: 9, TtftSumMs: 300 * 9, TtftCount: 9}
+	pick = pickWith(slow, fast)
+	assert.Equal(t, "flaky", pick.Chosen, "9 TTFT samples are too few to compare")
+	assert.Zero(t, pick.TtftReferenceMs)
+
+	slow.TtftSumMs, slow.TtftCount = 12000*10, 10
+	fast.TtftSumMs, fast.TtftCount = 300*10, 10
+	pick = pickWith(slow, fast)
+	assert.Equal(t, "steady", pick.Chosen, "10 TTFT samples are compared")
+	assert.Equal(t, int64(300), pick.TtftReferenceMs)
+}
+
 func TestPickModelsNormalizesFourDimensionWeights(t *testing.T) {
 	models := []string{"same-b", "same-a"}
 	scores := map[string]float64{"same-a": 0.8, "same-b": 0.8}

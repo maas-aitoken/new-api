@@ -693,8 +693,8 @@ func (s *Service) buildRoutingCandidates(
 		}
 		for _, name := range names {
 			if cm, ok := snap.Models[name]; ok {
-				if cm.Metrics5m.Successes > 0 || cm.Metrics5m.Failures > 0 || cm.Metrics5m.TtftCount > 0 {
-					out[name] = cm.Metrics5m
+				if cm.Metrics15m.Successes > 0 || cm.Metrics15m.Failures > 0 || cm.Metrics15m.TtftCount > 0 {
+					out[name] = cm.Metrics15m
 				}
 			}
 		}

@@ -239,7 +239,10 @@ const (
 	defaultCapacityPenalty = 0.04 * math.Ln2 / 0.25
 	defaultSuccessPenalty  = 0.04 * math.Ln2 / 0.10
 	defaultRuntimeWeight   = 0.2
-	ttftMinSamples         = 3
+	// A model's measured TTFT and success rate enter its utility only once the
+	// metrics window holds this many samples of each.
+	ttftMinSamples    = 10
+	successMinSamples = 20
 )
 
 // costScale maps the configured cost strength to a fixed price tolerance. The
@@ -382,9 +385,13 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 				candidate.Capacity = min(max(cost.Capacity, 0), 1)
 			}
 		}
-		// Four prior successes keep a new model competitive without overwhelming
-		// measured failure once enough outcomes have accumulated.
-		candidate.Success = (float64(sample.Successes) + 4) / (float64(candidate.Samples) + 4)
+		// Below the threshold a few outcomes say little about the model, so it
+		// scores as fully successful. Past it, four prior successes still soften
+		// a short run of failures.
+		candidate.Success = 1
+		if candidate.Samples >= successMinSamples {
+			candidate.Success = (float64(sample.Successes) + 4) / (float64(candidate.Samples) + 4)
+		}
 		candidate.CapacityPenalty = pick.CapacityPenalty * (1 - candidate.Capacity)
 		candidate.SuccessPenalty = pick.SuccessPenalty * (1 - candidate.Success)
 		candidate.Utility = pick.QualityScale*candidate.Score - candidate.CostPenalty - candidate.CapacityPenalty - candidate.SuccessPenalty

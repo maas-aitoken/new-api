@@ -176,7 +176,7 @@ type CatalogModel struct {
 	Pricing         CatalogModelPricing `json:"pricing"`
 	Channels        []CatalogChannel    `json:"channels,omitempty"`
 	Perf1h          *CatalogPerfSummary `json:"perf_1h,omitempty"`
-	Metrics5m       MetricSample        `json:"metrics_5m"`
+	Metrics15m      MetricSample        `json:"metrics_15m"`
 }
 
 // Protocol 是入站请求的对话协议标识。
@@ -188,7 +188,7 @@ const (
 	ProtocolAnthropic Protocol = "anthropic"
 )
 
-// MetricSample 是模型近 5 分钟的成败与 TTFT 聚合快照。
+// MetricSample 是模型近 15 分钟的成败与 TTFT 聚合快照。
 type MetricSample struct {
 	Successes int64 `json:"successes"`
 	Failures  int64 `json:"failures"`
