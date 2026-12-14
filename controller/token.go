@@ -57,6 +57,8 @@ type tokenRequest struct {
 	UserRPM *int `json:"user_rpm"`
 	// 用户自设 TPM 上限，未传保留原值，0 清除。
 	UserTPM *int `json:"user_tpm"`
+	// 用户自设单日消费提醒阈值，未传保留原值，0 跟默认，-1 关闭提醒。
+	DailySpendAlert *int `json:"daily_spend_alert"`
 	// 模型渠道映射（指针区分未传与显式空对象，避免 status_only 或旧控制台更新清空绑定）
 	ModelChannels *map[string][]int `json:"model_channels"`
 }
@@ -77,11 +79,17 @@ func (r tokenRequest) applyUserRateLimits(token *model.Token) bool {
 	if (r.UserRPM != nil && *r.UserRPM < 0) || (r.UserTPM != nil && *r.UserTPM < 0) {
 		return false
 	}
+	if r.DailySpendAlert != nil && *r.DailySpendAlert < -1 {
+		return false
+	}
 	if r.UserRPM != nil {
 		token.UserRPM = *r.UserRPM
 	}
 	if r.UserTPM != nil {
 		token.UserTPM = *r.UserTPM
+	}
+	if r.DailySpendAlert != nil {
+		token.DailySpendAlert = *r.DailySpendAlert
 	}
 	return true
 }
@@ -1016,7 +1024,7 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
-	if statusOnly == "" && (request.UserRPM != nil || request.UserTPM != nil) {
+	if statusOnly == "" && (request.UserRPM != nil || request.UserTPM != nil || request.DailySpendAlert != nil) {
 		if err := cleanToken.UpdateUserRateLimit(); err != nil {
 			common.ApiError(c, err)
 			return
@@ -1053,6 +1061,7 @@ func UpdateToken(c *gin.Context) {
 			{"user_tpm", previous.UserTPM != cleanToken.UserTPM},
 			{"owner", previous.UserId != cleanToken.UserId},
 			{"project_members", previous.ProjectMembers != cleanToken.ProjectMembers},
+			{"daily_spend_alert", previous.DailySpendAlert != cleanToken.DailySpendAlert},
 		} {
 			if field.changed {
 				changedFields = append(changedFields, field.name)

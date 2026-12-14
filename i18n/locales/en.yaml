@@ -99,6 +99,7 @@ notify.quota_auto_increased: "[Maas automatic quota increase notice] You have us
 notify.quota_auto_increased_leader: "[Maas automatic quota increase notice] Your team member {{.Name}} ({{.Email}}) has used {{.Used}} this month, using up the quota of {{.From}}. The quota has been raised to {{.To}} automatically (usage is not affected)"
 notify.quota_unlimited: "Unlimited"
 notify.quota_usage_alert: "[Maas quota usage reminder] You have used more than {{.Percent}}% of your quota this month: {{.Used}} used of {{.Total}}, {{.Remaining}} left (past the quota, it is raised automatically and your TL is notified; usage is not affected)"
+notify.token_daily_spend: "[Maas daily spend reminder] Your key {{.Key}} has spent {{.Used}} today, {{.Over}} over its {{.Limit}} daily limit (usage is not affected; the reminder threshold can be changed in the key settings)"
 
 # Resource pool water level notices sent to the WeCom group bot
 resource_pool.alert_header: "[Resource pool water level alert] {{.Site}} {{.Time}}"

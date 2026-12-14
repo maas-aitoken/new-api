@@ -100,6 +100,7 @@ notify.quota_auto_increased: "【Maas平台额度自动提升通知】您本月�
 notify.quota_auto_increased_leader: "【Maas平台额度自动提升通知】您的团队成员 {{.Name}}（{{.Email}}）本月已使用 {{.Used}}，原额度 {{.From}} 已用完，额度已自动提升至 {{.To}}（使用不受影响）"
 notify.quota_unlimited: "不限"
 notify.quota_usage_alert: "【Maas平台额度使用提醒】您本月额度已使用超过{{.Percent}}%：已使用 {{.Used}}，本月额度 {{.Total}}，剩余 {{.Remaining}}（超出后额度将自动提升并通知TL，使用不受影响）"
+notify.token_daily_spend: "【Maas平台单日消费提醒】您的密钥 {{.Key}} 今日消费已达 {{.Used}}，超出单日额度 {{.Limit}} 共 {{.Over}}（使用不受影响，可在密钥设置中调整提醒阈值）"
 
 # Resource pool water level notices sent to the WeCom group bot
 resource_pool.alert_header: "【资源池水位告警】{{.Site}} {{.Time}}"

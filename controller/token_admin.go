@@ -268,6 +268,11 @@ type adminTokenConfigRequest struct {
 	ConfigLocked  *bool             `json:"config_locked"`
 	GrantedGroups *[]string         `json:"granted_groups"`
 	AutoGroups    *[]string         `json:"auto_groups"`
+	// 单日消费提醒阈值：0 用平台默认，-1 关闭提醒，正数为自定义阈值。
+	DailySpendAlert *int `json:"daily_spend_alert"`
+	// 拥有者自设的 RPM / TPM 上限（0 表示不额外限制）。管理员可以代拥有者设，
+	UserRPM *int `json:"user_rpm"`
+	UserTPM *int `json:"user_tpm"`
 }
 
 func (r adminTokenConfigRequest) applyQuotaMode(c *gin.Context, token *model.Token) bool {
@@ -370,6 +375,24 @@ func (r adminTokenConfigRequest) applyConfig(c *gin.Context, token *model.Token)
 			common.ApiError(c, err)
 			return false
 		}
+	}
+	if r.DailySpendAlert != nil {
+		if *r.DailySpendAlert < -1 {
+			common.ApiErrorT(c, "Quota value cannot be negative")
+			return false
+		}
+		token.DailySpendAlert = *r.DailySpendAlert
+	}
+	// 与拥有者自助路径（applyUserRateLimits）同一套规则：0 清除，负数拒绝。
+	if (r.UserRPM != nil && *r.UserRPM < 0) || (r.UserTPM != nil && *r.UserTPM < 0) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return false
+	}
+	if r.UserRPM != nil {
+		token.UserRPM = *r.UserRPM
+	}
+	if r.UserTPM != nil {
+		token.UserTPM = *r.UserTPM
 	}
 	return r.applyQuotaMode(c, token)
 }

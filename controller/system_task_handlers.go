@@ -44,6 +44,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(resourcePoolAlertHandler{})
 	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(tokenDailySpendAlertHandler{})
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks
@@ -137,6 +138,26 @@ func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.System
 		result["usage_alert"] = alerts
 		err = errors.Join(err, alertErr)
 	}
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, result, err)
+}
+
+// tokenDailySpendAlertHandler 每 10 分钟检查一次各 Key 的当日消费，越过一档就通知云平台。
+type tokenDailySpendAlertHandler struct{}
+
+func (tokenDailySpendAlertHandler) Type() string { return model.SystemTaskTypeTokenDailySpend }
+
+func (tokenDailySpendAlertHandler) Enabled() bool { return common.TokenSpendNotifyUrl != "" }
+
+func (tokenDailySpendAlertHandler) Interval() time.Duration { return 10 * time.Minute }
+
+func (tokenDailySpendAlertHandler) NewPayload() any { return nil }
+
+func (tokenDailySpendAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := service.NotifyTokenDailySpend(ctx)
 	status := model.SystemTaskStatusSucceeded
 	if err != nil {
 		status = model.SystemTaskStatusFailed

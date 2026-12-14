@@ -143,6 +143,7 @@ var SsoUserListSecret = ""
 
 var QuotaIncreaseNotifyUrl = ""
 var QuotaIncreaseNotifyPlatId = ""
+var TokenSpendNotifyUrl = ""
 
 var QuotaForNewUser = 0
 var QuotaForInviter = 0
