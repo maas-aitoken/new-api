@@ -74,7 +74,7 @@ func AutoRouterListed(visible []string) bool {
 	return false
 }
 
-// AutoRankedModel 返回请求模型在 5 分钟成功率统计中归属的基础模型名，供 /api/autorouter/catalog 导出。
+// AutoRankedModel 返回请求模型在 15 分钟成功率统计中归属的基础模型名，供 /api/autorouter/catalog 导出。
 func AutoRankedModel(name string) string {
 	setting := autorouter_setting.GetAutoRouterSetting()
 	name = strings.TrimSpace(name)
