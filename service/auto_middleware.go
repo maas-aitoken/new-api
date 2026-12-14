@@ -22,8 +22,6 @@ import (
 	"github.com/QuantumNous/new-api/observability"
 	"github.com/QuantumNous/new-api/pkg/attemptlog"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
-	"github.com/QuantumNous/new-api/relaykit/dto"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -191,18 +189,19 @@ type autoRouteSession struct {
 	fallbackFrom        string
 	fallbackReason      string
 
-	protocol         autorouter.Protocol
-	originalBody     []byte
-	instruction      autorouter.Instruction
-	sessionID        string
-	sessionKeySource string
-	prefixHashes     attemptlog.PrefixHashes
-	totalPromptBytes int
+	protocol     autorouter.Protocol
+	originalBody []byte
+	instruction  autorouter.Instruction
+	sessionID    string
 	// conversationFailed 是会话失败名单里这次请求剔除出候选的模型，见 conversationFailedModels。
 	conversationFailed []string
 
+	// routeDecision 是当前落地的决策，queuedDecisions 是同组里还没试过的备选；
+	// 两者连同 routeTaskType、routeReusable 记为同轮路由。
+	routeDecision   autorouter.DecisionItem
+	routeTaskType   string
+	routeReusable   bool
 	queuedDecisions []autorouter.DecisionItem
-	failedAttempts  []autorouter.FailedAttempt
 	pendingMemo     json.RawMessage
 	strategyTrace   json.RawMessage
 }
@@ -233,9 +232,8 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 		}
 	}
 	instruction := autorouter.ExtractInstruction(rawBody)
-	relayFormat := relayFormatFromAutoProtocol(protocol)
-	prefixHashes, totalPromptBytes := attemptlog.ComputePrefixHashesWithSize(rawBody, relayFormat)
-	sessionID, sessionSource := resolveAutoSessionIdentity(c, rawBody, instruction, prefixHashes)
+	prefixHashes := attemptlog.ComputePrefixHashes(rawBody, relayFormatFromAutoProtocol(protocol))
+	sessionID := resolveAutoSessionIdentity(c, rawBody, instruction, prefixHashes)
 
 	userID := common.GetContextKeyInt(c, constant.ContextKeyUserId)
 	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
@@ -248,9 +246,6 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 		originalBody:        rawBody,
 		instruction:         instruction,
 		sessionID:           sessionID,
-		sessionKeySource:    sessionSource,
-		prefixHashes:        prefixHashes,
-		totalPromptBytes:    totalPromptBytes,
 	}
 	c.Set(ginKeyAutoRouteSession, sess)
 	builtinCfg, _ := setting.LookupStrategy(autorouter_setting.BuiltinStrategyID)
@@ -259,29 +254,59 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 	otelRuntime := observability.FromContext(c.Request.Context())
 	routeCtx, routeSpan := otelRuntime.StartAutoRouter(c.Request.Context())
 
+	// 依次尝试分流选中的主策略、配置的外部兜底策略和内置兜底策略：前一个未注册、没有候选、超时、
+	// 报错、弃权或没有合法决策时换下一个。fallback_from / fallback_reason 记第一个失败的策略和原因。
+	strategyChain := []string{assign.StrategyID, assign.FallbackID, autorouter_setting.BuiltinStrategyID}
+	noteFailure := func(id, reason string) {
+		if sess.fallbackFrom == "" {
+			sess.fallbackFrom, sess.fallbackReason = id, reason
+		}
+	}
+
+	// 同一条指令的后续请求、子 Agent 与上下文压缩沿用第一个已注册策略记下的同轮路由，不调用策略，
+	// 也不跑 Shadow、不留选路日志。
+	for _, id := range strategyChain {
+		if id == "" || id == autorouter_setting.FallbackDisabled {
+			continue
+		}
+		cfg, ok := setting.LookupStrategy(id)
+		if !ok {
+			noteFailure(id, "strategy_not_found")
+			continue
+		}
+		sess.effectiveStrategyID, sess.strategyCfg = cfg.ID, cfg
+		if result, reused := sess.reuseRoute(c, candidates); reused {
+			otelRuntime.FinishObservation(routeSpan, observability.Observation{
+				Output: result,
+				Metadata: map[string]string{
+					"strategy_id":    sess.effectiveStrategyID,
+					"judgment":       result.Trace.Judgment,
+					"route_model":    result.Model,
+					"resolved_model": result.ResolvedModel,
+				},
+			})
+			return result, nil
+		}
+		break
+	}
+
 	type shadowTarget struct {
 		id  string
 		req *autorouter.RouteRequest
 	}
 	var shadowSnapshots []shadowTarget
 	for _, shadowID := range assign.ShadowStrategyIDs {
-		if snap := sess.buildRouteRequest(c, setting, shadowID, autorouter.RunModeShadow, candidates, sess.conversationFailed, nil); snap != nil {
+		if snap := sess.buildRouteRequest(c, setting, shadowID, candidates, sess.conversationFailed); snap != nil {
 			shadowSnapshots = append(shadowSnapshots, shadowTarget{id: shadowID, req: snap})
 		}
 	}
 
-	// 依次尝试分流选中的主策略、配置的外部兜底策略和内置兜底策略：前一个未注册、没有候选、超时、
-	// 报错、弃权或没有合法决策时换下一个。fallback_from / fallback_reason 记第一个失败的策略和原因。
-	noteFailure := func(id, reason string) {
-		if sess.fallbackFrom == "" {
-			sess.fallbackFrom, sess.fallbackReason = id, reason
-		}
-	}
+	requestID := c.GetString(common.RequestIdKey)
 	var lastReq *autorouter.RouteRequest
 	var lastCfg autorouter_setting.StrategyConfig
 	var lastErr error
 	tried := map[string]bool{}
-	for _, id := range []string{assign.StrategyID, assign.FallbackID, autorouter_setting.BuiltinStrategyID} {
+	for _, id := range strategyChain {
 		if id == "" || id == autorouter_setting.FallbackDisabled || tried[id] {
 			continue
 		}
@@ -292,7 +317,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 			continue
 		}
 		sess.effectiveStrategyID, sess.strategyCfg = cfg.ID, cfg
-		req := sess.buildRouteRequest(c, setting, cfg.ID, autorouter.RunModeLive, candidates, sess.conversationFailed, nil)
+		req := sess.buildRouteRequest(c, setting, cfg.ID, candidates, sess.conversationFailed)
 		lastReq, lastCfg = req, cfg
 		if len(req.Candidates) == 0 {
 			noteFailure(cfg.ID, "no_candidates")
@@ -306,7 +331,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 			builtin := routeBuiltinStrategy(req, candidates.Price, setting.MaxRetries+1)
 			resp = &builtin
 		} else {
-			resp, callErr = callRemoteHTTPStrategy(routeCtx, setting, cfg, req)
+			resp, callErr = callRemoteHTTPStrategy(routeCtx, setting, cfg, requestID, req)
 		}
 		latencyMs := time.Since(started).Milliseconds()
 		validated, reason := sess.validateDecisions(resp, callErr, req.Candidates, candidates)
@@ -485,18 +510,14 @@ func (s *autoRouteSession) buildRouteRequest(
 	c *gin.Context,
 	setting *autorouter_setting.AutoRouterSetting,
 	strategyID string,
-	runMode string,
 	candidates AutoCandidates,
 	failedModels []string,
-	retryState *autorouter.RetryState,
 ) *autorouter.RouteRequest {
 	cfg, ok := setting.LookupStrategy(strategyID)
 	if !ok {
 		return nil
 	}
-	nowMs := time.Now().UnixMilli()
 	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
-	userID := common.GetContextKeyInt(c, constant.ContextKeyUserId)
 	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 
@@ -509,110 +530,37 @@ func (s *autoRouteSession) buildRouteRequest(
 		}
 	}
 
-	pref := setting.EffectivePreference(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference))
-
-	channelRoutingMode := ""
-	if rp, hasRP := common.GetContextKeyType[*dto.RoutingPreference](c, constant.ContextKeyTokenRoutingPreference); hasRP && rp != nil {
-		channelRoutingMode = strings.TrimSpace(rp.Mode)
-	}
-
-	var needsSummary autorouter.NeedsSummary
-	isStream := false
-	var maxOut *int64
-	var temp *float64
-	gate := CapabilityGateFromContext(c)
-	if gate != nil && gate.needs != nil {
-		n := gate.needs
-		isStream = n.Stream
-		maxOut = n.MaxOutputTokens
-		temp = n.Temperature
-		needsSummary = autorouter.NeedsSummary{
-			InputModalities:       slices.Clone(n.InputModalities),
-			MediaCounts:           n.MediaCounts,
-			HasTools:              n.ToolsCount > 0 || len(n.BuiltinTools) > 0,
-			ToolsCount:            n.ToolsCount,
-			ToolChoiceMode:        n.ToolChoiceMode,
-			JSONMode:              n.JSONMode,
-			JSONSchema:            n.JSONSchema,
-			ClientReasoningEffort: n.ReasoningEffort,
-		}
-	}
-
-	windowSpec := cfg.EffectiveMessagesWindow()
-	inspection := autorouter.InspectAndSanitizePrompt(s.originalBody, s.protocol, windowSpec)
-
-	sessCtx, sysUnchanged, toolsUnchanged, matchedBytes := buildSessionAndPrefixSignals(
-		s.ledgerStrategyID(strategyID), tokenID, s.sessionID, s.instruction, s.prefixHashes, s.totalPromptBytes, nowMs,
-	)
-
-	rectified := buildRectifiedCandidates(
-		c, setting, cfg, gate, candidates, failedModels, effectiveGroupRatio, sessCtx, sysUnchanged, toolsUnchanged,
-	)
-
 	return &autorouter.RouteRequest{
-		Version:   autorouter.RouteProtocolVersion,
-		RequestID: c.GetString(common.RequestIdKey),
-		Experiment: autorouter.ExperimentContext{
-			RunMode:         runMode,
-			StrategyID:      strategyID,
-			ExperimentID:    s.assignment.ExperimentID,
-			Variant:         s.assignment.Variant,
-			TimeoutBudgetMs: cfg.EffectiveTimeoutMs(),
-		},
+		Version:    autorouter.RouteProtocolVersion,
+		Experiment: autorouter.ExperimentContext{TimeoutBudgetMs: cfg.EffectiveTimeoutMs()},
 		Caller: autorouter.CallerContext{
-			Protocol:              s.protocol,
-			UserID:                userID,
-			TokenID:               tokenID,
-			UsingGroup:            usingGroup,
-			EffectiveGroupRatio:   effectiveGroupRatio,
-			AutoPreference:        pref,
-			ChannelRoutingMode:    channelRoutingMode,
-			IsStream:              isStream,
-			ClientMaxOutputTokens: maxOut,
-			ClientTemperature:     temp,
+			TokenID:             tokenID,
+			EffectiveGroupRatio: effectiveGroupRatio,
+			AutoPreference:      setting.EffectivePreference(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference)),
 		},
 		Instruction: autorouter.InstructionPayload{
-			Text:             s.instruction.Text,
-			Previous:         s.instruction.Previous,
-			SessionID:        s.sessionID,
-			SessionKeySource: s.sessionKeySource,
-			HumanTurns:       s.instruction.HumanTurns,
-			IsAgent:          s.instruction.Agent,
-			IsCompaction:     s.instruction.Compaction,
+			Text:         s.instruction.Text,
+			Previous:     s.instruction.Previous,
+			SessionID:    s.sessionID,
+			IsCompaction: s.instruction.Compaction,
 		},
-		TurnSignals: autorouter.TurnSignals{
-			IsToolResultTurn:             inspection.IsToolResultTurn,
-			HasSignedThinkingBlocks:      inspection.HasSignedThinkingBlocks,
-			ClientCacheControl:           inspection.ClientCacheControl,
-			SystemUnchanged:              sysUnchanged,
-			ToolsUnchanged:               toolsUnchanged,
-			MatchedPrefixBytes:           matchedBytes,
-			TotalPromptBytes:             s.totalPromptBytes,
-			EstimatedInputTokensByFamily: RoutingInputTokensByFamily(c),
-		},
-		Needs:          needsSummary,
-		SessionContext: sessCtx,
-		Messages:       inspection.Messages,
-		Candidates:     rectified,
-		RetryState:     retryState,
+		TurnSignals:    autorouter.TurnSignals{EstimatedInputTokensByFamily: RoutingInputTokensByFamily(c)},
+		SessionContext: loadAutoSessionContext(s.ledgerStrategyID(strategyID), tokenID, s.sessionID, s.instruction),
+		Candidates:     buildRectifiedCandidates(c, cfg, candidates, failedModels, effectiveGroupRatio),
 	}
 }
 
 func buildRectifiedCandidates(
 	c *gin.Context,
-	_ *autorouter_setting.AutoRouterSetting,
 	cfg autorouter_setting.StrategyConfig,
-	gate *CapabilityGate,
 	candidates AutoCandidates,
 	failedModels []string,
 	effectiveGroupRatio float64,
-	sessCtx *autorouter.SessionContext,
-	sysUnchanged *bool,
-	toolsUnchanged *bool,
 ) []autorouter.CandidateRouteInfo {
 	pool := discoverStrategyModelPool(cfg, candidates)
 	availableFn := func(name string) bool { return candidates.Serves(name, false) }
 	overridableFn := func(name string) bool { return candidates.Serves(name, true) }
+	gate := CapabilityGateFromContext(c)
 
 	usingGroup := ""
 	if c != nil {
@@ -630,7 +578,6 @@ func buildRectifiedCandidates(
 		if !ok {
 			continue
 		}
-		allowsClient := autorouter.ModelAvailable(base, availableFn)
 		allowedEfforts := resolveCandidateAllowedEfforts(base, effortInBody, overridableFn, gate, candidates)
 
 		var rawChannels []int
@@ -642,19 +589,15 @@ func buildRectifiedCandidates(
 			keptChannels = gate.KeptChannels(serving, rawChannels, true)
 		}
 
-		affinityCh := 0
-		if c != nil && usingGroup != "" {
-			if preferred, found := PeekPreferredChannelByAffinity(c, serving, usingGroup); found && slices.Contains(keptChannels, preferred) {
-				affinityCh = preferred
-			}
-		}
-
 		preselected := 0
 		source := autorouter.CostSourceExpected
-		if affinityCh > 0 {
-			preselected = affinityCh
-			source = autorouter.CostSourceAffinity
-		} else if len(keptChannels) == 1 {
+		if c != nil && usingGroup != "" {
+			if preferred, found := PeekPreferredChannelByAffinity(c, serving, usingGroup); found && slices.Contains(keptChannels, preferred) {
+				preselected = preferred
+				source = autorouter.CostSourceAffinity
+			}
+		}
+		if preselected == 0 && len(keptChannels) == 1 {
 			preselected = keptChannels[0]
 		}
 
@@ -669,10 +612,9 @@ func buildRectifiedCandidates(
 		prelim = append(prelim, autorouter.CandidateRouteInfo{
 			Model:                 base,
 			AllowedEfforts:        allowedEfforts,
-			AllowsClientReasoning: allowsClient,
+			AllowsClientReasoning: autorouter.ModelAvailable(base, availableFn),
 			AllowedChannelIDs:     slices.Clone(keptChannels),
 			PreselectedChannelID:  preselected,
-			AffinityChannelID:     affinityCh,
 			ChannelSource:         source,
 			GroupRatioOverride:    ratioOverride,
 		})
@@ -699,17 +641,6 @@ func buildRectifiedCandidates(
 			filtered = append(filtered, item)
 		}
 		prelim = filtered
-	}
-
-	for i := range prelim {
-		prelim[i].HotCacheReachable = isHotCacheReachable(
-			prelim[i].Model,
-			prelim[i].PreselectedChannelID,
-			prelim[i].AffinityChannelID,
-			sessCtx,
-			sysUnchanged,
-			toolsUnchanged,
-		)
 	}
 	return prelim
 }
@@ -793,6 +724,7 @@ func callRemoteHTTPStrategy(
 	parentCtx context.Context,
 	setting *autorouter_setting.AutoRouterSetting,
 	cfg autorouter_setting.StrategyConfig,
+	requestID string,
 	req *autorouter.RouteRequest,
 ) (*autorouter.RouteResponse, error) {
 	if req == nil {
@@ -811,8 +743,8 @@ func callRemoteHTTPStrategy(
 		return nil, fmt.Errorf("create strategy request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if req.RequestID != "" {
-		httpReq.Header.Set("X-Request-Id", req.RequestID)
+	if requestID != "" {
+		httpReq.Header.Set("X-Request-Id", requestID)
 	}
 	if apiKey := setting.ResolveStrategyAPIKey(cfg); apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
@@ -863,8 +795,6 @@ func (s *autoRouteSession) validateDecisions(
 	for _, c := range eligible {
 		byModel[c.Model] = c
 	}
-	availableFn := func(name string) bool { return candidates.Serves(name, false) }
-	overridableFn := func(name string) bool { return candidates.Serves(name, true) }
 
 	valid := make([]autorouter.DecisionItem, 0, len(resp.Decisions))
 	seen := make(map[string]bool, len(resp.Decisions))
@@ -883,32 +813,12 @@ func (s *autoRouteSession) validateDecisions(
 				mode = autorouter.EffortModeKeepClient
 			}
 		}
-		if !autorouter.ValidEffortMode(mode) {
-			continue
-		}
-		switch mode {
-		case autorouter.EffortModeKeepClient:
-			if !cand.AllowsClientReasoning {
-				continue
-			}
-			if _, _, ok := AutoServingModel(modelName, "", availableFn); !ok {
-				continue
-			}
-		case autorouter.EffortModeStrip:
-			if _, _, ok := AutoServingModel(modelName, "none", overridableFn); !ok {
-				continue
-			}
-		case autorouter.EffortModeSet:
-			if effort != "" && !slices.Contains(autorouter.Efforts(), effort) {
-				continue
-			}
-			if _, _, ok := AutoServingModel(modelName, effort, overridableFn); !ok {
-				continue
-			}
-		}
 		item.Model = modelName
 		item.EffortMode = mode
 		item.Effort = effort
+		if (mode == autorouter.EffortModeKeepClient && !cand.AllowsClientReasoning) || !autoDecisionServable(item, candidates) {
+			continue
+		}
 		seen[modelName] = true
 		valid = append(valid, item)
 	}
@@ -916,6 +826,26 @@ func (s *autoRouteSession) validateDecisions(
 		return nil, "invalid_decision"
 	}
 	return valid, ""
+}
+
+// autoDecisionServable 判断一条决策按它的推理处置方式能否在本次请求落地：保留客户端推理参数时
+// 按客户端原样的请求判定，写入或移除推理参数时按改写后的变体判定。
+func autoDecisionServable(item autorouter.DecisionItem, candidates AutoCandidates) bool {
+	availableFn := func(name string) bool { return candidates.Serves(name, false) }
+	overridableFn := func(name string) bool { return candidates.Serves(name, true) }
+	var ok bool
+	switch item.EffortMode {
+	case autorouter.EffortModeKeepClient:
+		_, _, ok = AutoServingModel(item.Model, "", availableFn)
+	case autorouter.EffortModeStrip:
+		_, _, ok = AutoServingModel(item.Model, "none", overridableFn)
+	case autorouter.EffortModeSet:
+		if item.Effort != "" && !slices.Contains(autorouter.Efforts(), item.Effort) {
+			return false
+		}
+		_, _, ok = AutoServingModel(item.Model, item.Effort, overridableFn)
+	}
+	return ok
 }
 
 func (s *autoRouteSession) materializeDecision(
@@ -1001,6 +931,8 @@ func (s *autoRouteSession) materializeDecision(
 		}
 	}
 	setAutoAppliedEffort(c, res.EffortAction, res.AppliedEffort)
+	s.routeDecision = item
+	s.routeTaskType = taskType
 	return res, true
 }
 
@@ -1048,6 +980,7 @@ func (s *autoRouteSession) finalizeRemotePick(
 		return nil, errors.New("selected auto candidate is not servable")
 	}
 	s.queuedDecisions = validated[1:]
+	s.routeReusable = resp.Reusable
 	s.pendingMemo = resp.SessionMemo
 	s.strategyTrace = resp.Trace
 
@@ -1059,15 +992,18 @@ func (s *autoRouteSession) finalizeRemotePick(
 			Models:  len(req.Candidates),
 			Outcome: autorouter.OutcomeCompared,
 			Model:   res.Model,
-				Skipped: skippedAutoModels(req, candidates, s.conversationFailed),
+			Skipped: skippedAutoModels(req, candidates, s.conversationFailed),
 		}},
 		FailedModels: s.conversationFailed,
 	}
 	beginAutoRouteLogWithMeta(c, res, langfuseURL, s.logMeta(), s.strategyTrace, validated)
 	c.Set(ginKeyAutoRouterResult, res)
 	common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
-	// 先写入乐观路由与 Memo（与内置 rememberAutoRoute 同理），结算完成时按同一 request_id 原地补齐真实用量。
-	RecordAutoSessionSuccess(c, attemptlog.AttemptSummary{}, 0)
+	// 选路时先乐观写下同轮路由与会话账本；换模重试成功后按实际回答的模型改写。
+	if s.instruction.Text != "" {
+		s.rememberRoute(c)
+	}
+	recordAutoSessionTurn(c)
 	return res, nil
 }
 
@@ -1130,13 +1066,14 @@ func launchShadowStrategy(
 	timeoutMs := min(shadowCfg.EffectiveTimeoutMs(), maxShadowTimeoutMs)
 	shadowCfg.TimeoutMs = timeoutMs
 	shadowReq.Experiment.TimeoutBudgetMs = timeoutMs
+	requestID := c.GetString(common.RequestIdKey)
 
 	go func() {
 		defer func() {
 			_ = recover()
 		}()
 		started := time.Now()
-		resp, err := callRemoteHTTPStrategy(context.Background(), setting, shadowCfg, shadowReq)
+		resp, err := callRemoteHTTPStrategy(context.Background(), setting, shadowCfg, requestID, shadowReq)
 		latency := time.Since(started).Milliseconds()
 		summary := &AutoShadowSummary{
 			StrategyID: shadowID,
@@ -1162,181 +1099,53 @@ func launchShadowStrategy(
 	}()
 }
 
-// RecordAutoAttemptFailure 在单次上游尝试失败时记录结构化失败现场，供 RerouteOnRetry 策略读取。
-func RecordAutoAttemptFailure(c *gin.Context, summary attemptlog.AttemptSummary, apiErr *types.NewAPIError) {
+// recordAutoSessionTurn 把本次请求当前落地的路由和策略 Memo 写进会话账本，下一次真正选路时交给策略：
+// 选路后先写一次，换模重试成功后按实际回答的模型再写一次。
+func recordAutoSessionTurn(c *gin.Context) {
 	sess := getAutoRouteSession(c)
-	if sess == nil || apiErr == nil {
-		return
-	}
-	current := GetAutoRouterResult(c)
-	modelName, resolved, effort := "", "", ""
-	if current != nil {
-		modelName = current.Model
-		resolved = current.ResolvedModel
-		effort = current.AppliedEffort
-		if effort == "" {
-			effort = current.Effort
-		}
-	}
-	status := summary.HTTPStatus
-	if status == 0 {
-		status = apiErr.StatusCode
-	}
-	sess.failedAttempts = append(sess.failedAttempts, autorouter.FailedAttempt{
-		Model:          modelName,
-		ResolvedModel:  resolved,
-		Effort:         effort,
-		ChannelID:      summary.ChannelID,
-		HTTPStatus:     status,
-		ErrorCode:      string(apiErr.GetErrorCode()),
-		IsRefusal:      apiErr.GetErrorCode() == types.ErrorCodeUpstreamRefusal,
-		SentFirstToken: summary.SentFirstToken,
-		LatencyMs:      summary.TotalLatencyMs,
-	})
-}
-
-// RecordAutoSessionSuccess 在请求成功结算后把本轮真实用量、KV-Cache 命中、延迟与策略 Memo 写入会话账本。
-func RecordAutoSessionSuccess(c *gin.Context, summary attemptlog.AttemptSummary, retryCount int) {
-	if c == nil || !common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
-		return
-	}
 	result := GetAutoRouterResult(c)
-	if result == nil || result.Model == "" {
+	if sess == nil || result == nil || result.Model == "" {
 		return
 	}
 	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
-	sess := getAutoRouteSession(c)
-
-	strategyID := result.StrategyID
-	var instruction autorouter.Instruction
-	sessionID := ""
-	var prefix attemptlog.PrefixHashes
-	var memo json.RawMessage
-
-	if sess != nil {
-		if sess.effectiveStrategyID != "" {
-			strategyID = sess.ledgerStrategyID(sess.effectiveStrategyID)
+	strategyID := sess.ledgerStrategyID(sess.effectiveStrategyID)
+	memo := sess.pendingMemo
+	if len(memo) == 0 {
+		if prev, found := loadAutoSessionLedger(strategyID, tokenID, sess.sessionID, sess.instruction); found {
+			memo = prev.StrategyMemo
 		}
-		instruction = sess.instruction
-		sessionID = sess.sessionID
-		prefix = sess.prefixHashes
-		memo = sess.pendingMemo
-	} else {
-		var body []byte
-		if storage, err := common.GetBodyStorage(c); err == nil {
-			body, _ = storage.Bytes()
-		}
-		instruction = autorouter.ExtractInstruction(body)
-		protocol, _ := AutoRouterProtocol(c.Request.URL.Path)
-		prefix, _ = attemptlog.ComputePrefixHashesWithSize(body, relayFormatFromAutoProtocol(protocol))
-		sessionID, _ = resolveAutoSessionIdentity(c, body, instruction, prefix)
-	}
-
-	prevRec, found := loadAutoSessionLedger(strategyID, tokenID, sessionID, instruction)
-	requestID := c.GetString(common.RequestIdKey)
-	var costUSD float64
-	if common.QuotaPerUnit > 0 && summary.CostActualQuota > 0 {
-		costUSD = float64(summary.CostActualQuota) / common.QuotaPerUnit
-	}
-
-	// 同一个 request_id 先做过乐观或计费前置写入时，基于它之前的累计计数原地刷新，避免重复累加轮数与花费。
-	inPlaceRefresh := found && prevRec.LastTurn != nil && requestID != "" && prevRec.LastTurn.RequestID == requestID
-	turnCount := prevRec.TurnCount + 1
-	consecutive := 1
-	switches := prevRec.ModelSwitchCount
-	sameStep := 1
-	cumCost := prevRec.CumulativeCostUSD + costUSD
-	if inPlaceRefresh {
-		turnCount = max(prevRec.TurnCount, 1)
-		consecutive = max(prevRec.ConsecutiveTurnsOnModel, 1)
-		sameStep = max(prevRec.SameInstructionStep, 1)
-		cumCost = prevRec.CumulativeCostUSD - prevRec.LastTurn.ActualCostUSD + costUSD
-		if prevRec.LastTurn.Model != "" && prevRec.LastTurn.Model != result.Model {
-			switches++
-			consecutive = 1
-		}
-		if !summary.UsageKnown {
-			summary.InputTokens = prevRec.LastTurn.InputTokens
-			summary.CachedTokens = prevRec.LastTurn.CachedTokens
-			summary.CacheCreationTokens = prevRec.LastTurn.CacheCreationTokens
-			summary.OutputTokens = prevRec.LastTurn.OutputTokens
-			summary.ReasoningTokens = prevRec.LastTurn.ReasoningTokens
-			costUSD = prevRec.LastTurn.ActualCostUSD
-			cumCost = prevRec.CumulativeCostUSD
-		}
-	} else if found && prevRec.LastTurn != nil {
-		if prevRec.LastTurn.Model == result.Model {
-			consecutive = prevRec.ConsecutiveTurnsOnModel + 1
-		} else if prevRec.LastTurn.Model != "" {
-			switches++
-		}
-		if instruction.Text != "" && instruction.Text == prevRec.LastInstruction {
-			sameStep = prevRec.SameInstructionStep + 1
-		}
-	}
-	if len(memo) == 0 && len(prevRec.StrategyMemo) > 0 {
-		memo = prevRec.StrategyMemo
 	}
 
 	effortMode := autorouter.EffortModeKeepClient
-	appliedEffort := result.Effort
+	effort := result.Effort
 	switch result.EffortAction {
 	case autorouter.EffortSet:
 		effortMode = autorouter.EffortModeSet
 		if result.AppliedEffort != "" {
-			appliedEffort = result.AppliedEffort
+			effort = result.AppliedEffort
 		}
 	case autorouter.EffortStrip:
 		effortMode = autorouter.EffortModeStrip
-		appliedEffort = ""
+		effort = ""
 	default:
 		if result.EffortOverride && result.Effort != "" {
 			effortMode = autorouter.EffortModeSet
 		}
 	}
-
 	taskType := result.Profile
 	if result.Decision != nil && result.Decision.TaskType != "" {
 		taskType = result.Decision.TaskType
 	}
-	channelID := summary.ChannelID
-	if channelID <= 0 {
-		channelID = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
-	}
-
-	newRec := autoSessionLedgerRecord{
-		TurnCount:               turnCount,
-		LastInstruction:         instruction.Text,
-		SameInstructionStep:     sameStep,
-		ConsecutiveTurnsOnModel: consecutive,
-		ModelSwitchCount:        switches,
-		CumulativeCostUSD:       cumCost,
+	saveAutoSessionLedger(strategyID, tokenID, sess.sessionID, sess.instruction, autoSessionLedgerRecord{
 		LastTurn: &autorouter.LastTurnLedger{
-			RequestID:           requestID,
-			CompletedAtMs:       time.Now().UnixMilli(),
-			Model:               result.Model,
-			ResolvedModel:       result.ResolvedModel,
-			Effort:              appliedEffort,
-			EffortMode:          effortMode,
-			ChannelID:           channelID,
-			TaskType:            taskType,
-			Classified:          result.Decision.Classified() || taskType != "",
-			InputTokens:         summary.InputTokens,
-			CachedTokens:        summary.CachedTokens,
-			CacheCreationTokens: summary.CacheCreationTokens,
-			OutputTokens:        summary.OutputTokens,
-			ReasoningTokens:     summary.ReasoningTokens,
-			ActualCostUSD:       costUSD,
-			TtftMs:              summary.TtftMs,
-			TotalLatencyMs:      summary.TotalLatencyMs,
-			Tps:                 summary.Tps,
-			FinishReason:        common.GetContextKeyString(c, constant.ContextKeyFinishReason),
-			RetryCount:          retryCount,
+			Model:      result.Model,
+			Effort:     effort,
+			EffortMode: effortMode,
+			TaskType:   taskType,
+			Classified: result.Decision.Classified() || taskType != "",
 		},
-		LastPrefix:   prefix,
 		StrategyMemo: memo,
-	}
-	saveAutoSessionLedger(strategyID, tokenID, sessionID, instruction, newRec)
+	})
 }
 
 func (s *autoRouteSession) resolveRemoteRetry(c *gin.Context, candidates AutoCandidates, failed []string) (*autorouter.Result, bool) {
@@ -1351,13 +1160,18 @@ func (s *autoRouteSession) resolveRemoteRetry(c *gin.Context, candidates AutoCan
 			if slices.Contains(failed, nextItem.Model) {
 				continue
 			}
+			initRes := GetInitialAutoRouterResult(c)
 			taskType := ""
-			if initRes := GetInitialAutoRouterResult(c); initRes != nil {
+			if initRes != nil {
 				taskType = initRes.Profile
 			}
 			res, ok := s.materializeDecision(c, nextItem, taskType, pref, 0, nil, candidates)
 			if !ok {
 				continue
+			}
+			// 顺延不调用策略，来源沿用首次落地的路由（策略选出或复用同轮路由）。
+			if initRes != nil {
+				res.Source = initRes.Source
 			}
 			AppendAutoRouteRetryAttempt(c, res, []autorouter.LadderStep{{
 				Profile: taskType,
@@ -1370,22 +1184,26 @@ func (s *autoRouteSession) resolveRemoteRetry(c *gin.Context, candidates AutoCan
 		return nil, false
 	}
 
-	retryState := &autorouter.RetryState{
-		AttemptIndex:   max(len(s.failedAttempts), 1),
-		FailedAttempts: slices.Clone(s.failedAttempts),
-	}
-	req := s.buildRouteRequest(c, setting, s.effectiveStrategyID, autorouter.RunModeLive, candidates, failed, retryState)
+	req := s.buildRouteRequest(c, setting, s.effectiveStrategyID, candidates, failed)
 	if req == nil || len(req.Candidates) == 0 {
 		return nil, false
 	}
 	started := time.Now()
-	resp, err := callRemoteHTTPStrategy(c.Request.Context(), setting, s.strategyCfg, req)
+	resp, err := callRemoteHTTPStrategy(c.Request.Context(), setting, s.strategyCfg, c.GetString(common.RequestIdKey), req)
 	latency := time.Since(started).Milliseconds()
 	validated, _ := s.validateDecisions(resp, err, req.Candidates, candidates)
 	if len(validated) == 0 {
 		return nil, false
 	}
+	if getAutoRouteTracker(c) == nil {
+		// 复用同轮路由的请求没有选路日志；这次重新调用了策略，补建一条，复用的那次尝试已经失败。
+		beginAutoRouteLogWithMeta(c, GetAutoRouterResult(c), "", s.logMeta(), nil, nil)
+		if tracker := getAutoRouteTracker(c); tracker != nil {
+			tracker.attempts[0].Status = AutoRouteAttemptFailed
+		}
+	}
 	s.queuedDecisions = validated[1:]
+	s.routeReusable = resp.Reusable
 	if len(resp.SessionMemo) > 0 {
 		s.pendingMemo = resp.SessionMemo
 	}

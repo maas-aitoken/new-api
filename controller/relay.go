@@ -493,7 +493,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
 		finishInput := finishInputFor(c, relayInfo, attemptOutcomeErr)
-		attemptSummary := attempt.Summary(finishInput.RelayFirstResponseTime)
 		outcome := attempt.Finish(c, finishInput)
 		measuredTtft, sentContent := attempt.TTFTMs()
 		judgesModel := attemptJudgesModel(outcome, finishInput.InternalErrCode,
@@ -520,7 +519,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if relayInfo.RetryIndex > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
-			service.RecordAutoSessionSuccess(c, attemptSummary, relayInfo.RetryIndex)
 			if outcome != attemptlog.OutcomeClientCancelled {
 				service.ResetChannelModelFailureConsecutive(channel.Id, relayInfo.OriginModelName)
 			}
@@ -545,7 +543,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
-		service.RecordAutoAttemptFailure(c, attemptSummary, newAPIError)
 		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 		// Invalid reasoning settings are the client's own even though the

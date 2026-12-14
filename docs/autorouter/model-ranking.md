@@ -353,13 +353,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 
 这些只进选路日志，不进消费日志的 `admin_info.auto_router`，免得每条消费日志都变大。
 
-记哪些请求由 `autorouter_setting.route_log_mode` 决定，改了立即生效：
-
-| 值 | 记什么 |
-| --- | --- |
-| `off` | 不记 |
-| `decisions`（默认） | 真正做了决定的请求：这次现调了 jev（无论成败），或者找不到任何模型 |
-| `all` | 所有 auto 请求。命中判断缓存的后续请求、后台辅助请求、会话继承得到的结果都是在重复之前的决定，量大，只有这一档才记 |
+记不记由 `autorouter_setting.route_log_mode` 开关（`on` 默认 / `off`），改了立即生效。开启时只记真正选路的请求：调用了选路策略（无论成败），或者找不到任何模型。网关复用同轮路由的请求（同一条指令的后续请求、子 Agent、上下文压缩）是在重复之前的决定，不记，见 `strategy-integration.md` 第 6 节。早期存下的 `decisions`、`all` 按 `on` 处理。
 
 日志写在日志库里（`LOG_SQL_DSN` 为空时与主库同库），由异步 writer 批量写入，不在请求路径上：队列写满时丢弃并计数，不会拖慢选路；写入失败只记日志。队列容量、每批条数、最长等待毫秒数、清理时每块删除的行数用 `AUTO_ROUTE_LOG_BUFFER_SIZE`（默认 4096）、`AUTO_ROUTE_LOG_BATCH_SIZE`（200）、`AUTO_ROUTE_LOG_FLUSH_MS`（2000）、`AUTO_ROUTE_LOG_CLEANUP_CHUNK`（1000）调整，范围见 `.env.example`。每行的完整过程（`detail`）不超过 32KB，超出时依次去掉比较候选带、整个路由结果。
 
@@ -389,7 +383,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 | `autorouter_setting.rank_sources` | 内置榜单 | 各来源快照日期、生成时间、`taxonomy_version`；手工编辑保存后多一项 `edited_at`，刷新和恢复内置会连同改动一起换掉 |
 | `autorouter_setting.jev_endpoint`、`jev_model`、`jev_api_key` | 空 | jev 的地址、模型和密钥；为空时分别回退到环境变量 `JEV_ENDPOINT`、`JEV_MODEL`、`JEV_API_KEY`。写入前服务端校验：地址必须是 http/https，密钥和模型不能含空白或换行 |
 | `autorouter_setting.artificial_analysis_api_key`、`design_arena_api_key`、`openrouter_api_key` | 空 | 三个榜单来源的 key；为空时回退到下面同名的环境变量 |
-| `autorouter_setting.route_log_mode` | `decisions` | 第 7.5 节：选路日志记哪些请求，`off`、`decisions`、`all` |
+| `autorouter_setting.route_log_mode` | `on` | 第 7.5 节：选路日志开关，`on`、`off` |
 | `autorouter_setting.route_log_retention_days` | `7` | 选路日志保留天数，1-365 |
 | 环境变量 `ARTIFICIAL_ANALYSIS_API_KEY` | 无 | Artificial Analysis 免费接口所需；未设置时不刷新 |
 | 环境变量 `DESIGN_ARENA_API_KEY` | 无 | Design Arena 接口所需（`sk_live_` 开头，经 designarena.ai/developers/apply 申请）；未设置时经 OpenRouter 读取 |

@@ -93,13 +93,12 @@ type Attempt struct {
 	hasTtft          bool
 
 	// annotated by NoteUsage, from the billing layer (already scaled by channel cost multiplier)
-	usageKnown          bool
-	inputTokens         int
-	outputTokens        int
-	cachedTokens        int
-	cacheCreationTokens int
-	reasoningTokens     int
-	costActual          int
+	usageKnown      bool
+	inputTokens     int
+	outputTokens    int
+	cachedTokens    int
+	reasoningTokens int
+	costActual      int
 
 	// set by Finish
 	elapsed  time.Duration

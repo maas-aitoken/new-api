@@ -69,8 +69,18 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 	return sess.resolveRemoteRetry(c, candidates, failed)
 }
 
-// RememberAutoRetrySuccess 保留兼容签名；多轮路由状态现统一由 RecordAutoSessionSuccess 按实际结算写入会话账本。
-func RememberAutoRetrySuccess(_ *gin.Context) {}
+// RememberAutoRetrySuccess 用实际回答的路由替换选路时乐观写下的同轮路由和会话账本。
+func RememberAutoRetrySuccess(c *gin.Context) {
+	if !common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
+		return
+	}
+	sess := getAutoRouteSession(c)
+	if sess == nil {
+		return
+	}
+	sess.rememberRoute(c)
+	recordAutoSessionTurn(c)
+}
 
 // conversationFailedModels 读出会话失败名单：同一会话近期有请求失败过的模型。这次请求所有策略
 // （主策略、外部兜底、内置兜底和 Shadow）都不把它们当候选，请求内换模型也不回到它们。

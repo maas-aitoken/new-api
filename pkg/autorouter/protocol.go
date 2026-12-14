@@ -7,17 +7,11 @@ import (
 
 const (
 	// RouteProtocolVersion 是网关与外部 Auto 策略交互的请求/响应契约版本。
-	RouteProtocolVersion = "v2.1"
+	RouteProtocolVersion = "v2.2"
 
 	// MaxSessionMemoBytes 限制外部策略委托网关在会话缓存中代存的自定义状态体积，
 	// 防止恶意或异常响应撑爆 Redis / 内存缓存。
 	MaxSessionMemoBytes = 2048
-)
-
-// 运行态：正式选路或旁路影子对比。
-const (
-	RunModeLive   = "live"
-	RunModeShadow = "shadow"
 )
 
 // EffortMode 表达策略对请求推理强度的处置意图，协议无关。
@@ -34,131 +28,57 @@ func ValidEffortMode(mode string) bool {
 	return slices.Contains(validEffortModes, mode)
 }
 
-// 消息透传裁剪模式。
-const (
-	MessagesModeNone          = "none"
-	MessagesModeWindow        = "window"
-	MessagesModeFullSanitized = "full_sanitized"
-)
-
-// 会话串联键来源。
-const (
-	SessionSourceClientMetadata = "client_metadata"
-	SessionSourcePromptCacheKey = "prompt_cache_key"
-	SessionSourceAffinityHeader = "affinity_header"
-	SessionSourcePrefixChain    = "prefix_chain"
-	SessionSourceInstruction    = "instruction_chain"
-)
-
-// RouteRequest 是宿主整流层喂给任意 Auto 策略（进程内或远程 HTTP POST /v1/route）的标准输入。
-// 慢变目录信息（单价、渠道倍率、模型能力上限、近 1h 性能指标等）已剥离到 GET /api/autorouter/catalog，
-// 此处只保留随单次请求实时变化的特征、过门控候选集合与会话账本。
+// RouteRequest 是网关喂给外部 Auto 策略（POST /v1/route）的标准输入。
+// 慢变目录信息（单价、渠道倍率、模型能力上限、近 1h 性能指标等）在 GET /api/autorouter/catalog，
+// 此处只保留随单次请求变化的指令、过门控候选集合与会话账本。
 type RouteRequest struct {
 	Version        string               `json:"version"`
-	RequestID      string               `json:"request_id"`
 	Experiment     ExperimentContext    `json:"experiment"`
 	Caller         CallerContext        `json:"caller"`
 	Instruction    InstructionPayload   `json:"instruction"`
 	TurnSignals    TurnSignals          `json:"turn_signals"`
-	Needs          NeedsSummary         `json:"needs"`
 	SessionContext *SessionContext      `json:"session_context,omitempty"`
-	Messages       []SanitizedMessage   `json:"messages,omitempty"`
 	Candidates     []CandidateRouteInfo `json:"candidates"`
-	RetryState     *RetryState          `json:"retry_state,omitempty"`
 }
 
-// ExperimentContext 说明本次调用所处的实验分桶与超时预算。
+// ExperimentContext 说明本次调用的超时预算。
 type ExperimentContext struct {
-	RunMode         string `json:"run_mode"`
-	StrategyID      string `json:"strategy_id"`
-	ExperimentID    string `json:"experiment_id,omitempty"`
-	Variant         string `json:"variant,omitempty"`
-	TimeoutBudgetMs int    `json:"timeout_budget_ms,omitempty"`
+	TimeoutBudgetMs int `json:"timeout_budget_ms,omitempty"`
 }
 
-// CallerContext 汇总调用方令牌、分组倍率与入站请求级采样约束。
+// CallerContext 汇总调用方令牌、分组倍率与选路偏好。
 type CallerContext struct {
-	Protocol              Protocol `json:"protocol"`
-	UserID                int      `json:"user_id"`
-	TokenID               int      `json:"token_id"`
-	UsingGroup            string   `json:"using_group"`
-	EffectiveGroupRatio   float64  `json:"effective_group_ratio"`
-	AutoPreference        string   `json:"auto_preference"`
-	ChannelRoutingMode    string   `json:"channel_routing_mode,omitempty"`
-	IsStream              bool     `json:"is_stream"`
-	ClientMaxOutputTokens *int64   `json:"client_max_output_tokens,omitempty"`
-	ClientTemperature     *float64 `json:"client_temperature,omitempty"`
+	TokenID             int     `json:"token_id"`
+	EffectiveGroupRatio float64 `json:"effective_group_ratio"`
+	AutoPreference      string  `json:"auto_preference"`
 }
 
 // InstructionPayload 是剥离客户端系统注入标签后的干净人类指令。
 type InstructionPayload struct {
-	Text             string `json:"text"`
-	Previous         string `json:"previous,omitempty"`
-	SessionID        string `json:"session_id,omitempty"`
-	SessionKeySource string `json:"session_key_source,omitempty"`
-	HumanTurns       int    `json:"human_turns"`
-	IsAgent          bool   `json:"is_agent,omitempty"`
-	IsCompaction     bool   `json:"is_compaction,omitempty"`
+	Text         string `json:"text"`
+	Previous     string `json:"previous,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
+	IsCompaction bool   `json:"is_compaction,omitempty"`
 }
 
-// TurnSignals 表达单靠消息正文难以直接获知的跨轮前缀重合度与当前步态。
+// TurnSignals 是单靠消息正文难以直接获知的本轮特征。
 type TurnSignals struct {
-	IsToolResultTurn             bool             `json:"is_tool_result_turn"`
-	HasSignedThinkingBlocks      bool             `json:"has_signed_thinking_blocks,omitempty"`
-	ClientCacheControl           bool             `json:"client_cache_control,omitempty"`
-	SystemUnchanged              *bool            `json:"system_unchanged,omitempty"`
-	ToolsUnchanged               *bool            `json:"tools_unchanged,omitempty"`
-	MatchedPrefixBytes           int              `json:"matched_prefix_bytes,omitempty"`
-	TotalPromptBytes             int              `json:"total_prompt_bytes"`
 	EstimatedInputTokensByFamily map[string]int64 `json:"estimated_input_tokens_by_family,omitempty"`
 }
 
-// NeedsSummary 汇总能力门控从请求体解析出的模态与工具诉求。
-type NeedsSummary struct {
-	InputModalities       []string       `json:"input_modalities,omitempty"`
-	MediaCounts           map[string]int `json:"media_counts,omitempty"`
-	HasTools              bool           `json:"has_tools"`
-	ToolsCount            int            `json:"tools_count,omitempty"`
-	ToolChoiceMode        string         `json:"tool_choice_mode,omitempty"`
-	JSONMode              bool           `json:"json_mode,omitempty"`
-	JSONSchema            bool           `json:"json_schema,omitempty"`
-	ClientReasoningEffort string         `json:"client_reasoning_effort,omitempty"`
-}
-
-// SessionContext 保存按 strategy_id 隔离的多轮会话执行轨迹与上一轮真实结算账本。
+// SessionContext 是按 strategy_id 隔离的会话账本：上一轮的路由与策略代存的 Memo。
 type SessionContext struct {
-	TurnCount               int             `json:"turn_count"`
-	SameInstructionStep     int             `json:"same_instruction_step"`
-	ConsecutiveTurnsOnModel int             `json:"consecutive_turns_on_model"`
-	ModelSwitchCount        int             `json:"model_switch_count"`
-	CumulativeCostUSD       float64         `json:"cumulative_cost_usd"`
-	LastTurn                *LastTurnLedger `json:"last_turn,omitempty"`
-	StrategyMemo            json.RawMessage `json:"strategy_memo,omitempty"`
+	LastTurn     *LastTurnLedger `json:"last_turn,omitempty"`
+	StrategyMemo json.RawMessage `json:"strategy_memo,omitempty"`
 }
 
-// LastTurnLedger 记录本会话上一轮在网关结算完成后的真实用量、KV-Cache 命中与延迟表现。
+// LastTurnLedger 记录本会话上一轮实际落地的路由。
 type LastTurnLedger struct {
-	RequestID           string  `json:"request_id"`
-	CompletedAtMs       int64   `json:"completed_at_ms"`
-	ElapsedMs           int64   `json:"elapsed_ms"`
-	Model               string  `json:"model"`
-	ResolvedModel       string  `json:"resolved_model,omitempty"`
-	Effort              string  `json:"effort,omitempty"`
-	EffortMode          string  `json:"effort_mode,omitempty"`
-	ChannelID           int     `json:"channel_id,omitempty"`
-	TaskType            string  `json:"task_type,omitempty"`
-	Classified          bool    `json:"classified,omitempty"`
-	InputTokens         int     `json:"input_tokens"`
-	CachedTokens        int     `json:"cached_tokens"`
-	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
-	OutputTokens        int     `json:"output_tokens"`
-	ReasoningTokens     int     `json:"reasoning_tokens,omitempty"`
-	ActualCostUSD       float64 `json:"actual_cost_usd"`
-	TtftMs              int64   `json:"ttft_ms,omitempty"`
-	TotalLatencyMs      int64   `json:"total_latency_ms,omitempty"`
-	Tps                 float64 `json:"tps,omitempty"`
-	FinishReason        string  `json:"finish_reason,omitempty"`
-	RetryCount          int     `json:"retry_count,omitempty"`
+	Model      string `json:"model"`
+	Effort     string `json:"effort,omitempty"`
+	EffortMode string `json:"effort_mode,omitempty"`
+	TaskType   string `json:"task_type,omitempty"`
+	Classified bool   `json:"classified,omitempty"`
 }
 
 // CandidateRouteInfo 是单个通过令牌白名单、分组、定价与能力门控硬约束后的可行候选模型。
@@ -168,40 +88,21 @@ type CandidateRouteInfo struct {
 	AllowsClientReasoning bool     `json:"allows_client_reasoning"`
 	AllowedChannelIDs     []int    `json:"allowed_channel_ids"`
 	PreselectedChannelID  int      `json:"preselected_channel_id,omitempty"`
-	AffinityChannelID     int      `json:"affinity_channel_id,omitempty"`
 	ChannelSource         string   `json:"channel_source,omitempty"`
-	HotCacheReachable     bool     `json:"hot_cache_reachable,omitempty"`
 	GroupRatioOverride    *float64 `json:"group_ratio_override,omitempty"`
-}
-
-// RetryState 在开启重试重算（reroute_on_retry=true）且上游尝试失败后传给策略。
-// 已失败的模型宿主已从本次 Candidates 列表中剔除。
-type RetryState struct {
-	AttemptIndex   int             `json:"attempt_index"`
-	FailedAttempts []FailedAttempt `json:"failed_attempts"`
-}
-
-// FailedAttempt 描述本请求内前序失败尝试的真实原因与耗时。
-type FailedAttempt struct {
-	Model          string `json:"model"`
-	ResolvedModel  string `json:"resolved_model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	ChannelID      int    `json:"channel_id,omitempty"`
-	HTTPStatus     int    `json:"http_status,omitempty"`
-	ErrorCode      string `json:"error_code,omitempty"`
-	IsRefusal      bool   `json:"is_refusal,omitempty"`
-	SentFirstToken bool   `json:"sent_first_token,omitempty"`
-	LatencyMs      int64  `json:"latency_ms,omitempty"`
 }
 
 // RouteResponse 是任意 Auto 策略返回给网关宿主的决策结果。
 type RouteResponse struct {
-	Abstain       bool            `json:"abstain,omitempty"`
-	AbstainReason string          `json:"abstain_reason,omitempty"`
-	Decisions     []DecisionItem  `json:"decisions,omitempty"`
-	TaskType      string          `json:"task_type,omitempty"`
-	SessionMemo   json.RawMessage `json:"session_memo,omitempty"`
-	Trace         json.RawMessage `json:"trace,omitempty"`
+	Abstain       bool           `json:"abstain,omitempty"`
+	AbstainReason string         `json:"abstain_reason,omitempty"`
+	Decisions     []DecisionItem `json:"decisions,omitempty"`
+	TaskType      string         `json:"task_type,omitempty"`
+	// Reusable 表示这组决策可在同一条人类指令的后续请求里复用：网关记下它，
+	// 指令与上一条指令都不变时直接落地，不再调用策略。
+	Reusable    bool            `json:"reusable,omitempty"`
+	SessionMemo json.RawMessage `json:"session_memo,omitempty"`
+	Trace       json.RawMessage `json:"trace,omitempty"`
 }
 
 // DecisionItem 是有序备选队列中的单个 (模型, 思考强度) 决策。

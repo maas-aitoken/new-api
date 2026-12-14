@@ -242,19 +242,6 @@ export function ConnectionSection(props: ConnectionSectionProps) {
     label: preferenceLabel(t, pref),
   }))
 
-  const messagesSummary = (item: AutoRouterStrategyConfig) => {
-    if (item.messages_mode === 'full_sanitized') {
-      return t('Sanitized full messages')
-    }
-    if (item.messages_mode === 'window') {
-      return t('Window ({{head}} head + {{tail}} tail)', {
-        head: item.head_messages ?? 0,
-        tail: item.tail_messages ?? 0,
-      })
-    }
-    return t('No message body')
-  }
-
   const roleBadges = (id: string) => {
     const badges: string[] = []
     if (effectiveActive === id) badges.push(t('Active'))
@@ -454,7 +441,6 @@ export function ConnectionSection(props: ConnectionSectionProps) {
                           {t('Timeout')}:{' '}
                           {item.timeout_ms ?? DEFAULT_STRATEGY_TIMEOUT_MS} ms
                         </span>
-                        <span>· {messagesSummary(item)}</span>
                         <span>
                           ·{' '}
                           {item.reroute_on_retry

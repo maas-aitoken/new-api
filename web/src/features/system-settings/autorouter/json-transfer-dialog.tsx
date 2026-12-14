@@ -108,18 +108,6 @@ export function JsonTransferDialog(props: JsonTransferDialogProps) {
         setError(t('Must be an http or https URL'))
         return
       }
-      if (
-        item.messages_mode === 'window' &&
-        (item.head_messages ?? 0) === 0 &&
-        (item.tail_messages ?? 0) === 0
-      ) {
-        setError(
-          t(
-            'Window messages mode requires at least 1 head or tail message'
-          )
-        )
-        return
-      }
     }
 
     const rawPolicy =

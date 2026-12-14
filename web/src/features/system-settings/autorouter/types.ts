@@ -25,15 +25,14 @@ export type AutoRouterSettings = {
   'autorouter_setting.strategies': string
   /** JSON object of TrafficPolicy. */
   'autorouter_setting.traffic_policy': string
-  'autorouter_setting.route_log_mode': 'off' | 'decisions' | 'all'
+  /** on or off; values saved before the switch (decisions, all) mean on. */
+  'autorouter_setting.route_log_mode': string
   'autorouter_setting.route_log_retention_days': number
 }
 
 export type AutoRouterConnectionSource = 'option' | 'env' | ''
 
 export type AutoRouterConnectionKey = 'catalog_api_key'
-
-export type AutoRouterMessagesMode = 'none' | 'window' | 'full_sanitized'
 
 export type AutoRouterBucketingUnit = 'token' | 'user' | 'token_session'
 
@@ -46,9 +45,6 @@ export type AutoRouterStrategyConfig = {
   candidate_models?: string[]
   need_scheduler_preview?: boolean
   reroute_on_retry?: boolean
-  messages_mode?: AutoRouterMessagesMode
-  head_messages?: number
-  tail_messages?: number
 }
 
 export type AutoRouterAllowlistRule = {

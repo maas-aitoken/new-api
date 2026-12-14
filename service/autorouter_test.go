@@ -198,7 +198,7 @@ func TestAutoRouteLogKeepsOriginalRequestParametersAfterRelayRewrite(t *testing.
 			Decisions: []autorouter.DecisionItem{{Model: "coder", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"}},
 		}
 	})
-	autorouter_setting.GetAutoRouterSetting().RouteLogMode = autorouter_setting.RouteLogAll
+	autorouter_setting.GetAutoRouterSetting().RouteLogMode = autorouter_setting.RouteLogOn
 	collect := captureAutoRouteLogs(t)
 	c := newAutoRouterContext(9963, `{"model":"auto","experiment_id":"tau3_bench_1","messages":[{"role":"user","content":"hard"}]}`)
 
