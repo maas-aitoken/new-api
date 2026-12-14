@@ -63,19 +63,15 @@ func newCatalogAndJev(t *testing.T) (catalogURL, jevURL string) {
 
 func newTestRequest() *autorouter.RouteRequest {
 	return &autorouter.RouteRequest{
-		Version:   autorouter.RouteProtocolVersion,
-		RequestID: "req-standalone-test",
-		Experiment: autorouter.ExperimentContext{
-			RunMode: autorouter.RunModeLive, StrategyID: "standalone_default", TimeoutBudgetMs: 3000,
-		},
+		Version:    autorouter.RouteProtocolVersion,
+		Experiment: autorouter.ExperimentContext{TimeoutBudgetMs: 3000},
 		Caller: autorouter.CallerContext{
-			Protocol: autorouter.ProtocolChat, UserID: 7, TokenID: 301, UsingGroup: "default",
-			EffectiveGroupRatio: 1, AutoPreference: autorouter.PreferenceBalanced,
+			TokenID: 301, EffectiveGroupRatio: 1, AutoPreference: autorouter.PreferenceBalanced,
 		},
 		Instruction: autorouter.InstructionPayload{Text: "定位分布式死锁并给出架构修复方案"},
 		Candidates: []autorouter.CandidateRouteInfo{
-			{Model: "coder-pro", AllowedEfforts: []string{"low", "medium", "high", "xhigh"}, AllowsClientReasoning: true, AllowedChannelIDs: []int{10}},
-			{Model: "coder-lite", AllowedEfforts: []string{"low", "medium", "high", "xhigh"}, AllowsClientReasoning: true, AllowedChannelIDs: []int{10}},
+			{Model: "coder-pro", AllowsClientReasoning: true, AllowedChannelIDs: []int{10}},
+			{Model: "coder-lite", AllowsClientReasoning: true, AllowedChannelIDs: []int{10}},
 		},
 	}
 }
@@ -227,7 +223,6 @@ func TestRouteCompactionFollowsSessionWithoutCallingJev(t *testing.T) {
 	req := newTestRequest()
 	req.Instruction.IsCompaction = true
 	req.SessionContext = &autorouter.SessionContext{
-		TurnCount: 3,
 		LastTurn: &autorouter.LastTurnLedger{
 			Model:      "coder-lite",
 			TaskType:   "code.build",
@@ -290,4 +285,38 @@ func readAll(t *testing.T, body io.Reader) []byte {
 	raw, err := io.ReadAll(body)
 	require.NoError(t, err)
 	return raw
+}
+
+func TestRouteDeclaresOnlyClassifiedRoutesReusable(t *testing.T) {
+	catalogURL, jevURL := newCatalogAndJev(t)
+	failingJev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(failingJev.Close)
+	newService := func(jev string) *Service {
+		svc := NewService(Config{GatewayBaseURL: catalogURL, CatalogToken: "cat-tok-xyz", JevEndpoint: jev, Ranking: &Ranking{
+			DefaultModels: []string{"coder-pro", "coder-lite"},
+			TaskModels:    map[string][]string{"code.build": {"coder-pro", "coder-lite"}},
+			TaskScores:    map[string]map[string]float64{"code.build": {"coder-pro": 0.92, "coder-lite": 0.80}},
+		}})
+		require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+		return svc
+	}
+
+	classified := newTestRequest()
+	classified.Instruction.Text = strings.Repeat("定位分布式死锁并给出修复方案，", 200)
+	resp := newService(jevURL).Route(context.Background(), classified)
+	assert.True(t, resp.Reusable, "a route chosen from a classification is reusable")
+	assert.NotContains(t, string(resp.SessionMemo), "定位", "the memo carries no instruction text")
+	assert.LessOrEqual(t, len(resp.SessionMemo), autorouter.MaxSessionMemoBytes)
+	assert.NotEmpty(t, resp.SessionMemo, "a long instruction still leaves a memo")
+
+	assert.False(t, newService(failingJev.URL).Route(context.Background(), newTestRequest()).Reusable,
+		"a fallback route after a classifier failure is asked again on the next turn")
+
+	subAgent := newTestRequest()
+	subAgent.Instruction.Text = ""
+	subAgent.Instruction.SessionID = "sess-1"
+	subAgent.SessionContext = &autorouter.SessionContext{LastTurn: &autorouter.LastTurnLedger{Model: "coder-lite", TaskType: "code.build", Classified: true}}
+	assert.False(t, newService(jevURL).Route(context.Background(), subAgent).Reusable)
 }

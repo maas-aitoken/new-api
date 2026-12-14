@@ -190,20 +190,17 @@ func sessionID(root gjson.Result) string {
 	return userID.Get("session_id").String()
 }
 
-// ExtractBodySessionKey 从请求体提取显式会话标识及其来源：优先 Codex / Claude Code 的
+// ExtractBodySessionKey 从请求体提取显式会话标识：优先 Codex / Claude Code 的
 // session_id，其次 OpenAI Responses / Chat 的 prompt_cache_key。
-func ExtractBodySessionKey(body []byte) (key string, source string) {
+func ExtractBodySessionKey(body []byte) string {
 	if len(body) == 0 {
-		return "", ""
+		return ""
 	}
 	root := gjson.ParseBytes(body)
 	if id := sessionID(root); id != "" {
-		return id, SessionSourceClientMetadata
+		return id
 	}
-	if key := strings.TrimSpace(root.Get("prompt_cache_key").String()); key != "" {
-		return key, SessionSourcePromptCacheKey
-	}
-	return "", ""
+	return strings.TrimSpace(root.Get("prompt_cache_key").String())
 }
 
 // contentTextParts returns the text parts of an OpenAI, Claude or Responses

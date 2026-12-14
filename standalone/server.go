@@ -115,32 +115,13 @@ type cachedDecisionEntry struct {
 	expiresAt time.Time
 }
 
-// standaloneMemo 借由网关提供的 session_context.strategy_memo（≤2KB）在无状态服务侧
-// 实现同轮钉住与子 Agent 继承，自身无需额外部署外部存储。
+// standaloneMemo 借由网关提供的 session_context.strategy_memo（≤2KB）记下上一轮的路由、
+// 推理档位是否由本服务改写、是否拿到过判断，供子 Agent、上下文压缩和下一条指令沿用，
+// 自身无需额外部署外部存储。同一条指令后续请求的复用由网关按响应里的 reusable 负责。
 type standaloneMemo struct {
-	PinText        string           `json:"pt,omitempty"`
-	PinPrev        string           `json:"pp,omitempty"`
 	Route          autorouter.Route `json:"r"`
 	EffortOverride bool             `json:"eo,omitempty"`
 	Classified     bool             `json:"cl,omitempty"`
-	TaskType       string           `json:"tt,omitempty"`
-	Difficulty     int              `json:"df,omitempty"`
-	DifficultySc   *float64         `json:"ds,omitempty"`
-	TaskChange     *float64         `json:"tc,omitempty"`
-	Benefit        *float64         `json:"lb,omitempty"`
-}
-
-func (m standaloneMemo) toDecision() *autorouter.Decision {
-	if m.Difficulty <= 0 || m.TaskType == "" {
-		return nil
-	}
-	return &autorouter.Decision{
-		TaskType:           m.TaskType,
-		Difficulty:         m.Difficulty,
-		DifficultyScore:    m.DifficultySc,
-		TaskChange:         m.TaskChange,
-		LargerModelBenefit: m.Benefit,
-	}
 }
 
 // Service 是遵循 V2.1 协议的独立内置选路服务实现。
@@ -375,6 +356,7 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	var decision *autorouter.Decision
 	effortOverride := false
 	classified := false
+	reusable := false
 	ok := false
 	source := autorouter.SourceDefault
 	judgment := autorouter.JudgmentNoInstruction
@@ -413,85 +395,64 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 
 	case req.Instruction.Text != "":
 		state := autorouter.BuildState(req.Instruction.Text, req.Instruction.Previous, s.cfg.MaxRunes, s.cfg.PreviousMaxRunes)
-		// 同轮钉住：当前指令与上一条指令同上一次完全一致，且上次选中的模型仍在本次可行集合内（若重试失败已被网关剔除）。
-		pinned := false
-		if hasMemo && req.RetryState == nil &&
-			memo.PinText == req.Instruction.Text && memo.PinPrev == req.Instruction.Previous {
-			if d := memo.toDecision(); d != nil {
-				serves := available
-				if memo.EffortOverride {
-					serves = overridable
-				}
-				if serves(memo.Route.Model) {
-					decision = d
-					route = memo.Route
-					effortOverride = memo.EffortOverride
-					classified = memo.Classified || d.Classified()
-					source = autorouter.SourceCache
-					judgment = autorouter.JudgmentCache
-					pinned = true
-					ok = true
-				}
+		dKey := decisionCacheKey(req.Caller.TokenID, state["current_task"], state["previous_task"])
+		var fromCache bool
+		if cached, hit := s.getCachedDecision(dKey); hit {
+			decision = cached.decision
+			fromCache = cached.decision != nil
+			judgment = autorouter.JudgmentCache
+			if cached.failed {
+				judgment = autorouter.JudgmentRecentFailure
 			}
-		}
-
-		if !pinned {
-			dKey := decisionCacheKey(req.Caller.TokenID, state["current_task"], state["previous_task"])
-			var fromCache bool
-			if cached, hit := s.getCachedDecision(dKey); hit {
-				decision = cached.decision
-				fromCache = cached.decision != nil
-				judgment = autorouter.JudgmentCache
-				if cached.failed {
-					judgment = autorouter.JudgmentRecentFailure
-				}
-			} else if strings.TrimSpace(s.cfg.JevEndpoint) != "" {
-				timeout := s.cfg.JevTimeout
-				if req.Experiment.TimeoutBudgetMs > 150 {
-					budget := time.Duration(req.Experiment.TimeoutBudgetMs-100) * time.Millisecond
-					timeout = min(timeout, budget)
-				}
-				jevCtx, cancel := context.WithTimeout(ctx, timeout)
-				started := time.Now()
-				client := autorouter.JevClient{
-					Endpoint:   s.cfg.JevEndpoint,
-					Model:      s.cfg.JevModel,
-					APIKey:     s.cfg.JevAPIKey,
-					HTTPClient: s.cfg.HTTPClient,
-				}
-				jevResp, err := client.Classify(jevCtx, state)
-				cancel()
-				jevLatencyMs = time.Since(started).Milliseconds()
-				if err != nil {
-					judgment = autorouter.JudgmentLiveFailed
-					s.setCachedDecision(dKey, cachedDecisionEntry{failed: true, expiresAt: time.Now().Add(defaultFailureCacheTTL)})
-				} else {
-					judgment = autorouter.JudgmentLive
-					decided := jevResp.Decision(req.Instruction.Previous != "")
-					decision = &decided
-					s.setCachedDecision(dKey, cachedDecisionEntry{decision: decision, expiresAt: time.Now().Add(s.cfg.DecisionCacheTTL)})
-				}
-			} else {
+		} else if strings.TrimSpace(s.cfg.JevEndpoint) != "" {
+			timeout := s.cfg.JevTimeout
+			if req.Experiment.TimeoutBudgetMs > 150 {
+				budget := time.Duration(req.Experiment.TimeoutBudgetMs-100) * time.Millisecond
+				timeout = min(timeout, budget)
+			}
+			jevCtx, cancel := context.WithTimeout(ctx, timeout)
+			started := time.Now()
+			client := autorouter.JevClient{
+				Endpoint:   s.cfg.JevEndpoint,
+				Model:      s.cfg.JevModel,
+				APIKey:     s.cfg.JevAPIKey,
+				HTTPClient: s.cfg.HTTPClient,
+			}
+			jevResp, err := client.Classify(jevCtx, state)
+			cancel()
+			jevLatencyMs = time.Since(started).Milliseconds()
+			if err != nil {
 				judgment = autorouter.JudgmentLiveFailed
+				s.setCachedDecision(dKey, cachedDecisionEntry{failed: true, expiresAt: time.Now().Add(defaultFailureCacheTTL)})
+			} else {
+				judgment = autorouter.JudgmentLive
+				decided := jevResp.Decision(req.Instruction.Previous != "")
+				decision = &decided
+				s.setCachedDecision(dKey, cachedDecisionEntry{decision: decision, expiresAt: time.Now().Add(s.cfg.DecisionCacheTTL)})
 			}
-
-			effPrev := previous
-			if effPrev != nil && !previousClassified && decision.Classified() {
-				effPrev = nil
-			}
-			var inherited bool
-			route, inherited, ok, pick = autorouter.SelectRoute(decision, effPrev, policy, routing, nil)
-			effortOverride = !inherited
-			switch {
-			case !inherited && fromCache:
-				source = autorouter.SourceCache
-			case !inherited:
-				source = autorouter.SourceJev
-			case effPrev != nil && route == *effPrev:
-				source = autorouter.SourceInherit
-			}
-			classified = decision.Classified() || (previousClassified && effPrev != nil && route.Model == effPrev.Model)
+		} else {
+			judgment = autorouter.JudgmentLiveFailed
 		}
+
+		effPrev := previous
+		if effPrev != nil && !previousClassified && decision.Classified() {
+			effPrev = nil
+		}
+		var inherited bool
+		route, inherited, ok, pick = autorouter.SelectRoute(decision, effPrev, policy, routing, nil)
+		effortOverride = !inherited
+		switch {
+		case !inherited && fromCache:
+			source = autorouter.SourceCache
+		case !inherited:
+			source = autorouter.SourceJev
+		case effPrev != nil && route == *effPrev:
+			source = autorouter.SourceInherit
+		}
+		classified = decision.Classified() || (previousClassified && effPrev != nil && route.Model == effPrev.Model)
+		// 拿到了判断的路由可在同一条指令的后续请求里复用；jev 失败时的兜底路由不复用，
+		// 下一轮还会来问，jev 恢复后就能重新分类。
+		reusable = ok && decision != nil
 	}
 
 	if !ok {
@@ -529,7 +490,7 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	})
 
 	// 将效用对比表中的后续高分候选一并附在 Top-K 队列，供网关上游失败时 0ms 内存顺延；
-	// 同轮钉住或延续上一轮（pick 为 nil）时，按当前画像榜单与默认榜单补足备选模型。
+	// 子 Agent、上下文压缩或延续上一轮（pick 为 nil）时，按当前画像榜单与默认榜单补足备选模型。
 	addedModels := map[string]bool{route.Model: true}
 	if pick != nil {
 		for _, cand := range pick.Band {
@@ -587,21 +548,11 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		taskType = decision.TaskType
 	}
 
-	outMemo := standaloneMemo{
-		PinText:        req.Instruction.Text,
-		PinPrev:        req.Instruction.Previous,
+	memoBytes, _ := jsonx.Marshal(standaloneMemo{
 		Route:          route,
 		EffortOverride: effortOverride,
 		Classified:     classified,
-	}
-	if decision != nil {
-		outMemo.TaskType = decision.TaskType
-		outMemo.Difficulty = decision.Difficulty
-		outMemo.DifficultySc = decision.DifficultyScore
-		outMemo.TaskChange = decision.TaskChange
-		outMemo.Benefit = decision.LargerModelBenefit
-	}
-	memoBytes, _ := jsonx.Marshal(outMemo)
+	})
 	if len(memoBytes) > autorouter.MaxSessionMemoBytes {
 		memoBytes = nil
 	}
@@ -617,6 +568,7 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	return autorouter.RouteResponse{
 		Decisions:   decisions,
 		TaskType:    taskType,
+		Reusable:    reusable,
 		SessionMemo: memoBytes,
 		Trace:       traceBytes,
 	}

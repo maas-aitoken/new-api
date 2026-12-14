@@ -1,6 +1,6 @@
 # autorouterd
 
-遵循网关 `Protocol v2.1` 契约的独立无状态智能选路服务。服务不直连网关数据库或 Redis，通过后台轮询 `GET /api/autorouter/catalog` 同步模型单价、渠道倍率与容量/性能快照，并对外提供 `POST /v1/route` 实时选路。
+遵循网关 `Protocol v2.2` 契约的独立无状态智能选路服务。服务不直连网关数据库或 Redis，通过后台轮询 `GET /api/autorouter/catalog` 同步模型单价、渠道倍率与容量/性能快照，并对外提供 `POST /v1/route` 实时选路。
 
 ## 目录结构
 
@@ -34,7 +34,13 @@ go run ./cmd/autorouterd -config ./config.json
 | --- | --- |
 | `GET /healthz` | 存活探针（常驻 `200 OK`），返回 `catalog_synced`、`catalog_version`、`models_count` 与 `last_sync_error` |
 | `GET /readyz` | 就绪探针：首次成功拉取网关 Catalog 前返回 `503 Service Unavailable`，同步成功后返回 `200 OK` |
-| `POST /v1/route` | V2.1 实时选路端点；配置了 `-api-key` / `AUTOROUTER_SERVER_API_KEY` 时校验 `Authorization: Bearer <key>` |
+| `POST /v1/route` | V2.2 实时选路端点；配置了 `-api-key` / `AUTOROUTER_SERVER_API_KEY` 时校验 `Authorization: Bearer <key>` |
+
+## 选路与缓存
+
+- 有指令文本的请求先查进程内分类缓存（键为令牌、问题版本、截断后的指令与上一条指令，TTL 由 `cache_ttl_seconds` 控制，默认 2 小时；jev 失败记 60 秒，期间不重试），没有命中才调用 jev，再按判断选榜单比价。分类缓存不跨副本共享，重启后清空。
+- 拿到判断（jev 回答或分类缓存命中）并选出路由时，响应带 `reusable: true`，网关在同一条指令的后续请求里直接沿用这组 Top-K，不再调用本服务；jev 失败后的兜底路由不声明，下一轮会再来问。
+- 子 Agent（无指令文本、有会话）和上下文压缩沿用 `session_context.last_turn`；`session_memo` 只记上一轮的路由、档位是否由本服务改写、是否拿到过判断。
 
 ## 离线刷新内置榜单
 
