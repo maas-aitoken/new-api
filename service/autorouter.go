@@ -44,6 +44,8 @@ const (
 //   - s: 键存会话最近一次算出的路由，供没有可读文字的子 agent 继承；还记着这条路由
 //     的档位是否由 jev 判断定下（EffortOverride），子 agent 继承时据此决定能不能覆盖
 //     客户端的推理字段。
+//   - f: 键由令牌和会话（没有会话时用当前指令）组成，存这个会话近期有请求失败过的模型
+//     （FailedModels），会话后续的请求选路时跳过它们。
 type autoRouterEntry struct {
 	Route          autorouter.Route     `json:"route"`
 	Decision       *autorouter.Decision `json:"decision,omitempty"`
@@ -51,6 +53,7 @@ type autoRouterEntry struct {
 	EffortOverride bool                 `json:"effort_override,omitempty"`
 	Previous       string               `json:"previous,omitempty"`
 	Classified     bool                 `json:"classified,omitempty"`
+	FailedModels   []string             `json:"failed_models,omitempty"`
 }
 
 var (
@@ -274,6 +277,29 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
 	cache := getAutoRouterCache()
 	ttl := time.Duration(setting.CacheTTLSeconds) * time.Second
+	// 会话近期有请求失败过的模型这次不选：本轮缓存的路由、会话路由、上一轮的模型和重新选路
+	// 都跳过它们，这次请求再换模型时也不回到它们。默认模型要留下能用的，任何请求最后都还能
+	// 落到默认模型上；否则照常选路，失败名单从这次请求重新记起。
+	var failed []string
+	if instruction.Session != "" || instruction.Text != "" {
+		sessionless := ""
+		if instruction.Session == "" {
+			sessionless = instruction.Text
+		}
+		failedKey := autoRouterCacheKey("f", tokenID, instruction.Session, sessionless)
+		c.Set(ginKeyAutoFailedModelsKey, failedKey)
+		if entry, found, _ := cache.Get(failedKey); found && len(entry.FailedModels) > 0 {
+			remaining := withoutFailedModels(policy, entry.FailedModels)
+			if slices.ContainsFunc(remaining.DefaultModels, func(model string) bool { return autorouter.ModelAvailable(model, available) }) {
+				policy, failed = remaining, entry.FailedModels
+				c.Set(ginKeyAutoFailedModels, failed)
+				trace.FailedModels = failed
+			}
+		}
+	}
+	usable := func(model string, serves func(string) bool) bool {
+		return !slices.Contains(failed, model) && autorouter.ModelAvailable(model, serves)
+	}
 	switch {
 	case !policy.AnyModelAvailable(overridable):
 		// 一个可用模型都没有时，分类得出什么都选不出路由，不必先花一次 jev 调用。
@@ -296,7 +322,7 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 			if entry.EffortOverride {
 				serves = overridable
 			}
-			if autorouter.ModelAvailable(entry.Route.Model, serves) {
+			if usable(entry.Route.Model, serves) {
 				result.Route, result.Source, result.EffortOverride = entry.Route, autorouter.SourceInherit, entry.EffortOverride
 				trace.Ladder = append(trace.Ladder, autorouter.LadderStep{Profile: entry.Route.Profile, Outcome: autorouter.OutcomeInherited, Model: entry.Route.Model})
 				ok = true
@@ -310,7 +336,7 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 		var previous *autorouter.Route
 		previousClassified := false
 		if instruction.Previous != "" {
-			if entry, found, _ := cache.Get(autoRouterCacheKey("r", tokenID, instruction.Session, instruction.Previous)); found {
+			if entry, found, _ := cache.Get(autoRouterCacheKey("r", tokenID, instruction.Session, instruction.Previous)); found && !slices.Contains(failed, entry.Route.Model) {
 				previous = &entry.Route
 				previousClassified = entry.Classified || entry.Decision.Classified()
 			}
@@ -324,7 +350,7 @@ func ResolveAutoModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Re
 			if entry.EffortOverride {
 				serves = overridable
 			}
-			if autorouter.ModelAvailable(entry.Route.Model, serves) {
+			if usable(entry.Route.Model, serves) {
 				current = &entry
 			}
 		}

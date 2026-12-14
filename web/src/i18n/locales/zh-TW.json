@@ -8831,6 +8831,7 @@
     "No routing process details were stored for this request": "此請求未儲存選路過程詳情",
     "Platform cost weights": "平台成本權重",
     "Pool pressure": "資源池壓力",
+    "Skipped after failing in this conversation: {{models}}": "本會話中失敗過，已跳過：{{models}}",
     "Previous model {{model}} is within the no-premium knee.": "上一模型 {{model}} 的資源池壓力未超過免溢價膝點。",
     "Previous model {{model}} was not reused: pool pressure {{value}} exceeds the knee {{knee}}.": "資源池壓力 {{value}} 超過膝點 {{knee}}，未沿用上一模型 {{model}}。",
     "Quality weight": "品質權重",

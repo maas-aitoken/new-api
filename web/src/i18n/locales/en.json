@@ -8901,6 +8901,7 @@
     "No routing process details were stored for this request": "No routing process details were stored for this request",
     "Platform cost weights": "Platform cost weights",
     "Pool pressure": "Pool pressure",
+    "Skipped after failing in this conversation: {{models}}": "Skipped after failing in this conversation: {{models}}",
     "Previous model {{model}} is within the no-premium knee.": "Previous model {{model}} is within the no-premium knee.",
     "Previous model {{model}} was not reused: pool pressure {{value}} exceeds the knee {{knee}}.": "Previous model {{model}} was not reused: pool pressure {{value}} exceeds the knee {{knee}}.",
     "Quality weight": "Quality weight",

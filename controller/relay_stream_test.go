@@ -193,6 +193,42 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 		}
 	}
 
+	requests = nil
+	response = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"retry limit 0"}]}`))
+	request.Header.Set("Content-Type", "application/json")
+	autoSetting.MaxRetries = 0
+	router.ServeHTTP(response, request)
+	require.Len(t, requests, 1)
+	assert.Contains(t, requests[0], `"model":"available-model"`, "repeating an instruction must not route to the model it just failed on")
+
+	t.Run("invalid client reasoning does not count against the model", func(t *testing.T) {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"failed-model":1,"available-model":1,"last-model":1,"thinker-medium":1}`))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"failed-model":1,"available-model":1,"last-model":1,"thinker-medium":1}`))
+		thinker := model.Channel{Id: 4, Name: "thinker", Type: constant.ChannelTypeOpenAI, BaseURL: common.GetPointer(upstream.URL), Key: "test", Status: common.ChannelStatusEnabled, Models: "thinker-medium", Group: "default", Priority: &priority, Weight: &weight}
+		require.NoError(t, database.Create(&thinker).Error)
+		require.NoError(t, thinker.AddAbilities(database))
+		model.InitChannelCache()
+		autoSetting.DefaultModels = []string{"thinker", "last-model"}
+		autoSetting.MaxRetries = 5
+
+		requests = nil
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","reasoning":"oops","messages":[{"role":"user","content":"invalid client reasoning"}]}`))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, request)
+		require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+		require.Empty(t, requests, "the client's own reasoning settings are rejected before any upstream")
+
+		requests = nil
+		response = httptest.NewRecorder()
+		request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"invalid client reasoning"}]}`))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, request)
+		require.NotEmpty(t, requests)
+		assert.Contains(t, requests[0], `"model":"thinker-medium"`, "a client mistake must not take the model out of the conversation")
+	})
+
 	t.Run("native retries of a model come before the next model", func(t *testing.T) {
 		common.RetryTimes = 2
 		t.Cleanup(func() { common.RetryTimes = 0 })
