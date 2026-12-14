@@ -183,7 +183,7 @@ func BeginAutoRouteLog(c *gin.Context, result *autorouter.Result, langfuseTraceU
 }
 
 func beginAutoRouteLogWithMeta(c *gin.Context, result *autorouter.Result, langfuseTraceURL string, extraMeta map[string]string, strategyTrace json.RawMessage, decisions []autorouter.DecisionItem) {
-	if c == nil || result == nil || autoRouteLogs.Load() == nil || autorouter_setting.GetAutoRouterSetting().RouteLogMode == autorouter_setting.RouteLogOff {
+	if c == nil || result == nil || autoRouteLogs.Load() == nil || !autorouter_setting.GetAutoRouterSetting().RouteLogEnabled() {
 		return
 	}
 	tracker := &autoRouteTracker{
@@ -318,38 +318,14 @@ func finalizeAutoRouteLog(c *gin.Context, panicked bool) {
 	commitAutoRouteTracker(c, tracker)
 }
 
-func shouldRecordAutoRoute(judgment string, hasFailure bool, retried bool) bool {
-	switch autorouter_setting.GetAutoRouterSetting().RouteLogMode {
-	case autorouter_setting.RouteLogAll:
-		return true
-	case autorouter_setting.RouteLogDecisions:
-		return hasFailure || retried ||
-			judgment == autorouter.JudgmentLive ||
-			judgment == autorouter.JudgmentLiveFailed ||
-			judgment == autorouter.JudgmentRemote ||
-			judgment == autorouter.JudgmentRemoteFailed
-	default:
-		return false
-	}
-}
-
 func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 	tracker.recorded = true
 	writer := autoRouteLogs.Load()
-	if writer == nil || tracker.initialResult == nil {
+	if writer == nil || tracker.initialResult == nil || !autorouter_setting.GetAutoRouterSetting().RouteLogEnabled() {
 		return
-	}
-	judgment := ""
-	if tracker.initialTrace != nil {
-		judgment = tracker.initialTrace.Judgment
 	}
 	succeeded := tracker.finalResult != nil
-	retried := len(tracker.attempts) > 1
 	shadows := tracker.getShadowSummaries()
-	hasPluggableEvent := len(shadows) > 0 || tracker.initialResult.FallbackFrom != "" || tracker.initialResult.ExperimentID != ""
-	if !shouldRecordAutoRoute(judgment, !succeeded, retried || hasPluggableEvent) {
-		return
-	}
 	resultForLog := *tracker.initialResult
 	if succeeded {
 		resultForLog = *tracker.finalResult
@@ -373,21 +349,14 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 	writer.enqueue(entry)
 }
 
-// recordAutoRoute 按 route_log_mode 决定这次初次选路失败的 auto 请求要不要留选路日志。
+// recordAutoRoute 为初次选路就失败的 auto 请求（策略失败、没有可用模型）留选路日志。
 func recordAutoRoute(c *gin.Context, result *autorouter.Result, resolveErr error, langfuseTraceURL string) {
 	recordAutoRouteWithMeta(c, result, resolveErr, langfuseTraceURL, nil, nil)
 }
 
 func recordAutoRouteWithMeta(c *gin.Context, result *autorouter.Result, resolveErr error, langfuseTraceURL string, extraMeta map[string]string, strategyTrace json.RawMessage) {
 	writer := autoRouteLogs.Load()
-	if writer == nil || result == nil {
-		return
-	}
-	judgment := ""
-	if result.Trace != nil {
-		judgment = result.Trace.Judgment
-	}
-	if !shouldRecordAutoRoute(judgment, resolveErr != nil, result.FallbackFrom != "" || result.ExperimentID != "") {
+	if writer == nil || result == nil || !autorouter_setting.GetAutoRouterSetting().RouteLogEnabled() {
 		return
 	}
 	writer.enqueue(newAutoRouteLogWithMeta(c, result, resolveErr, langfuseTraceURL, extraMeta, strategyTrace))

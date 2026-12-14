@@ -97,7 +97,8 @@ export function routeProcessSteps(
     Boolean(detail?.attempts?.length) ||
     (Boolean(trace.ladder?.length) &&
       (trace.judgment !== 'remote' || Boolean(r?.pick)))
-  if (hasLegacyLadderOrRetry) {
+  // 会话里失败过、被这次选路跳过的模型列在模型选择里。
+  if (hasLegacyLadderOrRetry || Boolean(trace.failed_models?.length)) {
     steps.push('selection')
   }
   if (trace.effort) steps.push('effort')

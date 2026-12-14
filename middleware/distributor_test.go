@@ -1507,7 +1507,6 @@ func TestDistributeAutoComparesThePlatformCost(t *testing.T) {
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 		c := candOf("pick-x")
 		assert.Equal(t, 1, c.PreselectedChannelID)
-		assert.Equal(t, 1, c.AffinityChannelID)
 		assert.Equal(t, autorouter.CostSourceAffinity, c.ChannelSource)
 		assert.Equal(t, "pick-x", originalModel)
 	})

@@ -60,18 +60,25 @@ beforeEach(() => {
   vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
 })
 
-test('changing the mode writes only the mode', async () => {
+test('a mode saved as decisions shows the switch on', () => {
+  renderSettings()
+
+  expect(
+    screen.getByRole('switch', { name: 'Record routing logs' })
+  ).toBeChecked()
+})
+
+test('turning the switch off writes only the mode', async () => {
   const user = userEvent.setup()
   renderSettings()
 
-  await user.click(screen.getByRole('combobox', { name: 'Requests to log' }))
-  await user.click(await screen.findByRole('option', { name: 'All requests' }))
+  await user.click(screen.getByRole('switch', { name: 'Record routing logs' }))
   await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
   await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
   expect(api.put).toHaveBeenCalledWith('/api/option/', {
     key: 'autorouter_setting.route_log_mode',
-    value: 'all',
+    value: 'off',
   })
 })
 

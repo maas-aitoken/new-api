@@ -19,7 +19,8 @@ type AutoRouterSetting struct {
 	MaxRetries int `json:"max_retries"`
 	// DefaultPreference 是令牌未显式指定偏好时透传给选路策略服务的平台默认偏好（capability/balanced/cost）。
 	DefaultPreference string `json:"default_preference"`
-	// RouteLogMode 控制选路日志记录范围：off、decisions 或 all。
+	// RouteLogMode 是选路日志开关：on 时每次真正发起的选路（调用策略，或判定没有可用模型）
+	// 留一条日志，网关复用同轮路由的请求不留；off 时都不留。
 	RouteLogMode          string `json:"route_log_mode"`
 	RouteLogRetentionDays int    `json:"route_log_retention_days"`
 	// Strategies 注册所有可插拔 HTTP 选路服务，TrafficPolicy 控制主策略、兜底、Shadow、白名单与 A/B 分桶。
@@ -31,9 +32,8 @@ type AutoRouterSetting struct {
 }
 
 const (
-	RouteLogOff       = "off"
-	RouteLogDecisions = "decisions"
-	RouteLogAll       = "all"
+	RouteLogOff = "off"
+	RouteLogOn  = "on"
 )
 
 const (
@@ -41,7 +41,12 @@ const (
 	MaxRouteLogRetentionDays     = 365
 )
 
-var RouteLogModes = []string{RouteLogOff, RouteLogDecisions, RouteLogAll}
+var RouteLogModes = []string{RouteLogOff, RouteLogOn}
+
+// RouteLogEnabled 报告是否记选路日志。只有 off 关闭，早期存下的 decisions / all 按开启处理。
+func (s *AutoRouterSetting) RouteLogEnabled() bool {
+	return s.RouteLogMode != RouteLogOff
+}
 
 func (s *AutoRouterSetting) RouteLogRetention() time.Duration {
 	days := s.RouteLogRetentionDays
@@ -64,7 +69,7 @@ func (s *AutoRouterSetting) EffectivePreference(keyPreference string) string {
 var autoRouterSetting = AutoRouterSetting{
 	MaxRetries:            10,
 	DefaultPreference:     autorouter.PreferenceBalanced,
-	RouteLogMode:          RouteLogDecisions,
+	RouteLogMode:          RouteLogOn,
 	RouteLogRetentionDays: DefaultRouteLogRetentionDays,
 }
 

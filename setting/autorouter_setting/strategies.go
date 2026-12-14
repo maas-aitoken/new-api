@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/pkg/autorouter"
 )
 
 const (
@@ -18,7 +17,6 @@ const (
 	DefaultRemoteStrategyTimeoutMs = 1500
 	MinRemoteStrategyTimeoutMs     = 50
 	MaxRemoteStrategyTimeoutMs     = 30000
-	MaxMessageWindowCount          = 200
 	MaxShadowStrategies            = 4
 )
 
@@ -41,9 +39,6 @@ type StrategyConfig struct {
 	CandidateModels      []string `json:"candidate_models,omitempty"`
 	NeedSchedulerPreview bool     `json:"need_scheduler_preview,omitempty"`
 	RerouteOnRetry       bool     `json:"reroute_on_retry,omitempty"`
-	MessagesMode         string   `json:"messages_mode,omitempty"`
-	HeadMessages         int      `json:"head_messages,omitempty"`
-	TailMessages         int      `json:"tail_messages,omitempty"`
 }
 
 func (c StrategyConfig) EffectiveTimeoutMs() int {
@@ -51,18 +46,6 @@ func (c StrategyConfig) EffectiveTimeoutMs() int {
 		return DefaultRemoteStrategyTimeoutMs
 	}
 	return c.TimeoutMs
-}
-
-func (c StrategyConfig) EffectiveMessagesWindow() autorouter.MessageWindowSpec {
-	mode := c.MessagesMode
-	if mode != autorouter.MessagesModeWindow && mode != autorouter.MessagesModeFullSanitized {
-		mode = autorouter.MessagesModeNone
-	}
-	return autorouter.MessageWindowSpec{
-		Mode: mode,
-		Head: min(max(c.HeadMessages, 0), MaxMessageWindowCount),
-		Tail: min(max(c.TailMessages, 0), MaxMessageWindowCount),
-	}
 }
 
 // AllowlistRule 支持按指定用户或令牌定向切到目标策略（金丝雀定向白名单，优先于百分比分桶）。
@@ -262,17 +245,6 @@ func validateStrategiesOption(raw string) error {
 		}
 		if item.TimeoutMs != 0 && (item.TimeoutMs < MinRemoteStrategyTimeoutMs || item.TimeoutMs > MaxRemoteStrategyTimeoutMs) {
 			return common.NewMessage("Must be an integer between {{min}} and {{max}}", map[string]any{"min": MinRemoteStrategyTimeoutMs, "max": MaxRemoteStrategyTimeoutMs})
-		}
-		switch item.MessagesMode {
-		case "", autorouter.MessagesModeNone, autorouter.MessagesModeFullSanitized:
-		case autorouter.MessagesModeWindow:
-			if item.HeadMessages < 0 || item.HeadMessages > MaxMessageWindowCount ||
-				item.TailMessages < 0 || item.TailMessages > MaxMessageWindowCount ||
-				(item.HeadMessages == 0 && item.TailMessages == 0) {
-				return common.NewMessage("Window messages mode requires head_messages or tail_messages between 1 and {{max}}", map[string]any{"max": MaxMessageWindowCount})
-			}
-		default:
-			return common.NewMessage("Invalid messages_mode for strategy {{id}}", map[string]any{"id": id})
 		}
 	}
 	return nil
