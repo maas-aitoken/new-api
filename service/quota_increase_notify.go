@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
+	"golang.org/x/sync/errgroup"
 )
 
 // The URL is set by operators (often an internal host), not users, hence GetHttpClient.
@@ -30,6 +32,7 @@ type quotaIncreaseNotice struct {
 }
 
 const SubscriptionUsageAlertPercent = 80
+const tokenDailySpendConcurrency = 10
 
 // NotifyQuotaIncrease tells the user's TL through QUOTA_INCREASE_NOTIFY_URL (empty sends
 // nothing). previousTotal 0 = no tier before, newTotal 0 = unlimited.
@@ -42,7 +45,101 @@ func NotifyQuotaIncrease(user *model.User, previousTotal int64, newTotal int64) 
 	if previousTotal > 0 {
 		key = i18n.MsgNotifyQuotaIncreased
 	}
-	return postQuotaNotice(context.Background(), quotaIncreaseNotice{Email: user.Email, LeaderMessage: i18n.Translate("", key, params)})
+	return postQuotaNotice(context.Background(), common.QuotaIncreaseNotifyUrl, quotaIncreaseNotice{Email: user.Email, LeaderMessage: i18n.Translate("", key, params)})
+}
+
+func NotifyTokenDailySpend(ctx context.Context) (map[string]any, error) {
+	if common.TokenSpendNotifyUrl == "" {
+		return nil, nil
+	}
+	dayStart := model.DailySpendPeriodStart()
+	usage, err := model.TokensQuotaSince(dayStart)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int, 0, len(usage))
+	for id := range usage {
+		ids = append(ids, id)
+	}
+	tokens, err := model.TokensDailySpendAlertCandidates(ids)
+	if err != nil {
+		return nil, err
+	}
+
+	var mu sync.Mutex
+	sent, failed := 0, 0
+	var firstErr error
+	// 发/记失败只累加计数，不让这把 Key 的错误拖垮别人：errgroup 用来限流和等待，
+	// 不用它的首错取消语义，所以每个 g.Go 一律返回 nil。
+	record := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err == nil {
+			sent++
+			return
+		}
+		failed++
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(tokenDailySpendConcurrency)
+	for i := range tokens {
+		token := &tokens[i]
+		threshold := int64(token.DailySpendAlert)
+		if threshold == 0 {
+			threshold = model.DefaultDailySpendAlert()
+		}
+		if threshold <= 0 {
+			continue
+		}
+		// 跨天后昨天的档数按 0 算，于是今天第一次越过阈值就会提醒。
+		alerted := 0
+		if token.DailyAlertAt >= dayStart {
+			alerted = token.DailyAlertStep
+		}
+		step := int(usage[token.Id] / threshold)
+		if step <= alerted {
+			continue
+		}
+		if gCtx.Err() != nil {
+			break
+		}
+		// 循环变量已在上面取了 &tokens[i] / step，闭包直接捕获，Go 1.22+ 无需复制。
+		g.Go(func() error {
+			user, err := model.GetUserById(token.UserId, false) // 邮箱在主库的 users 表
+			if err != nil || user.Email == "" {
+				return nil // 没邮箱不是失败，直接跳过
+			}
+			// Over 是超出单日额度的部分（今日消费 - 阈值）
+			message := i18n.Translate("", i18n.MsgNotifyTokenDailySpend, map[string]any{
+				"Key":   token.Name,
+				"Used":  quotaAmountText(usage[token.Id]),
+				"Limit": quotaAmountText(threshold),
+				"Over":  quotaAmountText(usage[token.Id] - threshold),
+			})
+			if err := postQuotaNotice(gCtx, common.TokenSpendNotifyUrl,
+				quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
+				record(fmt.Errorf("token %d: %w", token.Id, err))
+				return nil
+			}
+			if err := model.MarkTokenDailySpendAlerted(token.Id, dayStart, step); err != nil {
+				record(fmt.Errorf("token %d mark: %w", token.Id, err))
+				return nil
+			}
+			record(nil)
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	result := map[string]any{"spending": len(tokens), "sent": sent, "failed": failed}
+	if firstErr != nil {
+		return result, fmt.Errorf("%d daily spend notices failed, first: %w", failed, firstErr)
+	}
+	return result, nil
 }
 
 // quotaTierRaiseGo runs the raise after a charge; tests replace it to run inline.
@@ -111,7 +208,7 @@ func raiseUsedUpQuotaTier(ctx context.Context, userId int) (bool, error) {
 				"Name": quotaNoticeName(user), "Email": user.Email, "Used": quotaAmountText(raise.AmountUsed),
 				"From": quotaTierText(raise.PreviousTotal), "To": quotaTierText(raise.Plan.TotalAmount),
 			}
-			err = postQuotaNotice(ctx, quotaIncreaseNotice{
+			err = postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, quotaIncreaseNotice{
 				Email:         user.Email,
 				Message:       i18n.Translate("", i18n.MsgNotifyQuotaAutoIncreased, params),
 				LeaderMessage: i18n.Translate("", i18n.MsgNotifyQuotaAutoLeader, params),
@@ -145,7 +242,7 @@ func NotifySubscriptionUsage(ctx context.Context) (map[string]any, error) {
 				"Percent": SubscriptionUsageAlertPercent, "Used": quotaAmountText(sub.AmountUsed),
 				"Total": quotaAmountText(sub.AmountTotal), "Remaining": quotaAmountText(max(sub.AmountTotal-sub.AmountUsed, 0)),
 			})
-			if err := postQuotaNotice(ctx, quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
+			if err := postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
 				failed++
 				if firstErr == nil {
 					firstErr = fmt.Errorf("user %d: %w", sub.UserId, err)
@@ -178,7 +275,7 @@ func recordQuotaConsoleNotice(user *model.User, action string, content string, p
 	})
 }
 
-func postQuotaNotice(ctx context.Context, notice quotaIncreaseNotice) error {
+func postQuotaNotice(ctx context.Context, url string, notice quotaIncreaseNotice) error {
 	if notice.Email == "" {
 		return errors.New("the user has no email")
 	}
@@ -189,7 +286,7 @@ func postQuotaNotice(ctx context.Context, notice quotaIncreaseNotice) error {
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, common.QuotaIncreaseNotifyUrl, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create quota notice request: %w", err)
 	}

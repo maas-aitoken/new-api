@@ -1044,6 +1044,29 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	return stat, nil
 }
 
+// TokensQuotaSince 汇总 since 起每把 Key 的消费额度，键是令牌 ID，只含有消费的 Key
+func TokensQuotaSince(since int64) (map[int]int64, error) {
+	var rows []struct {
+		TokenId int   `gorm:"column:token_id"`
+		Quota   int64 `gorm:"column:quota"`
+	}
+	err := logReadTableDB().
+		Select("token_id, sum(quota) as quota").
+		Where("type = ? AND created_at >= ? AND token_id > 0", LogTypeConsume, since).
+		Group("token_id").
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	usage := make(map[int]int64, len(rows))
+	for _, row := range rows {
+		if row.Quota > 0 {
+			usage[row.TokenId] = row.Quota
+		}
+	}
+	return usage, nil
+}
+
 func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {
 	tx := logReadTableDB().Select("COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0)")
 	if username != "" {

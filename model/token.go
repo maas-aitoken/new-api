@@ -55,10 +55,10 @@ type Token struct {
 	// RPM 为该令牌每分钟允许的请求数：0 继承平台级配置（TokenRequestRateLimitCount），
 	// -1 表示该令牌不限流，正数为该令牌自己的上限
 	RPM int `json:"rpm" gorm:"default:0"`
-	// UserRPM 是 Key 所属用户自己设的每分钟请求上限：0 表示用户不额外限制，正数为上限。
+	// UserRPM 是这把 Key 自身的每分钟请求上限：0 表示不额外限制，正数为上限。
 	// 实际生效值 = RPM / 平台默认 与 UserRPM 里正数取最小，取 min 在 middleware.TokenRateLimit。
 	UserRPM int `json:"user_rpm" gorm:"default:0"`
-	// UserTPM 是 Key 所属用户自己设的每分钟 token 上限（输入+输出），0 表示不限制。
+	// UserTPM 是这把 Key 自身的每分钟 token 上限（输入+输出），0 表示不限制。拥有者或管理员设。
 	// 事后记账：请求照常放行，结束后按实际 usage 扣，扣成负数后下一个请求才被拦
 	UserTPM int `json:"user_tpm" gorm:"default:0"`
 	// MonthlyQuotaLimit 是管理员给该 Key 设的每月消费上限
@@ -72,6 +72,13 @@ type Token struct {
 	ProjectMembers string `json:"-" gorm:"type:text"`
 	// 配置的模型渠道
 	ModelChannels string `json:"-" gorm:"type:text"`
+	// 单日用量提醒
+	// 0 用默认 DefaultDailySpendAlert()，-1 关闭提醒，正数为自己的阈值。
+	DailySpendAlert int `json:"daily_spend_alert" gorm:"default:0"`
+	// DailyAlertStep 所属那一天的零点
+	DailyAlertAt int64 `json:"daily_alert_at" gorm:"bigint;default:0"`
+	// 今天已提醒到第几档：阈值 500 时 1 表示已提过 500，3 表示已提过 1500
+	DailyAlertStep int `json:"daily_alert_step" gorm:"default:0"`
 }
 
 func (token *Token) GetGrantedGroups() []string {
@@ -190,7 +197,7 @@ func (token *Token) UpdateUserRateLimit() error {
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog("failed to invalidate token cache before user rate limit update: " + cacheErr.Error())
 	}
-	return DB.Model(token).Select("user_rpm", "user_tpm").Updates(token).Error
+	return DB.Model(token).Select("user_rpm", "user_tpm", "daily_spend_alert").Updates(token).Error
 }
 
 func (token *Token) UpdateQuotaLimit() error {
@@ -207,7 +214,8 @@ func (token *Token) AdminUpdateConfig() error {
 	return DB.Model(token).Select(
 		"name", "group", "scene", "routing_mode", "description", "expired_time",
 		"model_limits", "model_limits_enabled", "model_channels",
-		"remain_quota", "unlimited_quota", "monthly_quota_limit",
+		"remain_quota", "unlimited_quota", "monthly_quota_limit", "daily_spend_alert",
+		"user_rpm", "user_tpm",
 		"config_locked", "granted_groups", "auto_groups", "cross_group_retry",
 	).Updates(token).Error
 }
@@ -800,6 +808,30 @@ func tokenMonthlyUsed(id int) (int64, error) {
 
 func TokenMonthlyUsedQuota(tokenId int) (int64, error) {
 	return tokenMonthlyUsed(tokenId)
+}
+
+func DefaultDailySpendAlert() int64 {
+	return int64(500 * common.QuotaPerUnit)
+}
+
+func DailySpendPeriodStart() int64 {
+	now := time.Now()
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+}
+
+// TokensDailySpendAlertCandidates 取这些 Key 里还开着提醒的（-1 是关闭）。
+func TokensDailySpendAlertCandidates(ids []int) ([]Token, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var tokens []Token
+	err := DB.Where("id IN ? AND daily_spend_alert >= 0", ids).Order("id asc").Find(&tokens).Error
+	return tokens, err
+}
+
+func MarkTokenDailySpendAlerted(id int, dayStart int64, step int) error {
+	return DB.Model(&Token{}).Where("id = ?", id).
+		Updates(map[string]any{"daily_alert_at": dayStart, "daily_alert_step": step}).Error
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination

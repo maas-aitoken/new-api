@@ -17,6 +17,9 @@ func (token Token) cacheMAC() (string, error) {
 	token.AccessedTime = 0
 	token.MonthlyQuotaUsed = 0
 	token.MonthlyResetAt = 0
+	token.DailySpendAlert = 0
+	token.DailyAlertAt = 0
+	token.DailyAlertStep = 0
 	if token.AllowIps != nil && *token.AllowIps == "" {
 		token.AllowIps = nil
 	}

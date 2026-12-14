@@ -139,6 +139,7 @@ const (
 	MsgNotifyQuotaAutoLeader     = "notify.quota_auto_increased_leader" // the same raise as told to the TL
 	MsgNotifyQuotaUnlimited      = "notify.quota_unlimited"
 	MsgNotifyQuotaUsageAlert     = "notify.quota_usage_alert"
+	MsgNotifyTokenDailySpend     = "notify.token_daily_spend"
 )
 
 // Resource pool water level notices sent to the WeCom group bot, in
