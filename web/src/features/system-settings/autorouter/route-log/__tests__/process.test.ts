@@ -219,4 +219,20 @@ test('remote strategy steps render in admin scope and are hidden in self scope',
     'judgment',
     'result',
   ])
+
+  const skippedFailed: RouteLogDetail = {
+    ...remoteDetail,
+    trace: {
+      request,
+      judgment: 'remote',
+      ladder: [{ profile: 'code.build', outcome: 'compared', model: 'gpt-5' }],
+      failed_models: ['claude-sonnet'],
+    },
+  }
+  expect(routeProcessSteps(skippedFailed, 'self')).toEqual([
+    'request',
+    'judgment',
+    'selection',
+    'result',
+  ])
 })

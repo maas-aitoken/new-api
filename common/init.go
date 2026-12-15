@@ -160,6 +160,7 @@ func InitEnv() {
 	SsoUserListSecret = GetEnvOrDefaultString("SSO_USER_LIST_SECRET", "")
 	QuotaIncreaseNotifyUrl = strings.TrimSpace(GetEnvOrDefaultString("QUOTA_INCREASE_NOTIFY_URL", ""))
 	QuotaIncreaseNotifyPlatId = strings.TrimSpace(GetEnvOrDefaultString("QUOTA_INCREASE_NOTIFY_PLATID", ""))
+	TokenSpendNotifyUrl = strings.TrimSpace(GetEnvOrDefaultString("TOKEN_SPEND_NOTIFY_URL", ""))
 
 	initConstantEnv()
 }

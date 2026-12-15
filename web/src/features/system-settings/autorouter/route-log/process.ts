@@ -93,8 +93,10 @@ export function routeProcessSteps(
   if (scope === 'all' && detail?.decisions?.length) {
     steps.push('decisions')
   }
+  // 会话失败名单写在选模型这一步里，策略只回一个决策、没有比价表时也要显示。
   const hasLegacyLadderOrRetry =
     Boolean(detail?.attempts?.length) ||
+    Boolean(trace.failed_models?.length) ||
     (Boolean(trace.ladder?.length) &&
       (trace.judgment !== 'remote' || Boolean(r?.pick)))
   if (hasLegacyLadderOrRetry) {

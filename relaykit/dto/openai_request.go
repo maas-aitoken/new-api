@@ -794,10 +794,18 @@ func (m *Message) ParseContent() []MediaContent {
 		switch contentType {
 		case ContentTypeText:
 			if text, ok := contentItem["text"].(string); ok {
-				contentList = append(contentList, MediaContent{
+				part := MediaContent{
 					Type: ContentTypeText,
 					Text: text,
-				})
+				}
+				// 保留 OpenRouter 风格的 cache_control 断点，供 OpenAI→Claude
+				// 转换透传给上游；未携带时保持 nil。
+				if cacheControl, exists := contentItem["cache_control"]; exists {
+					if raw, err := kitutil.Marshal(cacheControl); err == nil {
+						part.CacheControl = raw
+					}
+				}
+				contentList = append(contentList, part)
 			}
 
 		case ContentTypeImageURL:

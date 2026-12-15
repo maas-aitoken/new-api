@@ -493,3 +493,85 @@ func TestBuiltinStrategyRoutesWithoutStrategiesAndKeepsTheSessionWhenTheRemoteFa
 	assert.Equal(t, 3, seen.SessionContext.TurnCount, "the recovered strategy sees the turn the built-in strategy served")
 	assert.Equal(t, "mid", seen.SessionContext.LastTurn.Model)
 }
+
+// 会话失败名单：请求在某个模型上失败后，同一会话后续请求的所有策略都不把它当候选。
+func TestConversationFailedModelsLeaveEveryStrategysCandidates(t *testing.T) {
+	setting := snapshotAndRestoreAutoSetting(t)
+	setting.Enabled = true
+	setting.MaxRetries = 3
+	setting.Strategies = nil
+	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{}
+
+	prices := map[string]float64{"cheap": 1, "mid": 2, "pricey": 9}
+	all := testAutoCandidates(map[string][]int{"cheap": {1}, "mid": {2}, "pricey": {3}}, prices)
+	// 指令文字随会话变化：会话账本也按指令文字串联，同样的文字会让各个场景读到彼此的上一轮。
+	route := func(session string, candidates AutoCandidates) (*gin.Context, *autorouter.Result) {
+		body := `{"model":"auto","metadata":{"user_id":{"session_id":"` + session + `"}},"messages":[{"role":"user","content":"fix the flaky test in ` + session + `"}]}`
+		c := newAutoTestGinContext(t, "/v1/messages", body, 4, 321, "default")
+		res, err := ResolveAutoModel(c, candidates)
+		require.NoError(t, err)
+		return c, res
+	}
+
+	failing, first := route("sess-failed", all)
+	require.Equal(t, "cheap", first.Model)
+	// 这次请求最后在 cheap 上失败。
+	ExcludeAutoModel(failing, first.ResolvedModel)
+
+	_, again := route("sess-failed", all)
+	assert.Equal(t, "mid", again.Model, "the built-in strategy does not keep a last turn that just failed")
+	assert.Equal(t, []string{"cheap"}, again.Trace.FailedModels)
+
+	_, other := route("sess-other", all)
+	assert.Equal(t, "cheap", other.Model, "another conversation keeps the model")
+	assert.Empty(t, other.Trace.FailedModels)
+
+	var seen atomic.Pointer[autorouter.RouteRequest]
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req autorouter.RouteRequest
+		require.NoError(t, common.DecodeJson(r.Body, &req))
+		seen.Store(&req)
+		_, _ = w.Write([]byte(`{"decisions":[{"model":"cheap","effort_mode":"keep_client"},{"model":"pricey","effort_mode":"keep_client"}]}`))
+	}))
+	defer remote.Close()
+	setting.Strategies = []autorouter_setting.StrategyConfig{{ID: "team_c", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: remote.URL, TimeoutMs: 1000}}
+	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "team_c", FallbackStrategy: autorouter_setting.FallbackDisabled}
+	_, viaRemote := route("sess-failed", all)
+	require.NotNil(t, seen.Load())
+	var offered []string
+	for _, cand := range seen.Load().Candidates {
+		offered = append(offered, cand.Model)
+	}
+	assert.ElementsMatch(t, []string{"mid", "pricey"}, offered, "an external strategy is not offered the failed model")
+	assert.Equal(t, "pricey", viaRemote.Model, "and its decision for the failed model is dropped")
+	assert.Equal(t, []string{"cheap"}, viaRemote.Trace.FailedModels)
+	setting.Strategies, setting.TrafficPolicy = nil, autorouter_setting.TrafficPolicy{}
+
+	t.Run("concurrent requests of a conversation keep each other's failures", func(t *testing.T) {
+		onCheap, cheap := route("sess-concurrent", all)
+		require.Equal(t, "cheap", cheap.Model)
+		// 第二个请求的内容 cheap 服务不了，选路时 cheap 不在它的候选里。
+		onMid, mid := route("sess-concurrent", testAutoCandidates(map[string][]int{"mid": {2}, "pricey": {3}}, prices))
+		require.Equal(t, "mid", mid.Model)
+		// 两个请求都已在途，之后各自失败。
+		ExcludeAutoModel(onCheap, cheap.ResolvedModel)
+		ExcludeAutoModel(onMid, mid.ResolvedModel)
+
+		_, next := route("sess-concurrent", all)
+		assert.ElementsMatch(t, []string{"cheap", "mid"}, next.Trace.FailedModels)
+		assert.Equal(t, "pricey", next.Model)
+	})
+
+	t.Run("failures that leave no model are ignored", func(t *testing.T) {
+		pair := testAutoCandidates(map[string][]int{"cheap": {1}, "mid": {2}}, prices)
+		c, res := route("sess-all-failed", pair)
+		ExcludeAutoModel(c, res.ResolvedModel)
+		retry, ok := ResolveAutoRetryModel(c, pair)
+		require.True(t, ok)
+		ExcludeAutoModel(c, retry.ResolvedModel)
+
+		_, next := route("sess-all-failed", pair)
+		assert.Empty(t, next.Trace.FailedModels)
+		assert.Equal(t, "cheap", next.Model, "with nothing left the list is ignored and the last turn is kept")
+	})
+}

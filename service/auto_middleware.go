@@ -198,6 +198,8 @@ type autoRouteSession struct {
 	sessionKeySource string
 	prefixHashes     attemptlog.PrefixHashes
 	totalPromptBytes int
+	// conversationFailed 是会话失败名单里这次请求剔除出候选的模型，见 conversationFailedModels。
+	conversationFailed []string
 
 	queuedDecisions []autorouter.DecisionItem
 	failedAttempts  []autorouter.FailedAttempt
@@ -251,6 +253,8 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 		totalPromptBytes:    totalPromptBytes,
 	}
 	c.Set(ginKeyAutoRouteSession, sess)
+	builtinCfg, _ := setting.LookupStrategy(autorouter_setting.BuiltinStrategyID)
+	sess.conversationFailed = conversationFailedModels(c, tokenID, sessionID, discoverStrategyModelPool(builtinCfg, candidates), candidates)
 
 	otelRuntime := observability.FromContext(c.Request.Context())
 	routeCtx, routeSpan := otelRuntime.StartAutoRouter(c.Request.Context())
@@ -261,7 +265,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 	}
 	var shadowSnapshots []shadowTarget
 	for _, shadowID := range assign.ShadowStrategyIDs {
-		if snap := sess.buildRouteRequest(c, setting, shadowID, autorouter.RunModeShadow, candidates, nil, nil); snap != nil {
+		if snap := sess.buildRouteRequest(c, setting, shadowID, autorouter.RunModeShadow, candidates, sess.conversationFailed, nil); snap != nil {
 			shadowSnapshots = append(shadowSnapshots, shadowTarget{id: shadowID, req: snap})
 		}
 	}
@@ -288,7 +292,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 			continue
 		}
 		sess.effectiveStrategyID, sess.strategyCfg = cfg.ID, cfg
-		req := sess.buildRouteRequest(c, setting, cfg.ID, autorouter.RunModeLive, candidates, nil, nil)
+		req := sess.buildRouteRequest(c, setting, cfg.ID, autorouter.RunModeLive, candidates, sess.conversationFailed, nil)
 		lastReq, lastCfg = req, cfg
 		if len(req.Candidates) == 0 {
 			noteFailure(cfg.ID, "no_candidates")
@@ -351,9 +355,10 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 		// 内置兜底策略看的是不限候选的完整模型池，它也没有候选时按它的池子解释原因。
 		pool := discoverStrategyModelPool(lastCfg, candidates)
 		trace := &autorouter.Trace{
-			Request:    buildRequestTraceFromPayload(protocol, instruction, false),
-			Judgment:   autorouter.JudgmentUnroutable,
-			Unroutable: explainPoolUnroutable(pool, candidates.Why),
+			Request:      buildRequestTraceFromPayload(protocol, instruction, false),
+			Judgment:     autorouter.JudgmentUnroutable,
+			Unroutable:   explainPoolUnroutable(pool, candidates.Why),
+			FailedModels: sess.conversationFailed,
 		}
 		err := errors.New("auto router found no available model for this token and group")
 		result := &autorouter.Result{
@@ -1055,6 +1060,7 @@ func (s *autoRouteSession) finalizeRemotePick(
 			Outcome: autorouter.OutcomeCompared,
 			Model:   res.Model,
 		}},
+		FailedModels: s.conversationFailed,
 	}
 	beginAutoRouteLogWithMeta(c, res, langfuseURL, s.logMeta(), s.strategyTrace, validated)
 	c.Set(ginKeyAutoRouterResult, res)
