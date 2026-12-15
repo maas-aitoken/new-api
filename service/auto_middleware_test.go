@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,12 +15,15 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/observability"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func newAutoTestGinContext(t *testing.T, path string, body string, userID, tokenID int, group string) *gin.Context {
@@ -646,6 +650,45 @@ func TestAutoRouteReusesTheRouteOfAnInstruction(t *testing.T) {
 	for _, entry := range logs {
 		assert.Equal(t, autorouter.JudgmentRemote, entry.Judgment)
 	}
+}
+
+func TestAutoRouteSpanInputIsWhatTheDecisionSaw(t *testing.T) {
+	primary, endpoint := newCountingStrategy(t, coderThenBackup(true))
+	useCountingStrategies(t, autorouter_setting.TrafficPolicy{ActiveStrategy: "primary"}, remoteStrategy("primary", endpoint))
+	candidates := candidatesFrom(func(string) bool { return true }, "coder", "backup")
+	routeSpanInput := func(body string) string {
+		exporter := tracetest.NewInMemoryExporter()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sdktrace.NewSimpleSpanProcessor(exporter)))
+		t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+		c := newAutoRouterContext(7105, body)
+		c.Request = c.Request.WithContext(observability.ContextWithRuntimeForTest(c.Request.Context(), provider))
+		_, err := ResolveAutoModel(c, candidates)
+		require.NoError(t, err)
+		FinishAutoRouteRelay(c, nil)
+		spans := exporter.GetSpans()
+		require.Len(t, spans, 1)
+		require.Equal(t, "newapi.auto_router", spans[0].Name)
+		for _, kv := range spans[0].Attributes {
+			if kv.Key == "langfuse.observation.input" {
+				return kv.Value.AsString()
+			}
+		}
+		t.Fatal("the routing span has no input")
+		return ""
+	}
+
+	asked := routeSpanInput(fixTheBug)
+	sent, err := common.Marshal(primary.lastRequest())
+	require.NoError(t, err)
+	assert.JSONEq(t, string(sent), asked, "a route the strategy picked records the request sent to it")
+
+	reused := routeSpanInput(fixTheBugToolTurn)
+	assert.EqualValues(t, 1, primary.calls.Load())
+	var input map[string]autorouter.InstructionPayload
+	require.NoError(t, common.UnmarshalJsonStr(reused, &input))
+	require.Len(t, input, 1, "a reused route records only the instruction it was reused for")
+	assert.Equal(t, "fix the bug", input["instruction"].Text)
+	assert.NotEmpty(t, input["instruction"].SessionID)
 }
 
 func TestAutoRouteAsksTheStrategyWhenTheRouteCannotBeReused(t *testing.T) {

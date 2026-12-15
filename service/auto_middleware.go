@@ -31,9 +31,10 @@ const (
 	ginKeyAutoRouteSession  = "auto_route_session"
 	ginKeyAutoAppliedEffort = "auto_applied_effort"
 
-	maxRemoteRouteResponseBytes = 512 * 1024
-	maxShadowTimeoutMs          = 2500
-	defaultMiddlewareEffort     = "medium"
+	maxRemoteRouteResponseBytes  = 512 * 1024
+	maxShadowTimeoutMs           = 2500
+	defaultMiddlewareEffort      = "medium"
+	maxRouteSpanInstructionBytes = 1 << 20
 )
 
 var autoRouterHTTPClient = &http.Client{}
@@ -277,6 +278,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 		sess.effectiveStrategyID, sess.strategyCfg = cfg.ID, cfg
 		if result, reused := sess.reuseRoute(c, candidates); reused {
 			otelRuntime.FinishObservation(routeSpan, observability.Observation{
+				Input:  map[string]any{"instruction": spanInstruction(otelRuntime, sess.instructionPayload(), nil)},
 				Output: result,
 				Metadata: map[string]string{
 					"strategy_id":    sess.effectiveStrategyID,
@@ -339,6 +341,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 			result, err := sess.finalizeRemotePick(c, req, resp, validated, latencyMs, candidates, "")
 			if err == nil {
 				otelRuntime.FinishObservation(routeSpan, observability.Observation{
+					Input:  routeRequestSpanInput(otelRuntime, req, nil),
 					Output: result,
 					Metadata: map[string]string{
 						"strategy_id":     sess.effectiveStrategyID,
@@ -366,7 +369,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 			callErr, reason = err, "invalid_decision"
 		}
 		if reqErr := c.Request.Context().Err(); reqErr != nil {
-			otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: reqErr})
+			otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: reqErr, Input: routeRequestSpanInput(otelRuntime, req, reqErr)})
 			return nil, reqErr
 		}
 		noteFailure(cfg.ID, reason)
@@ -396,7 +399,7 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 			FallbackReason: sess.fallbackReason,
 			Trace:          trace,
 		}
-		otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: err, Output: result})
+		otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: err, Input: routeRequestSpanInput(otelRuntime, lastReq, err), Output: result})
 		langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
 		recordAutoRouteWithMeta(c, result, err, langfuseURL, sess.logMeta(), nil)
 		return result, err
@@ -404,7 +407,11 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 	if lastErr == nil {
 		lastErr = errors.New("auto router has no usable strategy")
 	}
-	otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: lastErr})
+	failure := observability.Observation{Err: lastErr}
+	if lastReq != nil {
+		failure.Input = routeRequestSpanInput(otelRuntime, lastReq, lastErr)
+	}
+	otelRuntime.FinishObservation(routeSpan, failure)
 	langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
 	return failPluggableRoute(c, assign, sess.effectiveStrategyID, langfuseURL, sess, lastErr)
 }
@@ -538,16 +545,54 @@ func (s *autoRouteSession) buildRouteRequest(
 			EffectiveGroupRatio: effectiveGroupRatio,
 			AutoPreference:      setting.EffectivePreference(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference)),
 		},
-		Instruction: autorouter.InstructionPayload{
-			Text:         s.instruction.Text,
-			Previous:     s.instruction.Previous,
-			SessionID:    s.sessionID,
-			IsCompaction: s.instruction.Compaction,
-		},
+		Instruction:    s.instructionPayload(),
 		TurnSignals:    autorouter.TurnSignals{EstimatedInputTokensByFamily: RoutingInputTokensByFamily(c)},
 		SessionContext: loadAutoSessionContext(s.ledgerStrategyID(strategyID), tokenID, s.sessionID, s.instruction),
 		Candidates:     buildRectifiedCandidates(c, cfg, candidates, failedModels, effectiveGroupRatio),
 	}
+}
+
+func (s *autoRouteSession) instructionPayload() autorouter.InstructionPayload {
+	return autorouter.InstructionPayload{
+		Text:         s.instruction.Text,
+		Previous:     s.instruction.Previous,
+		SessionID:    s.sessionID,
+		IsCompaction: s.instruction.Compaction,
+	}
+}
+
+// routeRequestSpanInput 是选路 span 的输入：发给策略的选路请求。
+func routeRequestSpanInput(otelRuntime *observability.Runtime, req *autorouter.RouteRequest, err error) autorouter.RouteRequest {
+	input := *req
+	input.Instruction = spanInstruction(otelRuntime, req.Instruction, err)
+	if !otelRuntime.RecordsContent(err) && input.SessionContext != nil {
+		sessionContext := *input.SessionContext
+		sessionContext.StrategyMemo = nil
+		input.SessionContext = &sessionContext
+	}
+	return input
+}
+
+// spanInstruction 是写进选路 span 输入的指令；不允许导出用户内容时去掉指令原文。
+func spanInstruction(otelRuntime *observability.Runtime, instruction autorouter.InstructionPayload, err error) autorouter.InstructionPayload {
+	if !otelRuntime.RecordsContent(err) {
+		instruction.Text, instruction.Previous = "", ""
+		return instruction
+	}
+	instruction.Text = truncateRouteSpanText(instruction.Text)
+	instruction.Previous = truncateRouteSpanText(instruction.Previous)
+	return instruction
+}
+
+func truncateRouteSpanText(text string) string {
+	if len(text) <= maxRouteSpanInstructionBytes {
+		return text
+	}
+	text = text[:maxRouteSpanInstructionBytes]
+	for i := 0; i < 3 && len(text) > 0 && !utf8.ValidString(text); i++ {
+		text = text[:len(text)-1]
+	}
+	return text
 }
 
 func buildRectifiedCandidates(
