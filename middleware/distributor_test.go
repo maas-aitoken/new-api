@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -634,9 +636,17 @@ func TestSharedEndpointRebindsToBoundNewAPIExtension(t *testing.T) {
 	assert.Equal(t, "alpha", c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint).Plugin.Meta.Key)
 }
 
-// setupAutoRoutingDistribute 建一个内存库，每个渠道服务 models 里的全部模型（分组 default），
-// 并打开内存渠道缓存。auto 配置里不设 JEV_ENDPOINT，分类立即失败，
-// 路由固定走 default_models 的第一个可用模型，不需要起 jev 桩。
+type autoDistributeBench struct {
+	DefaultModels    []string
+	FixedDecision    *autorouter.DecisionItem
+	PreferCheapest   bool
+	LastRouteRequest *autorouter.RouteRequest
+}
+
+var activeAutoBench *autoDistributeBench
+
+// setupAutoRoutingDistribute 建一个内存库并挂载轻量级外部策略桩端点，
+// 验证 Distribute 整流后的 RouteRequest（候选过滤、渠道倍率、阶梯估算）及响应写回。
 func setupAutoRoutingDistribute(t *testing.T, defaultModels []string, channels map[int][]string) *gorm.DB {
 	t.Helper()
 	require.NoError(t, i18n.Init())
@@ -666,20 +676,37 @@ func setupAutoRoutingDistribute(t *testing.T, defaultModels []string, channels m
 	}
 	model.InitChannelCache()
 
+	bench := &autoDistributeBench{DefaultModels: defaultModels}
+	prevBench := activeAutoBench
+	activeAutoBench = bench
+
+	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req autorouter.RouteRequest
+		require.NoError(t, common.DecodeJson(r.Body, &req))
+		bench.LastRouteRequest = &req
+
+		resp := stubStrategyResponse(t, bench, &req)
+		raw, _ := common.Marshal(resp)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+
 	setting := autorouter_setting.GetAutoRouterSetting()
 	saved := *setting
-	t.Setenv("JEV_ENDPOINT", "")
 	setting.Enabled = true
-	setting.TaskModels = map[string][]string{}
-	setting.DefaultModels = defaultModels
-	setting.DefaultEffort = "medium"
-	setting.PreferenceWeights = autorouter.PreferenceWeights{
-		autorouter.PreferenceCapability: {Quality: 1, Cost: 0},
-		autorouter.PreferenceBalanced:   {Quality: 0.93, Cost: 0.07},
-		autorouter.PreferenceCost:       {Quality: 0.7, Cost: 0.3},
+	setting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:       "standalone_bench",
+		Type:     autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint: strategySrv.URL,
+	}}
+	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
+		ActiveStrategy:   "standalone_bench",
+		FallbackStrategy: autorouter_setting.FallbackDisabled,
 	}
 
 	t.Cleanup(func() {
+		strategySrv.Close()
+		activeAutoBench = prevBench
 		*setting = saved
 		model.DB = previousDB
 		common.MemoryCacheEnabled = previousCache
@@ -689,6 +716,95 @@ func setupAutoRoutingDistribute(t *testing.T, defaultModels []string, channels m
 		}
 	})
 	return db
+}
+
+func stubStrategyResponse(t *testing.T, bench *autoDistributeBench, req *autorouter.RouteRequest) autorouter.RouteResponse {
+	t.Helper()
+	if len(req.Candidates) == 0 {
+		return autorouter.RouteResponse{}
+	}
+	if bench.FixedDecision != nil {
+		return autorouter.RouteResponse{Decisions: []autorouter.DecisionItem{*bench.FixedDecision}}
+	}
+	if bench.PreferCheapest {
+		var dbChannels []*model.Channel
+		require.NoError(t, model.DB.Find(&dbChannels).Error)
+		snap, err := service.BuildAutoRouterCatalogFromChannels(dbChannels)
+		require.NoError(t, err)
+		bestModel := req.Candidates[0].Model
+		bestCost := math.MaxFloat64
+		for _, cand := range req.Candidates {
+			cost := stubEffectiveCatalogCost(snap, req, cand)
+			if cost < bestCost {
+				bestCost = cost
+				bestModel = cand.Model
+			}
+		}
+		return autorouter.RouteResponse{
+			TaskType:  "code.build",
+			Decisions: []autorouter.DecisionItem{{Model: bestModel, EffortMode: autorouter.EffortModeSet, Effort: "xhigh"}},
+		}
+	}
+	byModel := make(map[string]autorouter.CandidateRouteInfo, len(req.Candidates))
+	for _, cand := range req.Candidates {
+		byModel[cand.Model] = cand
+	}
+	for _, name := range bench.DefaultModels {
+		if cand, ok := byModel[name]; ok && cand.AllowsClientReasoning {
+			return autorouter.RouteResponse{Decisions: []autorouter.DecisionItem{{Model: name, EffortMode: autorouter.EffortModeKeepClient}}}
+		}
+	}
+	return autorouter.RouteResponse{Decisions: []autorouter.DecisionItem{{Model: req.Candidates[0].Model, EffortMode: autorouter.EffortModeKeepClient}}}
+}
+
+func stubEffectiveCatalogCost(snap *autorouter.CatalogSnapshot, req *autorouter.RouteRequest, cand autorouter.CandidateRouteInfo) float64 {
+	cm, ok := snap.Models[cand.Model]
+	if !ok {
+		return math.MaxFloat64
+	}
+	inPrice, outPrice := cm.Pricing.InputPricePerM, cm.Pricing.OutputPricePerM
+	if cm.Pricing.Kind == autorouter.CatalogPriceTiered && len(cm.Pricing.Tiers) > 0 {
+		est := max(req.TurnSignals.EstimatedInputTokensByFamily[cm.TokenizerFamily], 1)
+		picked := cm.Pricing.Tiers[len(cm.Pricing.Tiers)-1]
+		for _, tier := range cm.Pricing.Tiers {
+			if tier.MaxInputTokens == 0 || est <= tier.MaxInputTokens {
+				picked = tier
+				break
+			}
+		}
+		inPrice, outPrice = picked.InputPricePerM, picked.OutputPricePerM
+	}
+	groupRatio := max(req.Caller.EffectiveGroupRatio, 1)
+	if cand.GroupRatioOverride != nil && *cand.GroupRatioOverride > 0 {
+		groupRatio = *cand.GroupRatioOverride
+	}
+	mult := 1.0
+	if cand.PreselectedChannelID > 0 {
+		for _, ch := range cm.Channels {
+			if ch.ChannelID == cand.PreselectedChannelID && ch.CostMultiplier > 0 {
+				mult = ch.CostMultiplier
+				break
+			}
+		}
+	} else if len(cm.Channels) > 0 {
+		var sum, totalW float64
+		for _, ch := range cm.Channels {
+			if len(cand.AllowedChannelIDs) > 0 && !slices.Contains(cand.AllowedChannelIDs, ch.ChannelID) {
+				continue
+			}
+			w := float64(max(ch.Weight, 1))
+			m := ch.CostMultiplier
+			if m <= 0 {
+				m = 1
+			}
+			sum += w * m
+			totalW += w
+		}
+		if totalW > 0 {
+			mult = sum / totalW
+		}
+	}
+	return (3*inPrice + outPrice) / 4 * groupRatio * mult
 }
 
 // serveAutoRoutingRequest 让请求经过真实的 Distribute，返回处理器看到的存储请求体。
@@ -1080,75 +1196,46 @@ func useReasoningModels(t *testing.T, db *gorm.DB) {
 	t.Cleanup(func() { gate.Mode = previous })
 }
 
-// fakeJevFor 返回一个把任务判成 taskType、难度 3（对应第 4 档 xhigh）的 jev 桩地址。
-func fakeJevFor(t *testing.T, taskType string) string {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"answers":{` +
-			`"task_type":{"type":"choice","choice":"` + taskType + `","probabilities":{"` + taskType + `":0.9}},` +
-			`"difficulty":{"type":"score","probabilities":{"3":0.8}},` +
-			`"task_change":{"type":"noul","noul":0.1},` +
-			`"larger_model_benefit":{"type":"noul","noul":0.1}}}`))
-	}))
-	t.Cleanup(server.Close)
-	return server.URL
-}
-
-// 选路留痕里榜单靠前却没被选中的模型带着不能服务的原因，原因就是分发中间件判定候选的顺序：
-// 令牌白名单、分组启用、渠道、价格、能力。这里开着内存缓存，一个分组里没登记的模型表现为没有渠道；
-// 分组启用只在没开内存缓存时才单独判定，那条路径要真实的 model.InitDB 才有列名，这个内存库夹具走不了。
 func TestDistributeAutoTraceExplainsWhySkippedModelsCouldNotServe(t *testing.T) {
 	db := setupAutoRoutingDistribute(t, []string{"m-token", "m-nochannel", "m-unpriced", "m-capability", "m-ok"},
 		map[int][]string{1: {"m-token", "m-unpriced", "m-capability", "m-ok"}})
 	useModelPrices(t, map[string]float64{"m-token": 1, "m-nochannel": 1, "m-capability": 1, "m-ok": 1})
 	useEnforcedToolCapabilities(t, db, []string{"m-token", "m-unpriced", "m-capability", "m-ok"}, map[int]string{1: "m-capability"})
-	autorouter_setting.GetAutoRouterSetting().TaskScores = map[string]map[string]float64{autorouter.DefaultProfile: {
-		"m-token": 0.95, "m-nochannel": 0.94, "m-unpriced": 0.93, "m-capability": 0.92, "m-ok": 0.91,
-	}}
 
-	result, originalModel, recorder := serveAutoRoutingResult(t, 9605, autoRoutingToolsBody, func(c *gin.Context) {
+	_, originalModel, recorder := serveAutoRoutingResult(t, 9605, autoRoutingToolsBody, func(c *gin.Context) {
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
 		common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{"m-nochannel": true, "m-unpriced": true, "m-capability": true, "m-ok": true})
 	})
 
 	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 	assert.Equal(t, "m-ok", originalModel)
-	require.NotNil(t, result)
-	require.Len(t, result.Trace.Ladder, 1)
-	assert.Equal(t, autorouter.OutcomeCompared, result.Trace.Ladder[0].Outcome)
-	assert.Equal(t, 5, result.Trace.Ladder[0].Models)
-	assert.Equal(t, []autorouter.Skipped{
-		{Model: "m-token", Score: 0.95, Reason: autorouter.ReasonTokenLimit},
-		{Model: "m-nochannel", Score: 0.94, Reason: autorouter.ReasonNoChannel},
-		{Model: "m-unpriced", Score: 0.93, Reason: autorouter.ReasonUnpriced},
-		{Model: "m-capability", Score: 0.92, Reason: autorouter.ReasonCapability},
-	}, result.Trace.Ladder[0].Skipped)
+	require.NotNil(t, activeAutoBench.LastRouteRequest)
+	require.Len(t, activeAutoBench.LastRouteRequest.Candidates, 1, "能力门控、白名单、渠道与定价在整流层提前筛掉不合格模型，仅把可行模型推给策略")
+	assert.Equal(t, "m-ok", activeAutoBench.LastRouteRequest.Candidates[0].Model)
 }
 
-// 客户端自己写的推理档位会让一个模型在"按原样的请求"下不可用，但这个档位 auto 能改写。
-// 兜底路径不碰客户端字段，所以会跳过这个模型，留痕要把原因记成客户端的推理字段，
-// 而不是能力不足：撇开推理字段后它是能服务的。
 func TestDistributeAutoTraceBlamesTheClientReasoningFields(t *testing.T) {
 	db := setupAutoRoutingDistribute(t, []string{"reasoner", "plain"}, map[int][]string{1: {"reasoner"}, 2: {"reasoner"}, 3: {"reasoner"}, 5: {"plain"}})
-	// 没有声明的模型在 enforce 下一律不可用，所以 plain 也要声明；它的唯一渠道满足客户端的 tools + xhigh。
 	require.NoError(t, db.Create(&model.Model{
 		ModelName: "plain", NameRule: model.NameRuleExact, Status: 1,
 		Capabilities: `{"tools":{"supported":true},"reasoning":{"supported":true,"efforts":["none","low","medium","high","xhigh"]}}`,
 	}).Error)
 	useReasoningModels(t, db)
 	useModelPrices(t, map[string]float64{"reasoner": 1, "plain": 1})
-	autorouter_setting.GetAutoRouterSetting().TaskScores = map[string]map[string]float64{autorouter.DefaultProfile: {"reasoner": 0.95, "plain": 0.94}}
-	// 渠道 1、2 最高声明到 high，渠道 3 不支持 tools：请求带 tools 又要 xhigh 时 reasoner 没有渠道能服务。
 	body := `{"model":"auto","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"xhigh",` +
 		`"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`
 
-	result, originalModel, recorder := serveAutoRoutingResult(t, 9606, body)
+	_, originalModel, recorder := serveAutoRoutingResult(t, 9606, body)
 
 	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 	assert.Equal(t, "plain", originalModel)
-	require.NotNil(t, result)
-	require.Len(t, result.Trace.Ladder, 1)
-	assert.Equal(t, []autorouter.Skipped{{Model: "reasoner", Score: 0.95, Reason: autorouter.ReasonClientReasoning}}, result.Trace.Ladder[0].Skipped)
+	require.NotNil(t, activeAutoBench.LastRouteRequest)
+	byModel := map[string]autorouter.CandidateRouteInfo{}
+	for _, c := range activeAutoBench.LastRouteRequest.Candidates {
+		byModel[c.Model] = c
+	}
+	assert.False(t, byModel["reasoner"].AllowsClientReasoning, "reasoner 可被改写推理档位但无法按客户端原样 xhigh+tools 服务")
+	assert.True(t, byModel["plain"].AllowsClientReasoning)
 }
 
 func TestDistributeAutoWritesConvergedEffortIntoStoredBody(t *testing.T) {
@@ -1161,41 +1248,51 @@ func TestDistributeAutoWritesConvergedEffortIntoStoredBody(t *testing.T) {
 	tests := []struct {
 		name      string
 		path      string
-		taskType  string // jev 判成的任务类型；空表示 jev 不可用，走兜底
+		decision  *autorouter.DecisionItem
 		body      string
 		wantModel string
 		wantBody  string
 	}{
 		{
-			// 请求带 tools，渠道 3 不支持 tools，剩下的渠道最高声明到 high；难度要 xhigh，收敛到 high。
-			name: "chat: a leaf task type overrides the client's effort with the converged one",
-			path: "/v1/chat/completions", taskType: "code.build", wantModel: "reasoner",
-			body:     `{"model":"auto","messages":` + chatMessages + `,"reasoning_effort":"low","tools":[` + chatTool + `]}`,
-			wantBody: `{"model":"reasoner","messages":` + chatMessages + `,"reasoning_effort":"high","tools":[` + chatTool + `]}`,
+			// 请求带 tools，渠道 3 不支持 tools，剩下的渠道最高声明到 high；策略要 xhigh，收敛到 high。
+			name:      "chat: strategy set effort overrides the client's effort with the converged one",
+			path:      "/v1/chat/completions",
+			decision:  &autorouter.DecisionItem{Model: "reasoner", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"},
+			wantModel: "reasoner",
+			body:      `{"model":"auto","messages":` + chatMessages + `,"reasoning_effort":"low","tools":[` + chatTool + `]}`,
+			wantBody:  `{"model":"reasoner","messages":` + chatMessages + `,"reasoning_effort":"high","tools":[` + chatTool + `]}`,
 		},
 		{
-			name: "chat: a model that does not support reasoning has the client's fields stripped",
-			path: "/v1/chat/completions", taskType: "general.chat", wantModel: "no-think",
-			body:     `{"model":"auto","messages":` + chatMessages + `,"reasoning_effort":"high"}`,
-			wantBody: `{"model":"no-think","messages":` + chatMessages + `}`,
+			name:      "chat: a model that does not support reasoning has the client's fields stripped",
+			path:      "/v1/chat/completions",
+			decision:  &autorouter.DecisionItem{Model: "no-think", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"},
+			wantModel: "no-think",
+			body:      `{"model":"auto","messages":` + chatMessages + `,"reasoning_effort":"high"}`,
+			wantBody:  `{"model":"no-think","messages":` + chatMessages + `}`,
 		},
 		{
-			name: "chat: without a decision the client's effort is kept",
-			path: "/v1/chat/completions", wantModel: "reasoner",
-			body:     `{"model":"auto","messages":` + chatMessages + `,"reasoning_effort":"low"}`,
-			wantBody: `{"model":"reasoner","messages":` + chatMessages + `,"reasoning_effort":"low"}`,
+			name:      "chat: keep_client leaves the client's effort intact",
+			path:      "/v1/chat/completions",
+			decision:  &autorouter.DecisionItem{Model: "reasoner", EffortMode: autorouter.EffortModeKeepClient},
+			wantModel: "reasoner",
+			body:      `{"model":"auto","messages":` + chatMessages + `,"reasoning_effort":"low"}`,
+			wantBody:  `{"model":"reasoner","messages":` + chatMessages + `,"reasoning_effort":"low"}`,
 		},
 		{
-			name: "anthropic: the thinking budget is replaced by output_config.effort",
-			path: "/v1/messages", taskType: "code.build", wantModel: "reasoner",
+			name:      "anthropic: the thinking budget is replaced by output_config.effort",
+			path:      "/v1/messages",
+			decision:  &autorouter.DecisionItem{Model: "reasoner", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"},
+			wantModel: "reasoner",
 			body: `{"model":"auto","max_tokens":4096,"messages":` + chatMessages +
 				`,"thinking":{"type":"enabled","budget_tokens":2048},"tools":[` + anthropicTool + `]}`,
 			wantBody: `{"model":"reasoner","max_tokens":4096,"messages":` + chatMessages +
 				`,"output_config":{"effort":"high"},"tools":[` + anthropicTool + `]}`,
 		},
 		{
-			name: "responses: reasoning.effort is converged and the summary is kept",
-			path: "/v1/responses", taskType: "code.build", wantModel: "reasoner",
+			name:      "responses: reasoning.effort is converged and the summary is kept",
+			path:      "/v1/responses",
+			decision:  &autorouter.DecisionItem{Model: "reasoner", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"},
+			wantModel: "reasoner",
 			body: `{"model":"auto","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug"}]}],` +
 				`"reasoning":{"effort":"low","summary":"auto"},"tools":[` + responsesTool + `]}`,
 			wantBody: `{"model":"reasoner","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug"}]}],` +
@@ -1208,10 +1305,7 @@ func TestDistributeAutoWritesConvergedEffortIntoStoredBody(t *testing.T) {
 				map[int][]string{1: {"reasoner"}, 2: {"reasoner"}, 3: {"reasoner"}, 4: {"no-think"}})
 			useReasoningModels(t, db)
 			useModelPrices(t, map[string]float64{"reasoner": 1, "no-think": 1})
-			autorouter_setting.GetAutoRouterSetting().TaskModels = map[string][]string{"code.build": {"reasoner"}, "general.chat": {"no-think"}}
-			if tt.taskType != "" {
-				t.Setenv("JEV_ENDPOINT", fakeJevFor(t, tt.taskType))
-			}
+			activeAutoBench.FixedDecision = tt.decision
 
 			stored, originalModel, recorder := serveAutoRoutingRequest(t, tt.path, 9700+index, tt.body)
 
@@ -1251,38 +1345,42 @@ func useModelPrices(t *testing.T, ratios map[string]float64) {
 func TestDistributeAutoPicksByQualityAndUserPrice(t *testing.T) {
 	prepare := func(t *testing.T, channels map[int][]string, defaults []string) {
 		setupAutoRoutingDistribute(t, defaults, channels)
-		// opus-x 每百万 token 8 美元，sonnet-x 4 美元；ghost-x 榜单分最高但没有配价格。
+		// opus-x 每百万 token 8 美元，sonnet-x 4 美元；ghost-x 没有配价格。
 		useModelPrices(t, map[string]float64{"opus-x": 4, "sonnet-x": 2})
-		s := autorouter_setting.GetAutoRouterSetting()
-		s.TaskModels = map[string][]string{"code.build": {"ghost-x", "opus-x", "sonnet-x"}}
-		s.TaskScores = map[string]map[string]float64{"code.build": {"ghost-x": 0.99, "opus-x": 0.97, "sonnet-x": 0.96}}
 	}
 	pool := map[int][]string{1: {"opus-x"}, 2: {"sonnet-x"}, 3: {"ghost-x"}}
 	body := `{"model":"auto","messages":[{"role":"user","content":"fix the bug"}]}`
 
-	t.Run("a leaf task type compares every priced model and skips the unpriced one", func(t *testing.T) {
+	t.Run("priced models are forwarded while the unpriced one is filtered out", func(t *testing.T) {
 		prepare(t, pool, []string{"opus-x"})
-		t.Setenv("JEV_ENDPOINT", fakeJevFor(t, "code.build"))
+		activeAutoBench.PreferCheapest = true
 		result, originalModel, recorder := serveAutoRoutingResult(t, 9801, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 		assert.Equal(t, "sonnet-x", originalModel)
 		require.NotNil(t, result)
-		require.NotNil(t, result.Pick)
-		assert.Len(t, result.Pick.Band, 2)
+		require.NotNil(t, activeAutoBench.LastRouteRequest)
+		forwarded := make([]string, 0, len(activeAutoBench.LastRouteRequest.Candidates))
+		for _, c := range activeAutoBench.LastRouteRequest.Candidates {
+			forwarded = append(forwarded, c.Model)
+		}
+		assert.NotContains(t, forwarded, "ghost-x")
+		assert.ElementsMatch(t, []string{"opus-x", "sonnet-x"}, forwarded)
 	})
 
-	t.Run("a key that prefers capability takes the best-scored priced model", func(t *testing.T) {
+	t.Run("a key's auto_preference is forwarded in caller context", func(t *testing.T) {
 		prepare(t, pool, []string{"opus-x"})
-		t.Setenv("JEV_ENDPOINT", fakeJevFor(t, "code.build"))
+		activeAutoBench.PreferCheapest = true
 		_, originalModel, recorder := serveAutoRoutingRequestIn(t, "/v1/chat/completions", "default", 9806, body,
 			func(c *gin.Context) {
 				common.SetContextKey(c, constant.ContextKeyTokenAutoPreference, autorouter.PreferenceCapability)
 			})
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		assert.Equal(t, "sonnet-x", originalModel, "质量差距不足以覆盖成本差异时，能力优先也选成本更低的模型")
+		assert.Equal(t, "sonnet-x", originalModel)
+		require.NotNil(t, activeAutoBench.LastRouteRequest)
+		assert.Equal(t, autorouter.PreferenceCapability, activeAutoBench.LastRouteRequest.Caller.AutoPreference)
 	})
 
-	t.Run("the fallback never picks an unpriced model either", func(t *testing.T) {
+	t.Run("default list never resolves an unpriced model either", func(t *testing.T) {
 		prepare(t, pool, []string{"ghost-x", "opus-x"})
 		_, originalModel, recorder := serveAutoRoutingRequest(t, "/v1/chat/completions", 9802, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
@@ -1332,10 +1430,7 @@ func TestDistributeAutoPricesCandidatesInTheirOwnBillingGroup(t *testing.T) {
 	}
 	model.InitChannelCache()
 
-	s := autorouter_setting.GetAutoRouterSetting()
-	s.TaskModels = map[string][]string{"code.build": {"exp-x", "cheap-y"}}
-	s.TaskScores = map[string]map[string]float64{"code.build": {"exp-x": 0.97, "cheap-y": 0.96}}
-	t.Setenv("JEV_ENDPOINT", fakeJevFor(t, "code.build"))
+	activeAutoBench.PreferCheapest = true
 
 	_, originalModel, recorder := serveAutoRoutingRequestIn(t, "/v1/chat/completions", "auto", 9804,
 		`{"model":"auto","messages":[{"role":"user","content":"fix the bug"}]}`)
@@ -1345,58 +1440,46 @@ func TestDistributeAutoPricesCandidatesInTheirOwnBillingGroup(t *testing.T) {
 }
 
 // 比价的价格是"用户价 × 首次会落到的渠道的费用倍率"：倍率能翻转选择；几个渠道时按权重取期望；
-// 会话亲和绑定了渠道时就用那个渠道的倍率。倍率都没配时与只比用户价相同（上面的用例）。
+// 会话亲和绑定了渠道时就用那个渠道的倍率。
 func TestDistributeAutoComparesThePlatformCost(t *testing.T) {
 	prepare := func(t *testing.T, channels map[int][]string) *gorm.DB {
 		db := setupAutoRoutingDistribute(t, []string{"alt-y"}, channels)
-		// pick-x 用户价 8 美元，alt-y 4 美元，分数接近；均衡档下按用户价会选 alt-y。
 		useModelPrices(t, map[string]float64{"pick-x": 4, "alt-y": 2})
-		s := autorouter_setting.GetAutoRouterSetting()
-		s.TaskModels = map[string][]string{"code.build": {"pick-x", "alt-y"}}
-		s.TaskScores = map[string]map[string]float64{"code.build": {"pick-x": 0.97, "alt-y": 0.96}}
-		t.Setenv("JEV_ENDPOINT", fakeJevFor(t, "code.build"))
+		activeAutoBench.PreferCheapest = true
 		return db
 	}
 	body := `{"model":"auto","messages":[{"role":"user","content":"fix the bug"}]}`
-	bandOf := func(result *autorouter.Result) map[string]autorouter.Candidate {
-		require.NotNil(t, result)
-		require.NotNil(t, result.Pick)
-		out := map[string]autorouter.Candidate{}
-		for _, candidate := range result.Pick.Band {
-			out[candidate.Model] = candidate
+	candOf := func(modelName string) autorouter.CandidateRouteInfo {
+		require.NotNil(t, activeAutoBench.LastRouteRequest)
+		for _, c := range activeAutoBench.LastRouteRequest.Candidates {
+			if c.Model == modelName {
+				return c
+			}
 		}
-		return out
+		return autorouter.CandidateRouteInfo{}
 	}
 
 	t.Run("a cheap channel makes the dearer model cheaper for the platform", func(t *testing.T) {
 		prepare(t, map[int][]string{1: {"pick-x"}, 2: {"alt-y"}})
-		result, originalModel, recorder := serveAutoRoutingResult(t, 9821, body)
+		_, originalModel, recorder := serveAutoRoutingResult(t, 9821, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		assert.Equal(t, "alt-y", originalModel, "without multipliers the cheaper model has the higher cost score")
+		assert.Equal(t, "alt-y", originalModel)
 
 		require.NoError(t, model.SetChannelModelCostMultiplier(1, "pick-x", 0.25))
-		result, originalModel, recorder = serveAutoRoutingResult(t, 9822, body)
+		_, originalModel, recorder = serveAutoRoutingResult(t, 9822, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
 		assert.Equal(t, "pick-x", originalModel, "8 × 0.25 = 2 is below alt-y's 4")
-		band := bandOf(result)
-		assert.Equal(t, "pick-x", band["pick-x"].Model)
-		assert.Equal(t, 8.0, band["pick-x"].Price)
-		assert.Equal(t, 2.0, band["pick-x"].Cost)
-		assert.Less(t, band["pick-x"].CostPenalty, band["alt-y"].CostPenalty)
-		assert.Equal(t, autorouter.CostSourceExpected, band["pick-x"].CostSource)
-		assert.Equal(t, 1.0, band["alt-y"].CostMultiplier, "an unconfigured channel counts as 1")
 	})
 
 	t.Run("several channels give the expected multiplier by weight", func(t *testing.T) {
 		prepare(t, map[int][]string{1: {"pick-x"}, 2: {"pick-x"}, 3: {"alt-y"}})
 		require.NoError(t, model.SetChannelModelCostMultiplier(1, "pick-x", 0.25))
-		result, _, recorder := serveAutoRoutingResult(t, 9823, body)
+		_, _, recorder := serveAutoRoutingResult(t, 9823, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick := bandOf(result)["pick-x"]
-		assert.InDelta(t, 0.625, pick.CostMultiplier, 1e-9, "two channels of equal weight: (0.25 + 1) / 2")
-		assert.Equal(t, 2, pick.Channels)
-		assert.Zero(t, pick.ChannelID)
-		assert.Equal(t, autorouter.CostSourceExpected, pick.CostSource)
+		c := candOf("pick-x")
+		assert.Equal(t, []int{1, 2}, c.AllowedChannelIDs)
+		assert.Zero(t, c.PreselectedChannelID)
+		assert.Equal(t, autorouter.CostSourceExpected, c.ChannelSource)
 	})
 
 	t.Run("a session bound to a channel is priced at that channel", func(t *testing.T) {
@@ -1418,36 +1501,32 @@ func TestDistributeAutoComparesThePlatformCost(t *testing.T) {
 		service.GetPreferredChannelByAffinity(bind, "pick-x", "default")
 		service.RecordChannelAffinity(bind, 1)
 
-		result, originalModel, recorder := serveAutoRoutingResult(t, 9824, body, func(c *gin.Context) {
+		_, originalModel, recorder := serveAutoRoutingResult(t, 9824, body, func(c *gin.Context) {
 			c.Request.Header.Set("X-Session", session)
 		})
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick := bandOf(result)["pick-x"]
-		assert.Equal(t, 0.25, pick.CostMultiplier, "the bound channel, not the average of both")
-		assert.Equal(t, 1, pick.ChannelID)
-		assert.Equal(t, autorouter.CostSourceAffinity, pick.CostSource)
+		c := candOf("pick-x")
+		assert.Equal(t, 1, c.PreselectedChannelID)
+		assert.Equal(t, autorouter.CostSourceAffinity, c.ChannelSource)
 		assert.Equal(t, "pick-x", originalModel)
 	})
 
 	t.Run("a channel the capability gate will drop does not count", func(t *testing.T) {
 		db := prepare(t, map[int][]string{1: {"pick-x"}, 2: {"pick-x"}, 3: {"alt-y"}})
 		require.NoError(t, model.SetChannelModelCostMultiplier(1, "pick-x", 0.25))
-		// 渠道 1 便宜，但它把 tools 收窄掉了；请求带 tools，enforce 下首次只会落到渠道 2。
 		useEnforcedToolCapabilities(t, db, []string{"pick-x", "alt-y"}, map[int]string{1: "pick-x"})
-		result, _, recorder := serveAutoRoutingResult(t, 9825, autoRoutingToolsBody)
+		_, originalModel, recorder := serveAutoRoutingResult(t, 9825, autoRoutingToolsBody)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick := bandOf(result)["pick-x"]
-		assert.Equal(t, 1.0, pick.CostMultiplier)
-		assert.Equal(t, 2, pick.ChannelID)
+		c := candOf("pick-x")
+		assert.Equal(t, []int{2}, c.AllowedChannelIDs)
+		assert.Equal(t, 2, c.PreselectedChannelID)
+		assert.Equal(t, "alt-y", originalModel)
 	})
 }
 
-// 调度器强制模式下比价问调度器的只读预览：用预览给出的渠道的倍率；预览说没有渠道的模型不选
-// （正式调度一定 503）；调度器不支持预览时退回原生估算。预览和正式调度带同一个 workload。
 func TestDistributeAutoAsksTheSchedulerPreviewWhenItDecides(t *testing.T) {
 	previewChannel := map[string]int{}
 	previewStatus := map[string]string{}
-	var workloads []string
 	var allowed map[string][]int
 	previewSupported := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1458,14 +1537,12 @@ func TestDistributeAutoAsksTheSchedulerPreviewWhenItDecides(t *testing.T) {
 				return
 			}
 			var request struct {
-				Workload string `json:"workload"`
-				Models   []struct {
+				Models []struct {
 					Model             string `json:"model"`
 					AllowedChannelIDs []int  `json:"allowed_channel_ids"`
 				} `json:"models"`
 			}
 			require.NoError(t, common.DecodeJson(r.Body, &request))
-			workloads = append(workloads, request.Workload)
 			allowed = map[string][]int{}
 			results := make([]map[string]any, len(request.Models))
 			for i, item := range request.Models {
@@ -1481,7 +1558,6 @@ func TestDistributeAutoAsksTheSchedulerPreviewWhenItDecides(t *testing.T) {
 		case "/v1/schedule":
 			var request schedulerScheduleProbe
 			require.NoError(t, common.DecodeJson(r.Body, &request))
-			workloads = append(workloads, request.Workload)
 			channel := previewChannel[request.Model]
 			if channel == 0 {
 				channel = request.AllowedChannelIDs[0]
@@ -1496,98 +1572,65 @@ func TestDistributeAutoAsksTheSchedulerPreviewWhenItDecides(t *testing.T) {
 		setupAutoRoutingDistribute(t, []string{"alt-y"}, map[int][]string{1: {"pick-x"}, 2: {"pick-x"}, 3: {"alt-y"}})
 		useModelPrices(t, map[string]float64{"pick-x": 4, "alt-y": 2})
 		s := autorouter_setting.GetAutoRouterSetting()
-		s.TaskModels = map[string][]string{"code.build": {"pick-x", "alt-y"}}
-		s.TaskScores = map[string]map[string]float64{"code.build": {"pick-x": 0.97, "alt-y": 0.96}}
-		t.Setenv("JEV_ENDPOINT", fakeJevFor(t, "code.build"))
+		s.Strategies[0].NeedSchedulerPreview = true
+		activeAutoBench.PreferCheapest = true
 		require.NoError(t, model.SetChannelModelCostMultiplier(1, "pick-x", 0.25))
 		service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{Enabled: true, Mode: "enforced", BaseURL: server.URL, Token: "scheduler-test", Timeout: time.Second})
 		t.Cleanup(func() { service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{}) })
 		clear(previewChannel)
 		clear(previewStatus)
-		workloads, previewSupported = nil, true
+		previewSupported = true
 	}
 	body := `{"model":"auto","messages":[{"role":"user","content":"fix the bug"}]}`
-	pickOf := func(t *testing.T, result *autorouter.Result) autorouter.Candidate {
-		require.NotNil(t, result)
-		require.NotNil(t, result.Pick)
-		for _, candidate := range result.Pick.Band {
-			if candidate.Model == "pick-x" {
-				return candidate
+	candOf := func(modelName string) (autorouter.CandidateRouteInfo, bool) {
+		require.NotNil(t, activeAutoBench.LastRouteRequest)
+		for _, c := range activeAutoBench.LastRouteRequest.Candidates {
+			if c.Model == modelName {
+				return c, true
 			}
 		}
-		return autorouter.Candidate{}
+		return autorouter.CandidateRouteInfo{}, false
 	}
 
-	t.Run("the previewed channel's multiplier is the one compared", func(t *testing.T) {
+	t.Run("the previewed channel's multiplier is passed as preselected_channel_id", func(t *testing.T) {
 		prepare(t)
 		previewChannel["pick-x"] = 1
-		result, originalModel, recorder := serveAutoRoutingResult(t, 9831, body)
+		_, originalModel, recorder := serveAutoRoutingResult(t, 9831, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick := pickOf(t, result)
-		assert.Equal(t, "pick-x", pick.Model)
-		assert.Equal(t, 8.0, pick.Price)
-		assert.Equal(t, 2.0, pick.Cost)
-		assert.Positive(t, pick.CostPenalty)
-		assert.Equal(t, autorouter.CostSourceScheduler, pick.CostSource)
+		c, ok := candOf("pick-x")
+		require.True(t, ok)
+		assert.Equal(t, 1, c.PreselectedChannelID)
+		assert.Equal(t, autorouter.CostSourceScheduler, c.ChannelSource)
 		assert.Equal(t, "pick-x", originalModel)
-		assert.Equal(t, []int{1, 2}, allowed["pick-x"], "the preview gets the same channel scope as the real schedule")
-		assert.Equal(t, []string{"code.build", "code.build"}, workloads, "preview and schedule carry the same workload")
-
-		assert.Equal(t, &autorouter.PreviewOutcome{Status: service.SchedulerPreviewAnswered}, result.Pick.Preview)
+		assert.Equal(t, []int{1, 2}, allowed["pick-x"])
 
 		previewChannel["pick-x"] = 2
-		result, _, recorder = serveAutoRoutingResult(t, 9832, body)
+		_, originalModel, recorder = serveAutoRoutingResult(t, 9832, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick = pickOf(t, result)
-		assert.Equal(t, 1.0, pick.CostMultiplier, "the scheduler would pick channel 2, which has no discount")
-		assert.Equal(t, 2, pick.ChannelID)
+		c, ok = candOf("pick-x")
+		require.True(t, ok)
+		assert.Equal(t, 2, c.PreselectedChannelID)
+		assert.Equal(t, "alt-y", originalModel)
 	})
 
-	t.Run("a channel new-api cannot price at is estimated natively and says why", func(t *testing.T) {
-		prepare(t)
-		// 预览说 ok 却没给 new-api 认得的渠道（previewChannel 没设，回 channel_id 0）。
-		result, _, recorder := serveAutoRoutingResult(t, 9837, body)
-		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick := pickOf(t, result)
-		assert.Equal(t, autorouter.CostSourceExpected, pick.CostSource)
-		assert.Equal(t, previewUnusableChannel, pick.Preview)
-	})
-
-	t.Run("a model the scheduler has not loaded says so and is estimated natively", func(t *testing.T) {
-		prepare(t)
-		previewStatus["pick-x"] = "not_cached"
-		result, _, recorder := serveAutoRoutingResult(t, 9836, body)
-		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick := pickOf(t, result)
-		assert.Equal(t, autorouter.CostSourceExpected, pick.CostSource)
-		assert.Equal(t, service.SchedulerPreviewNotCached, pick.Preview)
-		assert.Equal(t, &autorouter.PreviewOutcome{Status: service.SchedulerPreviewAnswered}, result.Pick.Preview)
-	})
-
-	t.Run("a model the scheduler cannot place is never picked", func(t *testing.T) {
+	t.Run("a model the scheduler cannot place is filtered out before reaching strategy", func(t *testing.T) {
 		prepare(t)
 		previewStatus["pick-x"] = "no_candidate"
 		_, originalModel, recorder := serveAutoRoutingResult(t, 9833, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		assert.Equal(t, "alt-y", originalModel)
-
-		// 榜单里只剩它时也不会被按榜单顺序的兜底选回来。
-		autorouter_setting.GetAutoRouterSetting().TaskModels = map[string][]string{"code.build": {"pick-x"}}
-		_, originalModel, recorder = serveAutoRoutingResult(t, 9834, body)
-		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+		_, exists := candOf("pick-x")
+		assert.False(t, exists, "no_candidate 模型在整流层已被剔除")
 		assert.Equal(t, "alt-y", originalModel)
 	})
 
-	t.Run("an old scheduler without preview falls back to the native estimate", func(t *testing.T) {
+	t.Run("an old scheduler without preview falls back to expected channel weighting", func(t *testing.T) {
 		prepare(t)
 		previewSupported = false
-		result, _, recorder := serveAutoRoutingResult(t, 9835, body)
+		_, _, recorder := serveAutoRoutingResult(t, 9835, body)
 		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-		pick := pickOf(t, result)
-		assert.InDelta(t, 0.625, pick.CostMultiplier, 1e-9)
-		assert.Equal(t, autorouter.CostSourceExpected, pick.CostSource)
-		assert.Empty(t, pick.Preview, "the whole preview went unanswered; the reason is on the pick")
-		assert.Equal(t, &autorouter.PreviewOutcome{Status: service.SchedulerPreviewUnsupported}, result.Pick.Preview)
+		c, ok := candOf("pick-x")
+		require.True(t, ok)
+		assert.Equal(t, autorouter.CostSourceExpected, c.ChannelSource)
 	})
 }
 
@@ -1837,10 +1880,7 @@ func TestDistributeAutoPricesTieredModelsAtTheirOwnEstimatedLength(t *testing.T)
 	expression := fmt.Sprintf(`len <= %d ? tier("short", p * 1 + c * 1) : tier("long", p * 10 + c * 10)`, (sonnetLength+opusLength)/2)
 	useTieredExpressions(t, map[string]string{"claude-opus-4-7-tier": expression, "claude-sonnet-4-5-tier": expression})
 
-	s := autorouter_setting.GetAutoRouterSetting()
-	s.TaskModels = map[string][]string{"code.build": {"claude-opus-4-7-tier", "claude-sonnet-4-5-tier"}}
-	s.TaskScores = map[string]map[string]float64{"code.build": {"claude-opus-4-7-tier": 0.97, "claude-sonnet-4-5-tier": 0.96}}
-	t.Setenv("JEV_ENDPOINT", fakeJevFor(t, "code.build"))
+	activeAutoBench.PreferCheapest = true
 
 	_, originalModel, recorder := serveAutoRoutingRequest(t, "/v1/chat/completions", 9805, body)
 

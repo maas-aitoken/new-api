@@ -181,3 +181,42 @@ test.each([
 ])('%s lists exactly the steps it went through', (_name, detail, expected) => {
   expect(routeProcessSteps(detail as RouteLogDetail | null)).toEqual(expected)
 })
+
+test('remote strategy steps render in admin scope and are hidden in self scope', () => {
+  const remoteDetail: RouteLogDetail = {
+    result: {
+      model: 'gpt-5',
+      resolved_model: 'gpt-5-high',
+      strategy_id: 'autorouter-v1',
+      experiment_id: 'exp_1',
+      variant: 'treatment',
+    },
+    trace: {
+      request,
+      judgment: 'remote',
+      ladder: [{ profile: 'code.build', outcome: 'compared', model: 'gpt-5' }],
+    },
+    decisions: [{ model: 'gpt-5', effort_mode: 'set', effort: 'high' }],
+    shadow: {
+      strategy_id: 'algo-b',
+      model: 'claude-sonnet',
+      agreed_with_live: false,
+      latency_ms: 15,
+    },
+    strategy_trace: { debug: true },
+  }
+  expect(routeProcessSteps(remoteDetail, 'all')).toEqual([
+    'request',
+    'strategy',
+    'judgment',
+    'decisions',
+    'result',
+    'shadow',
+    'strategy_trace',
+  ])
+  expect(routeProcessSteps(remoteDetail, 'self')).toEqual([
+    'request',
+    'judgment',
+    'result',
+  ])
+})

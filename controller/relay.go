@@ -492,14 +492,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerInputTokens),
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
-		finishInput := finishInputFor(c, relayInfo, attemptOutcomeErr)
-		outcome := attempt.Finish(c, finishInput)
-		measuredTtft, sentContent := attempt.TTFTMs()
-		judgesModel := attemptJudgesModel(outcome, finishInput.InternalErrCode,
-			common.GetContextKeyBool(c, constant.ContextKeyAutoRouted), sentContent, attempt.Elapsed())
+		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, attemptOutcomeErr))
+		// Failures the client caused say nothing about the model.
+		judgesModel := true
+		switch outcome {
+		case attemptlog.OutcomeClientCancelled, attemptlog.OutcomeInvalidRequest,
+			attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
+			judgesModel = false
+		}
 		if autoModel != "" && judgesModel {
 			ttftMs := int64(-1)
-			if sentContent {
+			if measuredTtft, ok := attempt.TTFTMs(); ok {
 				ttftMs = measuredTtft
 			}
 			autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK, ttftMs)
@@ -675,36 +678,6 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	}
 
 	return in
-}
-
-// clientGiveUpWait is how long a client waits without seeing any content
-// before its cancellation counts against the model. Over 98% of successful
-// attempts have shown content by then: a stream its first content, a
-// non-stream request its whole answer.
-const clientGiveUpWait = 60 * time.Second
-
-// attemptJudgesModel reports whether an attempt's outcome says how the model
-// serves auto requests, which is what the auto router's success rate predicts:
-// a failure counts when another model could have served the same request.
-func attemptJudgesModel(outcome, internalErrCode string, autoRouted, sentContent bool, elapsed time.Duration) bool {
-	switch outcome {
-	case attemptlog.OutcomeInvalidRequest:
-		// A channel without the model rejects every request for it.
-		if internalErrCode == string(types.ErrorCodeModelNotFound) {
-			return true
-		}
-		// auto writes the model and its reasoning into the request, so a model
-		// that rejects one auto request rejects the next. A client that names
-		// the model writes them for that model itself.
-		return autoRouted
-	case attemptlog.OutcomeClientCancelled:
-		// Waiting this long without seeing anything is giving up on the model;
-		// leaving earlier or after content arrived is the client's own choice.
-		return autoRouted && !sentContent && elapsed >= clientGiveUpWait
-	case attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
-		return false
-	}
-	return true
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
