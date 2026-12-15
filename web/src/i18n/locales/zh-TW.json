@@ -8932,6 +8932,7 @@
     "Automatic fallback": "异常自动回退",
     "Basics and strategies": "基础与策略",
     "Bucket traffic share must be between 0.01% and 100%": "单个实验组流量占比须在 0.01% 到 100% 之间",
+    "Built-in strategy": "內建兜底策略",
     "Built-in strategy only": "僅用內建兜底策略",
     "Canary allowlist": "金丝雀定向白名单",
     "Canary and experiments": "灰度与实验",

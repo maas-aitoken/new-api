@@ -105,6 +105,25 @@ test('enabling an A/B experiment converts percentage share into weight_bps and s
   expect(payload.experiment.buckets[0]?.weight_bps).toBe(2550)
 })
 
+test('the active strategy can be handed back to the built-in strategy', async () => {
+  const user = userEvent.setup()
+  renderTraffic()
+
+  await user.click(screen.getByRole('combobox', { name: 'Active strategy' }))
+  await user.click(
+    await screen.findByRole('option', { name: 'Built-in strategy' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+  const call = vi.mocked(api.put).mock.calls[0]
+  if (!call) throw new Error('expected api.put call')
+  const payload = JSON.parse(
+    (call[1] as { key: string; value: string }).value
+  ) as { active_strategy?: string }
+  expect(payload.active_strategy).toBe('builtin')
+})
+
 test('rejects saving when experiment bucket percentages exceed 100%', async () => {
   const user = userEvent.setup()
   renderTraffic({

@@ -43,6 +43,7 @@ import { SettingsSection } from '../components/settings-section'
 import { useSaveAutoRouterOptions } from './hooks'
 import { JsonTransferDialog } from './json-transfer-dialog'
 import {
+  BUILTIN_STRATEGY_ID,
   FALLBACK_DISABLED,
   MAX_SHADOW_STRATEGIES,
   OPTION_PREFIX,
@@ -152,6 +153,14 @@ export function TrafficSection(props: TrafficSectionProps) {
   const strategyOptions = useMemo(
     () => strategies.map((s) => ({ value: s.id, label: s.id })),
     [strategies]
+  )
+
+  const routingTargetOptions = useMemo(
+    () => [
+      { value: BUILTIN_STRATEGY_ID, label: t('Built-in strategy') },
+      ...strategyOptions,
+    ],
+    [strategyOptions, t]
   )
 
   const fallbackOptions = useMemo(
@@ -332,15 +341,18 @@ export function TrafficSection(props: TrafficSectionProps) {
                   </LearnMore>
                 </div>
                 <Select
-                  items={strategyOptions}
+                  items={routingTargetOptions}
                   value={activeStrategy}
                   onValueChange={(val) => setActiveStrategy(val ?? '')}
                 >
-                  <SelectTrigger className='w-full'>
+                  <SelectTrigger
+                    className='w-full'
+                    aria-label={t('Active strategy')}
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {strategyOptions.map((opt) => (
+                    {routingTargetOptions.map((opt) => (
                       <SelectItem key={opt.value} value={opt.value}>
                         {opt.label}
                       </SelectItem>
@@ -485,7 +497,7 @@ export function TrafficSection(props: TrafficSectionProps) {
                           {t('Target strategy')}
                         </Label>
                         <Select
-                          items={strategyOptions}
+                          items={routingTargetOptions}
                           value={rule.strategyId}
                           onValueChange={(val) =>
                             setAllowlist((prev) =>
@@ -501,7 +513,7 @@ export function TrafficSection(props: TrafficSectionProps) {
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            {strategyOptions.map((opt) => (
+                            {routingTargetOptions.map((opt) => (
                               <SelectItem key={opt.value} value={opt.value}>
                                 {opt.label}
                               </SelectItem>
@@ -666,7 +678,10 @@ export function TrafficSection(props: TrafficSectionProps) {
                               {
                                 allocated: bpsToPercent(totalBps),
                                 remaining: remainingPercent,
-                                active: activeStrategy || '-',
+                                active:
+                                  activeStrategy === BUILTIN_STRATEGY_ID
+                                    ? t('Built-in strategy')
+                                    : activeStrategy || '-',
                               }
                             )}
                       </span>
@@ -722,7 +737,7 @@ export function TrafficSection(props: TrafficSectionProps) {
                             {t('Target strategy')}
                           </Label>
                           <Select
-                            items={strategyOptions}
+                            items={routingTargetOptions}
                             value={bucket.strategyId}
                             onValueChange={(val) =>
                               setBuckets((prev) =>
@@ -738,7 +753,7 @@ export function TrafficSection(props: TrafficSectionProps) {
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              {strategyOptions.map((opt) => (
+                              {routingTargetOptions.map((opt) => (
                                 <SelectItem key={opt.value} value={opt.value}>
                                   {opt.label}
                                 </SelectItem>
