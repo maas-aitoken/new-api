@@ -652,11 +652,11 @@ func TestAutoRouteReusesTheRouteOfAnInstruction(t *testing.T) {
 	}
 }
 
-func TestAutoRouteSpanInputIsWhatTheDecisionSaw(t *testing.T) {
+func TestAutoRouteSpanInputIsTheInstruction(t *testing.T) {
 	primary, endpoint := newCountingStrategy(t, coderThenBackup(true))
 	useCountingStrategies(t, autorouter_setting.TrafficPolicy{ActiveStrategy: "primary"}, remoteStrategy("primary", endpoint))
 	candidates := candidatesFrom(func(string) bool { return true }, "coder", "backup")
-	routeSpanInput := func(body string) string {
+	routeSpanInstruction := func(body string) autorouter.InstructionPayload {
 		exporter := tracetest.NewInMemoryExporter()
 		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sdktrace.NewSimpleSpanProcessor(exporter)))
 		t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
@@ -669,26 +669,27 @@ func TestAutoRouteSpanInputIsWhatTheDecisionSaw(t *testing.T) {
 		require.Len(t, spans, 1)
 		require.Equal(t, "newapi.auto_router", spans[0].Name)
 		for _, kv := range spans[0].Attributes {
-			if kv.Key == "langfuse.observation.input" {
-				return kv.Value.AsString()
+			if kv.Key != "langfuse.observation.input" {
+				continue
 			}
+			var input map[string]autorouter.InstructionPayload
+			require.NoError(t, common.UnmarshalJsonStr(kv.Value.AsString(), &input))
+			require.Len(t, input, 1, "the routing span records only the instruction")
+			return input["instruction"]
 		}
 		t.Fatal("the routing span has no input")
-		return ""
+		return autorouter.InstructionPayload{}
 	}
 
-	asked := routeSpanInput(fixTheBug)
-	sent, err := common.Marshal(primary.lastRequest())
-	require.NoError(t, err)
-	assert.JSONEq(t, string(sent), asked, "a route the strategy picked records the request sent to it")
+	asked := routeSpanInstruction(fixTheBug)
+	assert.Equal(t, primary.lastRequest().Instruction, asked, "a route the strategy picked records the instruction sent to it")
+	assert.Equal(t, "fix the bug", asked.Text)
+	assert.NotEmpty(t, asked.SessionID)
 
-	reused := routeSpanInput(fixTheBugToolTurn)
+	reused := routeSpanInstruction(fixTheBugToolTurn)
 	assert.EqualValues(t, 1, primary.calls.Load())
-	var input map[string]autorouter.InstructionPayload
-	require.NoError(t, common.UnmarshalJsonStr(reused, &input))
-	require.Len(t, input, 1, "a reused route records only the instruction it was reused for")
-	assert.Equal(t, "fix the bug", input["instruction"].Text)
-	assert.NotEmpty(t, input["instruction"].SessionID)
+	assert.Equal(t, "fix the bug", reused.Text, "a reused route records the instruction it was reused for")
+	assert.NotEmpty(t, reused.SessionID)
 }
 
 func TestAutoRouteAsksTheStrategyWhenTheRouteCannotBeReused(t *testing.T) {
