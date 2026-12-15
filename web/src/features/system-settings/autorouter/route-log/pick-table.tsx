@@ -35,12 +35,7 @@ import { cn } from '@/lib/utils'
 import { formatScore, previewNoteLabel, previewOutcomeLabel } from './labels'
 import { routePickSchema } from './presentation'
 import { ErrorEntry, ToneBadge } from './route-process-parts'
-import type {
-  RouteAttemptStatus,
-  RouteLogTruncation,
-  RoutePick,
-  RoutePickCandidate,
-} from './types'
+import type { RouteAttemptStatus, RoutePick, RoutePickCandidate } from './types'
 
 const priceFormat = { digitsLarge: 4, digitsSmall: 6, abbreviate: false }
 
@@ -195,7 +190,6 @@ function costSourceLabel(t: TFunction, row: RoutePickCandidate): string {
 /** The compared candidates, described by the algorithm that actually produced the log. */
 export function PickTable(props: {
   pick: RoutePick
-  truncated?: RouteLogTruncation
   /** What became of each model that served an attempt; without it the chosen model is the one that served. */
   outcomes?: ReadonlyMap<string, RouteAttemptStatus>
   onOpenErrorLog?: () => void
@@ -222,9 +216,7 @@ export function PickTable(props: {
   )
   const hasCapacityPremium = band.some((row) => (row.capacity_premium ?? 0) > 0)
   const previewOutcome = previewOutcomeLabel(t, pick.preview)
-  const bandTruncation = props.truncated?.collections?.['result.pick.band']
   const deterministic = typeof pick.cost_scale === 'number'
-  const omittedProbability = bandTruncation?.omitted_probability
   const rows = sortCandidates(band, sort)
   const toggleSort = (metric: SortableMetric) => {
     setSortState((current) => {
@@ -397,137 +389,8 @@ export function PickTable(props: {
   }
   return (
     <div className='space-y-1'>
-      {schema === 'current' && pick.dimensions && (
-        <p className='text-muted-foreground text-xs'>
-          {deterministic
-            ? t(
-                'Quality {{quality}}, cost {{cost}}, capacity {{capacity}} and success {{success}}.',
-                {
-                  quality: formatScore(pick.dimensions.quality),
-                  cost: formatScore(pick.dimensions.cost),
-                  capacity: formatScore(pick.dimensions.capacity),
-                  success: formatScore(pick.dimensions.success),
-                }
-              )
-            : t(
-                'Quality {{quality}}, cost {{cost}}, capacity {{capacity}} and success {{success}}; sampling temperature {{temperature}}.',
-                {
-                  quality: formatScore(pick.dimensions.quality),
-                  cost: formatScore(pick.dimensions.cost),
-                  capacity: formatScore(pick.dimensions.capacity),
-                  success: formatScore(pick.dimensions.success),
-                  temperature: formatScore(pick.dimensions.temperature),
-                }
-              )}
-          {comparesCost
-            ? ` ${t('The cost multiplier never changes what the user is billed.')}`
-            : null}
-        </p>
-      )}
-      {schema === 'current' &&
-        typeof pick.need === 'number' &&
-        Number.isFinite(pick.need) && (
-          <p className='text-muted-foreground text-xs'>
-            {pick.need_from_difficulty
-              ? t(
-                  'Capability need {{need}} from task difficulty sets the capability and cost weights.',
-                  { need: formatScore(pick.need) }
-                )
-              : t(
-                  'No task difficulty was available, so the neutral capability need {{need}} applies.',
-                  { need: formatScore(pick.need) }
-                )}
-          </p>
-        )}
-      {schema === 'current' && deterministic && (
-        <p className='text-muted-foreground text-xs'>
-          {t(
-            'Quality scale {{qualityScale}}. Cost tolerance {{costScale}} per million tokens. Capacity penalty coefficient {{capacityPenalty}}, success penalty coefficient {{successPenalty}}.',
-            {
-              qualityScale: formatScore(pick.quality_scale),
-              costScale: formatPrice(pick.cost_scale),
-              capacityPenalty: formatScore(pick.capacity_penalty),
-              successPenalty: formatScore(pick.success_penalty),
-            }
-          )}
-        </p>
-      )}
-      {schema === 'current' && (
-        <p className='text-muted-foreground text-xs'>
-          {pick.ttft_reference_ms
-            ? t(
-                'TTFT score is the fastest TTFT {{reference}} divided by each model’s own; a model loses (1 - score) times the latency weight {{penalty}}.',
-                {
-                  reference: formatSeconds(pick.ttft_reference_ms, locale),
-                  penalty: formatScore(pick.ttft_penalty),
-                }
-              )
-            : t(
-                'Fewer than two models have enough TTFT samples, so TTFT did not affect this pick.'
-              )}
-        </p>
-      )}
-      {schema === 'current' && (
-        <p className='text-muted-foreground text-xs'>
-          {t(
-            hasRequestShareCapacity
-              ? 'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes.'
-              : 'Capacity is the lowest remaining fraction of configured RPM, TPM and in-flight limits. Scheduler and affinity use their concrete channel; native estimates use first-attempt probabilities. No effective limit or estimate means full capacity; an exhausted pool means none.'
-          )}
-        </p>
-      )}
-      {schema === 'legacy' && (
-        <p className='text-muted-foreground text-xs'>
-          {typeof pick.weight === 'number' && Number.isFinite(pick.weight)
-            ? t(
-                'Candidates within {{weight}} of the best score, ranked by score after the price discount.',
-                { weight: formatScore(pick.weight) }
-              )
-            : t('Picked by quality and price')}
-          {comparesCost
-            ? ` ${t('The discount uses the compared cost: the user price times the cost multiplier of the channel the first attempt lands on. The multiplier never changes what the user is billed.')}`
-            : null}
-        </p>
-      )}
-      {hasCapacityPremium && (
-        <p className='text-muted-foreground text-xs'>
-          {t(
-            'The capacity premium raises the compared cost when the pool is close to its RPM, TPM or in-flight limit, so traffic shifts to models with headroom. Pools without a limit have no premium, and it never changes what the user is billed.'
-          )}
-        </p>
-      )}
       {previewOutcome && (
         <p className='text-muted-foreground text-xs'>{previewOutcome}</p>
-      )}
-      {bandTruncation && (
-        <>
-          <p className='text-muted-foreground text-xs'>
-            {deterministic ||
-            typeof omittedProbability !== 'number' ||
-            !Number.isFinite(omittedProbability)
-              ? t('Showing {{kept}} of {{total}} compared models.', {
-                  kept: bandTruncation.kept,
-                  total: bandTruncation.total,
-                })
-              : t(
-                  'Showing {{kept}} of {{total}} compared models; omitted sampling probability {{probability}}.',
-                  {
-                    kept: bandTruncation.kept,
-                    total: bandTruncation.total,
-                    probability: formatScore(omittedProbability),
-                  }
-                )}
-          </p>
-          <p className='text-muted-foreground text-xs'>
-            {deterministic
-              ? t(
-                  'Retained candidates keep their scores from the full comparison.'
-                )
-              : t(
-                  'Retained candidates keep their scores and probabilities from the full comparison.'
-                )}
-          </p>
-        </>
       )}
       <StaticDataTable
         className={tableStyles.sectionContainer}

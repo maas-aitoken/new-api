@@ -101,8 +101,7 @@ function ProcessStep(props: {
   hasSelection: boolean
   onOpenErrorLog?: () => void
 }) {
-  const { result, trace, attempts, error, truncated, langfuse_trace_url } =
-    props.detail
+  const { result, trace, attempts, error, langfuse_trace_url } = props.detail
   switch (props.id) {
     case 'request':
       return trace?.request ? <RequestStep request={trace.request} /> : null
@@ -149,7 +148,6 @@ function ProcessStep(props: {
           }
           pressure={trace?.continuation ? undefined : trace?.previous_pressure}
           failedModels={trace?.failed_models}
-          truncated={truncated}
           onOpenErrorLog={props.onOpenErrorLog}
         />
       )
@@ -168,7 +166,6 @@ function ProcessStep(props: {
               ? undefined
               : result?.pick
           }
-          truncated={truncated}
         />
       )
     case 'shadow': {
