@@ -266,6 +266,9 @@ func Distribute() func(c *gin.Context) {
 							reason = autorouter.ReasonNoChannel
 						case quoteOf(candidate).Kind == helper.RoutingUnpriced:
 							reason = autorouter.ReasonUnpriced
+						case service.IsNonChatModel(candidate):
+							// 空能力声明标记的 embedding、TTS、图片模型，门控关着也不能选。
+							reason = autorouter.ReasonCapability
 						case capabilityGate != nil && !capabilityGate.AllowsAnyChannel(candidate, channelsOf(candidate), ignoreClientReasoning):
 							reason = autorouter.ReasonCapability
 						}

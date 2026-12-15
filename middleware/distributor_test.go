@@ -1124,6 +1124,27 @@ func TestDistributeAutoOnlyResolvesListedEffortVariants(t *testing.T) {
 	assert.Equal(t, "gpt-5", originalModel)
 }
 
+// 没注册任何外部策略时内置兜底策略选路：能力声明为空（{}）的非对话模型再便宜也不选，
+// 选中的模型锁定它声明的最高推理档位。
+func TestDistributeBuiltinStrategySkipsNonChatModelsAndLocksTheHighestEffort(t *testing.T) {
+	db := setupAutoRoutingDistribute(t, nil, map[int][]string{1: {"embed-cheap", "chat-mid"}})
+	useModelPrices(t, map[string]float64{"embed-cheap": 0.01, "chat-mid": 1})
+	require.NoError(t, db.Create(&[]model.Model{
+		{ModelName: "embed-cheap", NameRule: model.NameRuleExact, Status: 1, Capabilities: `{}`},
+		{ModelName: "chat-mid", NameRule: model.NameRuleExact, Status: 1, Capabilities: `{"reasoning":{"supported":true,"efforts":["low","medium","high"]}}`},
+	}).Error)
+	require.NoError(t, model.InitCapabilityCache())
+	setting := autorouter_setting.GetAutoRouterSetting()
+	setting.Strategies, setting.TrafficPolicy = nil, autorouter_setting.TrafficPolicy{}
+
+	stored, originalModel, recorder := serveAutoRoutingRequest(t, "/v1/chat/completions", 9661,
+		`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`)
+
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "chat-mid", originalModel)
+	assert.JSONEq(t, `{"model":"chat-mid","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"high"}`, stored)
+}
+
 // useEnforcedToolCapabilities 给 models 里每个模型声明"支持 tools"，并把门控切到 enforce。
 // narrowed 里的 (渠道, 模型) 再被渠道收窄成不支持 tools。
 func useEnforcedToolCapabilities(t *testing.T, db *gorm.DB, models []string, narrowed map[int]string) {

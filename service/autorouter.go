@@ -46,13 +46,14 @@ func AutoRouterProtocol(path string) (protocol autorouter.Protocol, ok bool) {
 }
 
 // AutoRouterListed 报告模型池 visible 里是否有 auto 能选的模型。内置兜底策略不额外限定候选模型，
-// 外部策略都选不出时也由它选路，所以池子里只要有任意一个真实模型就可以列出 auto。
+// 外部策略都选不出时也由它选路，所以池子里只要有一个对话模型就可以列出 auto。
 func AutoRouterListed(visible []string) bool {
 	if !autorouter_setting.GetAutoRouterSetting().Enabled || slices.Contains(visible, autorouter.AutoModel) {
 		return false
 	}
 	return slices.ContainsFunc(visible, func(m string) bool {
-		return strings.TrimSpace(m) != ""
+		m = strings.TrimSpace(m)
+		return m != "" && !IsNonChatModel(m)
 	})
 }
 
