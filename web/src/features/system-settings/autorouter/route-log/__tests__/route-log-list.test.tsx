@@ -26,9 +26,11 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
-import { expect, test, vi } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { RouteLogList } from '../route-log-list'
 import type { RouteLogItem } from '../types'
@@ -49,6 +51,10 @@ vi.mock('@tanstack/react-router', async (importOriginal) => ({
     </a>
   ),
 }))
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 function item(id: number, overrides: Partial<RouteLogItem> = {}): RouteLogItem {
   return {
@@ -91,13 +97,14 @@ function listCalls(get: ReturnType<typeof mockApi>) {
     .map(([, config]) => (config as { params: Record<string, unknown> }).params)
 }
 
-function renderList(scope?: 'all' | 'self') {
+function renderList(role: number = ROLE.ADMIN) {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <RouteLogList scope={scope} />
+      <RouteLogList />
     </QueryClientProvider>
   )
 }
@@ -346,10 +353,10 @@ test('a failed request shows the error with a retry', async () => {
   expect(screen.getByText('network down')).toBeVisible()
 })
 
-test('self scope asks the /self endpoint, hides the user filter and opens the process the same way', async () => {
+test('a regular user asks the /self endpoint, has no admin filters and opens the process the same way', async () => {
   const user = userEvent.setup()
   const get = mockApi([item(1)])
-  renderList('self')
+  renderList(ROLE.USER)
 
   expect(await screen.findByText('model-1')).toBeVisible()
   expect(listCalls(get)).toHaveLength(0)
