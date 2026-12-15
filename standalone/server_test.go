@@ -1,8 +1,11 @@
 package standalone
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -236,6 +239,13 @@ func TestRouteCompactionFollowsSessionWithoutCallingJev(t *testing.T) {
 	assert.Equal(t, 0, jevCalls, "上下文压缩请求不应重新调用 JEV 分类器")
 	assert.Equal(t, "coder-lite", resp.Decisions[0].Model)
 	assert.Equal(t, autorouter.SourceInherit, resp.Decisions[0].Reason)
+
+	trace := decodeTrace(t, resp)
+	assert.Equal(t, autorouter.JudgmentCompaction, trace.Judgment)
+	assert.Nil(t, trace.Jev, "没调 jev 就不记 jev")
+	assert.Equal(t, []autorouter.LadderStep{{Profile: "code.build", Outcome: autorouter.OutcomeInherited, Model: "coder-lite"}}, trace.Trace.Ladder)
+	require.NotNil(t, trace.Input.Previous)
+	assert.Equal(t, "last_turn", trace.Input.Previous.From)
 }
 
 func TestRouteUsesCatalogMetrics15mTtftPenalty(t *testing.T) {
@@ -319,4 +329,202 @@ func TestRouteDeclaresOnlyClassifiedRoutesReusable(t *testing.T) {
 	subAgent.Instruction.SessionID = "sess-1"
 	subAgent.SessionContext = &autorouter.SessionContext{LastTurn: &autorouter.LastTurnLedger{Model: "coder-lite", TaskType: "code.build", Classified: true}}
 	assert.False(t, newService(jevURL).Route(context.Background(), subAgent).Reusable)
+}
+
+// decodeTrace 解出响应里的选路留痕。
+func decodeTrace(t *testing.T, resp autorouter.RouteResponse) routeTrace {
+	t.Helper()
+	var trace routeTrace
+	require.NoError(t, jsonx.Unmarshal(resp.Trace, &trace))
+	return trace
+}
+
+func newBufferLogger() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	return slog.New(slog.NewJSONHandler(&buf, nil)), &buf
+}
+
+func TestRouteTraceRecordsTheWholeSelection(t *testing.T) {
+	catalogURL, jevURL := newCatalogAndJev(t)
+	logger, logs := newBufferLogger()
+	svc := NewService(Config{
+		GatewayBaseURL: catalogURL,
+		CatalogToken:   "cat-tok-xyz",
+		JevEndpoint:    jevURL,
+		JevModel:       "jev-mock",
+		Logger:         logger,
+		Ranking: &Ranking{
+			DefaultModels: []string{"coder-pro", "coder-lite"},
+			TaskModels:    map[string][]string{"code.build": {"coder-max", "coder-pro", "coder-lite"}},
+			TaskScores:    map[string]map[string]float64{"code.build": {"coder-max": 0.97, "coder-pro": 0.92, "coder-lite": 0.80}},
+		},
+	})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+	req := newTestRequest()
+	req.RequestID = "req-trace-1"
+	req.SessionContext = &autorouter.SessionContext{LastTurn: &autorouter.LastTurnLedger{Model: "coder-lite", Effort: "low", TaskType: "code.build"}}
+
+	resp := svc.Route(context.Background(), req)
+	trace := decodeTrace(t, resp)
+	build, config := svc.Version()
+	assert.Equal(t, RouteTraceSchema, trace.Schema)
+	assert.Equal(t, "req-trace-1", trace.RequestID)
+	assert.NotEmpty(t, build)
+	assert.Equal(t, build, trace.Build)
+	assert.Len(t, config, 8)
+	assert.Equal(t, config, trace.Config)
+	assert.Equal(t, "catalog-test-v1", trace.CatalogVersion)
+	assert.Equal(t, autorouter.JudgmentLive, trace.Judgment)
+	assert.Equal(t, autorouter.JudgmentLive, trace.Trace.Judgment)
+	assert.Equal(t, autorouter.SourceJev, trace.Source)
+	require.NotNil(t, trace.Jev)
+	assert.Equal(t, "jev-mock", trace.Jev.Model)
+	assert.Empty(t, trace.Jev.Error)
+	require.NotNil(t, trace.Decision)
+	assert.Equal(t, "code.build", trace.Decision.TaskType)
+	require.NotNil(t, trace.Trace.Validity)
+	assert.Equal(t, []string{"code.build", "code"}, trace.Trace.Validity.Profiles)
+	require.Len(t, trace.Trace.Ladder, 1)
+	step := trace.Trace.Ladder[0]
+	assert.Equal(t, autorouter.OutcomeCompared, step.Outcome)
+	assert.Equal(t, "coder-pro", step.Model)
+	assert.Equal(t, []autorouter.Skipped{{Model: "coder-max", Score: 0.97, Reason: autorouter.ReasonNotCandidate}}, step.Skipped,
+		"榜单里不在网关候选中的模型要说明原因")
+	require.NotNil(t, trace.Pick)
+	assert.Equal(t, "coder-pro", trace.Pick.Chosen)
+	assert.Equal(t, 2, trace.Pick.BandTotal)
+	assert.Len(t, trace.Pick.Band, 2)
+	assert.Equal(t, routeTraceOutcome{Profile: "code.build", Model: "coder-pro", Effort: "xhigh", EffortMode: autorouter.EffortModeSet}, trace.Route)
+	assert.Equal(t, inputTrace{
+		TokenID: 301, Preference: autorouter.PreferenceBalanced, GroupRatio: 1, Candidates: 2,
+		Previous: &previousTrace{Route: autorouter.Route{Profile: "code.build", Model: "coder-lite", Effort: "low"}, From: "last_turn", Ignored: true},
+	}, trace.Input, "上一轮没拿到判断、这一轮拿到了，要记下没沿用它")
+	assert.Equal(t, len([]rune(req.Instruction.Text)), trace.Trace.Request.TextRunes)
+	assert.NotContains(t, string(resp.Trace), req.Instruction.Text, "留痕不带指令原文")
+
+	var line map[string]any
+	require.NoError(t, jsonx.Unmarshal(logs.Bytes(), &line), "一个请求只写一行摘要")
+	assert.Equal(t, "route", line["msg"])
+	assert.Equal(t, "req-trace-1", line["request_id"])
+	assert.Equal(t, "coder-pro", line["model"])
+	assert.Equal(t, "code.build", line["task_type"])
+}
+
+func TestRouteTraceFitsTheGatewayLogWithManyCandidates(t *testing.T) {
+	_, jevURL := newCatalogAndJev(t)
+	const total = 120
+	ranked := make([]string, 0, total)
+	scores := make(map[string]float64, total)
+	snap := autorouter.CatalogSnapshot{Version: "catalog-big-v1", Models: map[string]autorouter.CatalogModel{}}
+	candidates := make([]autorouter.CandidateRouteInfo, 0, total)
+	for i := range total {
+		model := fmt.Sprintf("model-%03d", i)
+		ranked = append(ranked, model)
+		scores[model] = 0.95 - float64(i)*0.003
+		snap.Models[model] = autorouter.CatalogModel{
+			Pricing:    autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 0.3 + float64(i%17)/3, OutputPricePerM: 1 + float64(i%11)},
+			Channels:   []autorouter.CatalogChannel{{ChannelID: i + 1, Weight: 1, CostMultiplier: 0.1 + float64(i%7)/9, CapacityScore: 1}},
+			Metrics15m: autorouter.MetricSample{Successes: 30 + int64(i%13), Failures: int64(i % 3), TtftSumMs: int64(900+i*37) * 10, TtftCount: 10},
+		}
+		candidates = append(candidates, autorouter.CandidateRouteInfo{Model: model, AllowsClientReasoning: true, AllowedChannelIDs: []int{i + 1}})
+	}
+	svc := NewService(Config{
+		JevEndpoint: jevURL,
+		TopK:        12,
+		Logger:      slog.New(slog.DiscardHandler),
+		Ranking: &Ranking{
+			DefaultModels: ranked[:3],
+			TaskModels:    map[string][]string{"code.build": ranked},
+			TaskScores:    map[string]map[string]float64{"code.build": scores},
+		},
+	})
+	svc.catalog.Store(&snap)
+	req := newTestRequest()
+	req.Candidates = candidates
+
+	resp := svc.Route(context.Background(), req)
+	trace := decodeTrace(t, resp)
+	require.NotNil(t, trace.Pick)
+	assert.Positive(t, trace.Pick.TtftReferenceMs, "TTFT 参与打分时每行字段最多，记录体积按这种情况测")
+	assert.Equal(t, total, trace.Pick.BandTotal)
+	require.Len(t, trace.Pick.Band, 12, "Top-K 里排在前 10 行之后的成员也要留下")
+	require.Len(t, resp.Decisions, 12)
+	for i, item := range resp.Decisions {
+		assert.Equal(t, item.Model, trace.Pick.Band[i].Model)
+	}
+	assert.LessOrEqual(t, len(resp.Trace), 8*1024, "要给网关 32KB 的选路详情留出余量")
+	assert.NotRegexp(t, `\d\.\d{5,}`, string(resp.Trace), "小数只保留 4 位")
+}
+
+func TestRouteLogsClassifierFailures(t *testing.T) {
+	catalogURL, _ := newCatalogAndJev(t)
+	failingJev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(failingJev.Close)
+	logger, logs := newBufferLogger()
+	svc := NewService(Config{GatewayBaseURL: catalogURL, CatalogToken: "cat-tok-xyz", JevEndpoint: failingJev.URL, Logger: logger})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+	req := newTestRequest()
+	req.RequestID = "req-jev-down"
+
+	trace := decodeTrace(t, svc.Route(context.Background(), req))
+	assert.Equal(t, autorouter.JudgmentLiveFailed, trace.Judgment)
+	require.NotNil(t, trace.Jev)
+	assert.Contains(t, trace.Jev.Error, "jev returned 500")
+	assert.Equal(t, fallbackFirstCandidate, trace.Route.Fallback, "内嵌榜单里没有这两个候选，只能退回第一个候选")
+	require.NotNil(t, trace.Trace.Unroutable)
+	assert.Equal(t, autorouter.ReasonNotCandidate, trace.Trace.Unroutable.Reasons[0].Reason)
+
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Len(t, lines, 2)
+	var warn, summary map[string]any
+	require.NoError(t, jsonx.Unmarshal([]byte(lines[0]), &warn))
+	require.NoError(t, jsonx.Unmarshal([]byte(lines[1]), &summary))
+	assert.Equal(t, "WARN", warn["level"])
+	assert.Equal(t, "jev classify failed", warn["msg"])
+	assert.Equal(t, "req-jev-down", warn["request_id"])
+	assert.Contains(t, warn["error"], "500")
+	assert.Equal(t, autorouter.JudgmentLiveFailed, summary["judgment"])
+	assert.Equal(t, fallbackFirstCandidate, summary["fallback"])
+}
+
+func TestRouteTraceExplainsUnroutableOnlyWhenNoRankingCanServe(t *testing.T) {
+	catalogURL, _ := newCatalogAndJev(t)
+	svc := NewService(Config{
+		GatewayBaseURL: catalogURL,
+		CatalogToken:   "cat-tok-xyz",
+		Logger:         slog.New(slog.DiscardHandler),
+		Ranking: &Ranking{
+			DefaultModels: []string{"ghost"},
+			TaskModels:    map[string][]string{"code.build": {"coder-lite"}},
+			TaskScores:    map[string]map[string]float64{"code.build": {"coder-lite": 0.8}},
+		},
+	})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+
+	trace := decodeTrace(t, svc.Route(context.Background(), newTestRequest()))
+	assert.Equal(t, fallbackFirstCandidate, trace.Route.Fallback, "没有判断时只试默认榜单，里面没有候选")
+	assert.Nil(t, trace.Trace.Unroutable, "coder-lite 在任务榜单里能服务，不能被说成服务不了")
+}
+
+func TestRouteTraceKeepsJevErrorBodiesOut(t *testing.T) {
+	catalogURL, _ := newCatalogAndJev(t)
+	echoingJev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write(append([]byte(`{"error":"invalid state","input":`), body...))
+	}))
+	t.Cleanup(echoingJev.Close)
+	logger, logs := newBufferLogger()
+	svc := NewService(Config{GatewayBaseURL: catalogURL, CatalogToken: "cat-tok-xyz", JevEndpoint: echoingJev.URL, Logger: logger})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+	req := newTestRequest()
+
+	resp := svc.Route(context.Background(), req)
+	trace := decodeTrace(t, resp)
+	require.NotNil(t, trace.Jev)
+	assert.Equal(t, "jev returned 422", trace.Jev.Error)
+	assert.NotContains(t, string(resp.Trace), req.Instruction.Text, "jev 回显的指令不能进留痕")
+	assert.NotContains(t, logs.String(), req.Instruction.Text, "jev 回显的指令不能进日志")
 }

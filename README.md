@@ -42,6 +42,14 @@ go run ./cmd/autorouterd -config ./config.json
 - 拿到判断（jev 回答或分类缓存命中）并选出路由时，响应带 `reusable: true`，网关在同一条指令的后续请求里直接沿用这组 Top-K，不再调用本服务；jev 失败后的兜底路由不声明，下一轮会再来问。
 - 子 Agent（无指令文本、有会话）和上下文压缩沿用 `session_context.last_turn`；`session_memo` 只记上一轮的路由、档位是否由本服务改写、是否拿到过判断。
 
+## 选路留痕
+
+- 每次 `POST /v1/route` 的完整过程写进响应的 `trace`（`schema: autorouterd.trace/v1`）：jev 的判断、有效性、任务变化、各榜单的效用对比和推理强度，结构与网关内置算法相同。网关把它原样存进选路日志 `auto_route_logs.detail.strategy_trace`，选路日志抽屉按内置算法的步骤展示。不含指令原文。
+- 每条记录带 `build`（构建号）、`config`（影响选路的配置的指纹）、`catalog_version` 和 `ranking`（榜单生成时间），迭代时按它们区分版本。
+- 效用对比只留效用最高的 10 行和 Top-K 成员，`pick.band_total` 是完整对比的行数；小数保留 4 位。网关的选路详情超过 32KB 时会先整块丢掉 `strategy_trace`，这样一条记录约 5KB。
+- stdout 每个请求写一行 JSON 摘要（`msg` 为 `route`，按 `request_id` 检索），jev 调用失败另写一行 `WARN`。
+- 构建号经 `-ldflags "-X autorouterd/standalone.Build=$(git rev-parse --short=9 HEAD)"` 写入，镜像构建传 `--build-arg GIT_SHA=$(git rev-parse --short=9 HEAD)`。不传时取 Go 构建时记下的 Git 修订号，取不到时为 `dev`。
+
 ## 离线刷新内置榜单
 
 ```bash

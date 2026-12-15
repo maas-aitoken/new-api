@@ -4,6 +4,8 @@ FROM golang:1.26-alpine AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH
+# 构建号写进每条选路留痕；镜像里没有 .git，要从外面传：--build-arg GIT_SHA=$(git rev-parse --short=9 HEAD)
+ARG GIT_SHA=dev
 
 ENV CGO_ENABLED=0 \
     GOOS=${TARGETOS} \
@@ -19,7 +21,7 @@ COPY autorouter ./autorouter
 COPY standalone ./standalone
 COPY internal ./internal
 
-RUN go build -trimpath -ldflags="-s -w" -o /out/autorouterd ./cmd/autorouterd
+RUN go build -trimpath -ldflags="-s -w -X autorouterd/standalone.Build=${GIT_SHA}" -o /out/autorouterd ./cmd/autorouterd
 
 FROM alpine:3.22
 

@@ -32,7 +32,9 @@ func ValidEffortMode(mode string) bool {
 // 慢变目录信息（单价、渠道倍率、模型能力上限、近 1h 性能指标等）在 GET /api/autorouter/catalog，
 // 此处只保留随单次请求变化的指令、过门控候选集合与会话账本。
 type RouteRequest struct {
-	Version        string               `json:"version"`
+	Version string `json:"version"`
+	// RequestID 与网关 auto_route_logs、relay_attempts 的 request_id 同源，选路留痕靠它和网关对上。
+	RequestID      string               `json:"request_id,omitempty"`
 	Experiment     ExperimentContext    `json:"experiment"`
 	Caller         CallerContext        `json:"caller"`
 	Instruction    InstructionPayload   `json:"instruction"`

@@ -8,15 +8,18 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"autorouterd/autorouter"
 	"autorouterd/internal/jsonx"
@@ -61,6 +64,8 @@ type Config struct {
 	TopK                   int
 
 	HTTPClient *http.Client
+	// Logger 接收每个请求的选路摘要和 jev 失败，默认是写 stdout 的 JSON 日志。
+	Logger *slog.Logger
 }
 
 func (c *Config) normalize() {
@@ -107,6 +112,9 @@ func (c *Config) normalize() {
 	if c.HTTPClient == nil {
 		c.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	}
 }
 
 type cachedDecisionEntry struct {
@@ -126,7 +134,10 @@ type standaloneMemo struct {
 
 // Service 是遵循 V2.1 协议的独立内置选路服务实现。
 type Service struct {
-	cfg           Config
+	cfg Config
+	// build 和 config 是构建号与配置指纹，写进每条选路留痕。
+	build         string
+	config        string
 	catalog       atomic.Pointer[autorouter.CatalogSnapshot]
 	catalogSynced atomic.Bool
 	lastSyncAt    atomic.Int64
@@ -151,8 +162,15 @@ func NewService(cfg Config) *Service {
 	cfg.normalize()
 	return &Service{
 		cfg:           cfg,
+		build:         buildRevision(),
+		config:        configFingerprint(cfg),
 		decisionCache: make(map[string]cachedDecisionEntry),
 	}
+}
+
+// Version 返回构建号和配置指纹，与选路留痕里的 build、config 一致。
+func (s *Service) Version() (build, config string) {
+	return s.build, s.config
 }
 
 // SyncCatalogOnce 从网关拉取最新聚合目录快照并原子更新内存视图。
@@ -309,6 +327,7 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	if len(req.Candidates) == 0 {
 		return autorouter.RouteResponse{}
 	}
+	routeStarted := time.Now()
 	snap := s.catalog.Load()
 	byModel := make(map[string]autorouter.CandidateRouteInfo, len(req.Candidates))
 	for _, c := range req.Candidates {
@@ -336,6 +355,7 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	}
 
 	var previous *autorouter.Route
+	var previousRecord *previousTrace
 	previousClassified := false
 	if req.SessionContext != nil && req.SessionContext.LastTurn != nil && req.SessionContext.LastTurn.Model != "" {
 		lt := req.SessionContext.LastTurn
@@ -345,11 +365,20 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 			Effort:  lt.Effort,
 		}
 		previousClassified = lt.Classified
+		previousRecord = &previousTrace{Route: *previous, Classified: previousClassified, From: "last_turn"}
 	} else if hasMemo {
 		r := memo.Route
 		previous = &r
 		previousClassified = memo.Classified
+		previousRecord = &previousTrace{Route: r, Classified: previousClassified, From: "memo"}
 	}
+
+	trace := autorouter.Trace{Request: autorouter.RequestTrace{
+		Session:       req.Instruction.SessionID != "",
+		TextRunes:     utf8.RuneCountInString(req.Instruction.Text),
+		PreviousRunes: utf8.RuneCountInString(req.Instruction.Previous),
+	}}
+	var jevRecord *jevTrace
 
 	var route autorouter.Route
 	var pick *autorouter.Pick
@@ -375,6 +404,7 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 				effortOverride = hasMemo && memo.EffortOverride
 				source = autorouter.SourceInherit
 				ok = true
+				trace.Ladder = append(trace.Ladder, autorouter.LadderStep{Profile: previous.Profile, Outcome: autorouter.OutcomeInherited, Model: previous.Model})
 			}
 		}
 
@@ -390,11 +420,13 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 				effortOverride = hasMemo && memo.EffortOverride
 				source = autorouter.SourceInherit
 				ok = true
+				trace.Ladder = append(trace.Ladder, autorouter.LadderStep{Profile: previous.Profile, Outcome: autorouter.OutcomeInherited, Model: previous.Model})
 			}
 		}
 
 	case req.Instruction.Text != "":
 		state := autorouter.BuildState(req.Instruction.Text, req.Instruction.Previous, s.cfg.MaxRunes, s.cfg.PreviousMaxRunes)
+		trace.Request.Truncated = state["current_task"] != req.Instruction.Text || state["previous_task"] != req.Instruction.Previous
 		dKey := decisionCacheKey(req.Caller.TokenID, state["current_task"], state["previous_task"])
 		var fromCache bool
 		if cached, hit := s.getCachedDecision(dKey); hit {
@@ -421,25 +453,38 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 			jevResp, err := client.Classify(jevCtx, state)
 			cancel()
 			jevLatencyMs = time.Since(started).Milliseconds()
+			jevRecord = &jevTrace{Model: s.cfg.JevModel}
 			if err != nil {
 				judgment = autorouter.JudgmentLiveFailed
+				jevRecord.Error = jevErrorSummary(err)
+				s.cfg.Logger.Warn("jev classify failed",
+					"request_id", req.RequestID,
+					"latency_ms", jevLatencyMs,
+					"error", jevRecord.Error,
+					"retry_after_s", int(defaultFailureCacheTTL.Seconds()))
 				s.setCachedDecision(dKey, cachedDecisionEntry{failed: true, expiresAt: time.Now().Add(defaultFailureCacheTTL)})
 			} else {
 				judgment = autorouter.JudgmentLive
+				if jevResp.Model != "" {
+					jevRecord.Model = jevResp.Model
+				}
+				jevRecord.ServerMs = jevResp.LatencyMs
 				decided := jevResp.Decision(req.Instruction.Previous != "")
 				decision = &decided
 				s.setCachedDecision(dKey, cachedDecisionEntry{decision: decision, expiresAt: time.Now().Add(s.cfg.DecisionCacheTTL)})
 			}
 		} else {
 			judgment = autorouter.JudgmentLiveFailed
+			jevRecord = &jevTrace{Error: "jev endpoint is not configured"}
 		}
 
 		effPrev := previous
 		if effPrev != nil && !previousClassified && decision.Classified() {
 			effPrev = nil
+			previousRecord.Ignored = true
 		}
 		var inherited bool
-		route, inherited, ok, pick = autorouter.SelectRoute(decision, effPrev, policy, routing, nil)
+		route, inherited, ok, pick = autorouter.SelectRoute(decision, effPrev, policy, routing, &trace)
 		effortOverride = !inherited
 		switch {
 		case !inherited && fromCache:
@@ -456,16 +501,26 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	}
 
 	if !ok {
-		route, _, ok, pick = autorouter.SelectRoute(nil, nil, policy, routing, nil)
+		// 兜底另记一份留痕，只并入它试过的榜单，不覆盖上面对判断的有效性检查。
+		var fallback autorouter.Trace
+		route, _, ok, pick = autorouter.SelectRoute(nil, nil, policy, routing, &fallback)
+		trace.Ladder = append(trace.Ladder, fallback.Ladder...)
 		effortOverride = false
 		source = autorouter.SourceDefault
 	}
+	fallbackKind := ""
 	if !ok {
 		// 榜单中的模型全不在该令牌候选池里时，退回网关给的第一个可行候选模型。
 		first := req.Candidates[0]
 		route = autorouter.Route{Model: first.Model, Effort: s.cfg.DefaultEffort}
 		effortOverride = false
 		source = autorouter.SourceDefault
+		fallbackKind = fallbackFirstCandidate
+		// ExplainUnroutable 假定没有一个榜单模型能服务。有任务榜单里的模型能服务、只是没判断时
+		// 轮不到它，默认榜单那一步的跳过列表已经说明原因。
+		if !policy.AnyModelAvailable(available) {
+			trace.Unroutable = policy.ExplainUnroutable(routing.Why)
+		}
 	}
 
 	effortMode := autorouter.EffortModeKeepClient
@@ -557,13 +612,43 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		memoBytes = nil
 	}
 
-	traceBytes, _ := jsonx.Marshal(map[string]any{
-		"engine":          "standalone_autorouterd",
-		"catalog_version": catalogVersionOf(snap),
-		"judgment":        judgment,
-		"source":          source,
-		"jev_latency_ms":  jevLatencyMs,
-	})
+	trace.Judgment = judgment
+	record := routeTrace{
+		Schema:         RouteTraceSchema,
+		Engine:         traceEngine,
+		RequestID:      req.RequestID,
+		Build:          s.build,
+		Config:         s.config,
+		CatalogVersion: catalogVersionOf(snap),
+		Ranking:        s.cfg.Ranking.Sources["generated_at"],
+		Judgment:       judgment,
+		Source:         source,
+		JevLatencyMs:   jevLatencyMs,
+		Jev:            jevRecord,
+		Input: inputTrace{
+			TokenID:    req.Caller.TokenID,
+			Preference: policy.Preference,
+			GroupRatio: req.Caller.EffectiveGroupRatio,
+			Candidates: len(req.Candidates),
+			Previous:   previousRecord,
+		},
+		Decision: decision,
+		Trace:    trace,
+		Pick:     compactPick(pick, decisions),
+		Route: routeTraceOutcome{
+			Profile:    route.Profile,
+			Model:      route.Model,
+			Effort:     effortVal,
+			EffortMode: effortMode,
+			Fallback:   fallbackKind,
+		},
+		ElapsedMs: time.Since(routeStarted).Milliseconds(),
+	}
+	traceBytes, err := encodeTrace(record)
+	if err != nil {
+		traceBytes = nil
+	}
+	logRoute(s.cfg.Logger, record)
 
 	return autorouter.RouteResponse{
 		Decisions:   decisions,
@@ -701,10 +786,19 @@ func (s *Service) buildRoutingCandidates(
 		return out
 	}
 
+	// 网关只下发过了白名单、分组、定价与能力门控的候选，榜单里不在其中的模型没有更细的原因可说。
+	why := func(name string) string {
+		if autorouter.ModelAvailable(name, overridable) {
+			return ""
+		}
+		return autorouter.ReasonNotCandidate
+	}
+
 	return autorouter.Candidates{
 		Available:   available,
 		Overridable: overridable,
 		Price:       quoteBase,
+		Why:         why,
 		Costs:       costsFn,
 		Metrics:     metricsFn,
 	}

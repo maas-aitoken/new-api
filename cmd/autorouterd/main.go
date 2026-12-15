@@ -44,7 +44,8 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	fmt.Fprintf(os.Stdout, "autorouterd listening on %s (gateway=%s)\n", cfg.ListenAddr, cfg.GatewayBaseURL)
+	build, config := svc.Version()
+	fmt.Fprintf(os.Stdout, "autorouterd listening on %s (gateway=%s, build=%s, config=%s)\n", cfg.ListenAddr, cfg.GatewayBaseURL, build, config)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "autorouterd server error: %v\n", err)
 		os.Exit(1)

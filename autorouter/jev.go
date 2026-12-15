@@ -262,6 +262,17 @@ func (r *JevResponse) Decision(hasPrevious bool) Decision {
 	return decision
 }
 
+// StatusError is a non-200 answer from jev. Body is the start of the response,
+// which may echo the request, so it stays out of anything that is persisted.
+type StatusError struct {
+	Code int
+	Body []byte
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("jev returned %d: %.512s", e.Code, e.Body)
+}
+
 func (c *JevClient) Classify(ctx context.Context, state map[string]string) (*JevResponse, error) {
 	if c.Endpoint == "" {
 		return nil, errors.New("jev endpoint is not configured")
@@ -296,7 +307,7 @@ func (c *JevClient) Classify(ctx context.Context, state map[string]string) (*Jev
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("jev returned %d: %.512s", resp.StatusCode, respBody)
+		return nil, &StatusError{Code: resp.StatusCode, Body: respBody}
 	}
 	var result JevResponse
 	if err := jsonx.Unmarshal(respBody, &result); err != nil {
