@@ -1,6 +1,6 @@
-# 智能路由（Auto）外部算法策略对接规范（Protocol v2.1）
+# 智能路由（Auto）外部算法策略对接规范（Protocol v2.2）
 
-本文档面向接入网关 `model: "auto"` 可插拔选路中间件的算法团队。网关已剥离所有内置算法逻辑，统一通过 **「慢变目录拉取（Pull）+ 逐请求实时决策（Push）」** 的无状态 HTTP 契约与各算法策略服务交互，并内置定向白名单、一致性哈希 A/B 实验、Shadow 旁路暗跑、超时/非法自动兜底（Fallback）及会话级 KV-Cache 账本。
+本文档面向接入网关 `model: "auto"` 可插拔选路中间件的算法团队。网关已剥离所有内置算法逻辑，统一通过 **「慢变目录拉取（Pull）+ 逐请求实时决策（Push）」** 的无状态 HTTP 契约与各算法策略服务交互，并内置定向白名单、一致性哈希 A/B 实验、Shadow 旁路暗跑、超时/非法自动兜底（Fallback）、会话账本与同轮复用。
 
 ---
 
@@ -11,11 +11,11 @@
                         │               网关中间件                 │
  客户端请求 ───────────► │ 1. 候选整流（白名单/门控/定价/调度预览） │
  (OpenAI / Responses    │ 2. 流量分桶（白名单 → AB哈希 → 主策略）  │
-  / Anthropic)          │ 3. 会话账本与前缀哈希（KV-Cache 信号）   │
+  / Anthropic)          │ 3. 同轮复用与会话账本                    │
                         └──────┬───────────────────────────▲──────┘
                                │ POST /v1/route (Push)     │
-                               │ 逐请求可行候选 + 实时信号   │ Top-K (Model, Effort)
-                               ▼                           │ + SessionMemo + Trace
+                               │ 只在真正选路时调用          │ Top-K (Model, Effort)
+                               ▼                           │ + Reusable + SessionMemo + Trace
                         ┌──────┴───────────────────────────┴──────┐
                         │        算法策略服务（无状态 HTTP）        │
                         │   后台定时 GET /api/autorouter/catalog   │
@@ -23,10 +23,11 @@
 ```
 
 - **网关负责硬约束与工程兜底（算法无需重复实现）**：
-  1. **硬过滤**：自动剔除不在 API Key 白名单、当前分组无启用渠道、未配置有效价格、不满足请求模态/工具硬约束（Capability Gate）、或本请求内已尝试失败的模型。**推给算法的 `candidates[]` 100% 是当下可合法调度的模型。**
+  1. **硬过滤**：自动剔除不在 API Key 白名单、当前分组无启用渠道、未配置有效价格、不满足请求模态/工具硬约束（Capability Gate）、本请求内已尝试失败、或同一会话 10 分钟内刚失败过的模型。**推给算法的 `candidates[]` 100% 是当下可合法调度的模型。**
   2. **多协议改写**：客户端可能是 `/v1/chat/completions`、`/v1/responses` 或 `/v1/messages`，算法只需返回统一的 `(model, effort_mode, effort)`，网关负责把模型名与推理参数改写进对应协议或映射到后缀变体渠道。
   3. **0ms 换模重试**：算法首轮返回有序 Top-K `decisions[]` 后，若首选模型上游返回 429 / 5xx / 非本地 400 拒答，网关默认直接在内存顺延第 2、3 个候选，无需再次发起请求（也可按策略开启重试重算）。
   4. **高可用兜底**：算法服务超时、HTTP 非 200、主动弃权（`abstain`）或返回越权模型时，网关自动切至回退策略，不会因实验策略抖动中断线上流量。
+  5. **同轮复用**：策略在响应里声明 `reusable: true` 后，同一条人类指令的后续请求（Agent 循环里的工具轮）由网关直接沿用这次的路由；子 Agent 与上下文压缩沿用会话最近的路由。这些请求都不再调用策略，见第 6 节。
 
 ---
 
@@ -41,15 +42,14 @@
 | `timeout_ms` | `1500` | 单次 `POST /v1/route` 超时上限（范围 `50 ~ 30000` ms；Shadow 旁路模式下封顶 `2500` ms） |
 | 调用密钥 | 空 | 网关请求策略时携带 `Authorization: Bearer <key>`（支持在后台只写配置或绑定网关环境变量 `api_key_env`） |
 | `candidate_models` | 空（不限） | 策略关注的候选基础模型池。留空时网关将该请求分组下所有可用模型筛过后推给策略；填写后仅在该子集内筛选 |
-| `messages_mode` | `"none"` | 消息正文透传模式：<br>• `"none"`：不传 `messages`，仅传脱敏人类指令 `instruction` 与 `turn_signals`（体积最小，延迟最低）<br>• `"window"`：按 `head_messages` + `tail_messages`（各 `0 ~ 200`，至少一项 `>= 1`）截取首尾消息，中间插入 `omitted` 占位<br>• `"full_sanitized"`：透传完整对话结构（内联 base64 图片/音频/文件已替换为轻量 `media_ref`） |
 | `need_scheduler_preview` | `false` | 开启后网关在调策略前先向调度器发起只读预览（前 64 个候选），提前剔除调度器无容量的模型并填准 `preselected_channel_id` |
-| `reroute_on_retry` | `false` | `false` 时上游报错按首轮 `decisions[]` 内存 0ms 顺延；`true` 时每次换模重试带 `retry_state` 重新请求策略 |
+| `reroute_on_retry` | `false` | `false` 时上游报错按首轮 `decisions[]` 内存 0ms 顺延；`true` 时每次换模重试都重新请求策略，已失败的模型不在 `candidates` 里 |
 
 ---
 
 ## 3. 接口一：拉取慢变目录 `GET /api/autorouter/catalog`
 
-模型单价、分组倍率、渠道费用倍率、上下文窗口上限、近 1 小时性能统计与 5 分钟成败计数**不会塞入每次请求体**，由算法服务后台定时拉取并缓存在本地内存（建议间隔 **10 ~ 30 秒**）。
+模型单价、分组倍率、渠道费用倍率、上下文窗口上限、近 1 小时性能统计与 15 分钟成败计数**不会塞入每次请求体**，由算法服务后台定时拉取并缓存在本地内存（建议间隔 **10 ~ 30 秒**）。
 
 ### 3.1 请求方式与鉴权
 
@@ -60,7 +60,7 @@
   ```
   > `<CATALOG_API_KEY>` 由平台管理员在「基础与策略 → Catalog 只读令牌」生成并提供，仅具备该只读脱敏目录的访问权限，绝不包含任何上游密钥或源站地址。
 - **Response Header**：
-  - `ETag: "<version>"`：`version` 为静态结构（分组倍率、模型价格、渠道拓扑与倍率、能力声明）的 SHA-256 摘要，**不包含**每秒波动的 `metrics_5m` 与实时容量分。若算法依赖实时容量与 5 分钟成功率，请每次轮询直接刷新内存快照，不要仅靠 `version` 跳过更新。
+  - `ETag: "<version>"`：`version` 为静态结构（分组倍率、模型价格、渠道拓扑与倍率、能力声明）的 SHA-256 摘要，**不包含**每秒波动的 `metrics_15m` 与实时容量分。若算法依赖实时容量与 15 分钟成功率，请每次轮询直接刷新内存快照，不要仅靠 `version` 跳过更新。
 
 ### 3.2 响应结构与示例
 
@@ -120,13 +120,13 @@
         "avg_tps": 74.2,
         "success_rate": 0.994
       },
-      "metrics_5m": {
+      "metrics_15m": {
         "successes": 412,
         "failures": 3
       }
     },
     "deepseek-v3": {
-      "tokenizer_family": "deepseek_v3",
+      "tokenizer_family": "unknown",
       "pricing": {
         "kind": "per_token",
         "input_price_per_mtok": 0.27,
@@ -144,7 +144,7 @@
           "capacity_score": 1.0
         }
       ],
-      "metrics_5m": {
+      "metrics_15m": {
         "successes": 180,
         "failures": 0
       }
@@ -166,14 +166,12 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 3. **乘渠道成本倍率（`cost_multiplier`）与评估容量分（`capacity_score`）**：
    - 若 `candidates[i].preselected_channel_id > 0`（会话亲和已锁渠道、唯一可用渠道、或开启了调度器预览）：直接在 `model.channels` 中找到该 `channel_id`，取其 `cost_multiplier`（`<= 0` 按 `1.0`）与 `capacity_score`。
    - 若 `preselected_channel_id == 0`（多渠道动态分发）：在 `model.channels` 中筛出属于 `candidates[i].allowed_channel_ids` 的渠道，只保留最高 `priority` 那一层的渠道，按 `max(weight, 1)` 做加权平均，得到期望 `cost_multiplier` 与期望 `capacity_score`。
-4. **多轮 KV-Cache 切换成本修正（可选高阶信号）**：
-   - 若 `candidates[i].hot_cache_reachable == true` 且 `turn_signals.matched_prefix_bytes > 0`，说明继续选该模型时路由拓扑仍会落在上一轮同一渠道且 System/Tools 前缀未破坏。算法可结合 `session_context.last_turn.elapsed_ms`（距上一轮间隔）与 `cached_tokens` 自行评估缓存存活概率：将可复用前缀部分按 `cache_read_price_per_mtok` 折算，剩余新增输入按 `input_price_per_mtok` 估价；若切换到其他模型，则全量输入需按新模型全价（或 `cache_write`）冷启动计费。
 
 ---
 
-## 4. 接口二：逐请求选路 `POST /v1/route`（Protocol v2.1）
+## 4. 接口二：逐请求选路 `POST /v1/route`（Protocol v2.2）
 
-算法服务需暴露该无状态端点供网关实时调用。建议同时提供 `GET /healthz` 供容器探针检查。
+算法服务需暴露该无状态端点供网关实时调用。建议同时提供 `GET /healthz` 供容器探针检查。网关只在真正需要选路时调用它：同一条人类指令的后续请求、子 Agent 与上下文压缩若能沿用同轮路由，就不会到达策略（见第 6 节）。
 
 ### 4.1 HTTP 传输约定
 
@@ -189,85 +187,36 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 
 ```json
 {
-  "version": "v2.1",
-  "request_id": "202612021510301234567890abcdef",
+  "version": "v2.2",
   "experiment": {
-    "run_mode": "live",
-    "strategy_id": "team-b-router-v1",
-    "experiment_id": "exp_2026_12_ab",
-    "variant": "treatment_b",
     "timeout_budget_ms": 1500
   },
   "caller": {
-    "protocol": "anthropic",
-    "user_id": 1042,
     "token_id": 308,
-    "using_group": "default",
     "effective_group_ratio": 1.0,
-    "auto_preference": "balanced",
-    "channel_routing_mode": "balanced",
-    "is_stream": true,
-    "client_max_output_tokens": 16384
+    "auto_preference": "balanced"
   },
   "instruction": {
     "text": "定位 service/auto_middleware.go 在客户端断连时返回 503 而非 499 的原因并修复",
     "previous": "先看下目前选路中间件的超时逻辑",
     "session_id": "sess_91a8c2f0",
-    "session_key_source": "client_metadata",
-    "human_turns": 2,
-    "is_agent": true,
     "is_compaction": false
   },
   "turn_signals": {
-    "is_tool_result_turn": true,
-    "has_signed_thinking_blocks": true,
-    "client_cache_control": true,
-    "system_unchanged": true,
-    "tools_unchanged": true,
-    "matched_prefix_bytes": 48210,
-    "total_prompt_bytes": 51940,
     "estimated_input_tokens_by_family": {
+      "openai": 13910,
       "claude": 14820,
-      "deepseek_v3": 13650,
-      "gpt4o": 13910,
-      "qwen": 13790,
+      "claude4.7": 15100,
+      "gemini": 13650,
       "unknown": 14200
     }
   },
-  "needs": {
-    "input_modalities": ["text"],
-    "has_tools": true,
-    "tools_count": 12,
-    "tool_choice_mode": "auto"
-  },
   "session_context": {
-    "turn_count": 4,
-    "same_instruction_step": 2,
-    "consecutive_turns_on_model": 3,
-    "model_switch_count": 0,
-    "cumulative_cost_usd": 0.1428,
     "last_turn": {
-      "request_id": "202612021510229876543210fedcba",
-      "completed_at_ms": 1764688224110,
-      "elapsed_ms": 5890,
       "model": "claude-sonnet-4-5",
-      "resolved_model": "claude-sonnet-4-5",
       "effort": "high",
-      "effort_mode": "set",
-      "channel_id": 12,
       "task_type": "code.build",
-      "classified": true,
-      "input_tokens": 13900,
-      "cached_tokens": 12400,
-      "cache_creation_tokens": 1500,
-      "output_tokens": 480,
-      "reasoning_tokens": 210,
-      "actual_cost_usd": 0.0189,
-      "ttft_ms": 590,
-      "total_latency_ms": 4120,
-      "tps": 82.5,
-      "finish_reason": "tool_calls",
-      "retry_count": 0
+      "classified": true
     },
     "strategy_memo": {
       "classified_intent": "code.build",
@@ -277,21 +226,17 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
   "candidates": [
     {
       "model": "claude-sonnet-4-5",
-      "allowed_efforts": ["low", "medium", "high"],
       "allows_client_reasoning": true,
       "allowed_channel_ids": [12, 19],
       "preselected_channel_id": 12,
-      "affinity_channel_id": 12,
-      "channel_source": "affinity",
-      "hot_cache_reachable": true
+      "channel_source": "affinity"
     },
     {
       "model": "deepseek-v3",
       "allows_client_reasoning": true,
       "allowed_channel_ids": [5],
       "preselected_channel_id": 5,
-      "channel_source": "expected",
-      "hot_cache_reachable": false
+      "channel_source": "expected"
     }
   ]
 }
@@ -299,81 +244,36 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 
 ### 4.3 请求字段详解
 
-#### （1）`experiment`：分流上下文与超时预算
-- `run_mode`：`"live"`（正式流量）或 `"shadow"`（旁路影子对比）。Shadow 请求与正式请求完全同构，但其返回结果不会修改线上路由、也不会写入正式会话账本。
-- `strategy_id` / `experiment_id` / `variant`：当前命中的策略 ID、A/B 实验 ID 及实验桶名称。
+#### （1）`experiment`：超时预算
 - `timeout_budget_ms`：网关给本次调用分配的硬超时毫秒数。**若算法内部还会调用小模型分类器，务必将内部子请求超时控制在 `timeout_budget_ms - 100ms` 以内**，宁可用本地兜底返回，也不要把整单拖入网关超时。
 
-#### （2）`caller`：调用方偏好与协议约束
-- `protocol`：入站协议，取值 `"chat"`（OpenAI Chat Completions）、`"responses"`（OpenAI Responses API）、`"anthropic"`（Claude `/v1/messages`）。
+#### （2）`caller`：调用方令牌、分组倍率与偏好
+- `token_id`：调用方 API Key 的 ID，可用作策略内部缓存（如分类结果缓存）的隔离键。
+- `effective_group_ratio`：当前计费分组倍率；若某模型走 `auto` 跨分组且命中其他倍率分组，会在对应 `candidates[i].group_ratio_override` 单独给出。
 - `auto_preference`：本次生效的用户成本/能力偏好，仅三个枚举值：
   - `"capability"`：能力优先（重模型质量，弱化价格敏感度）
   - `"balanced"`：均衡（默认；推荐按任务难度动态权衡质量与价格）
   - `"cost"`：成本优先（在能完成任务的前提下优先低价模型）
-- `channel_routing_mode`：令牌上的下游渠道倾向（`""`/`"balanced"`/`"price"`/`"throughput"`/`"latency"`/`"quality"`），仅供参考。
-- `effective_group_ratio`：当前计费分组倍率；若某模型走 `auto` 跨分组且命中其他倍率分组，会在对应 `candidates[i].group_ratio_override` 单独给出。
 
 #### （3）`instruction`：脱敏人类指令与会话串联
-- `text`：剥离客户端注入系统包裹（如 `<system-reminder>`、IDE 环境提示块等）后的**最新一条人类指令纯文本**。注意：纯工具结果回传轮（`turn_signals.is_tool_result_turn == true`）中，`text` 仍保持本轮用户最初下达的那条人类指令。
+- `text`：剥离客户端注入系统包裹（如 `<system-reminder>`、IDE 环境提示块等）后的**最新一条人类指令纯文本**。工具结果回传轮中，`text` 仍是本轮用户最初下达的那条人类指令。
 - `previous`：上一条人类指令文本（首轮为空）。
-- `session_id` & `session_key_source`：网关提取的会话标识及来源（`client_metadata` / `prompt_cache_key` / `affinity_header` / `prefix_chain` / `instruction_chain`）。
-- `is_agent`：是否识别为多工具 Agent 循环流量（如 Claude Code / Codex / Cursor 等）。
+- `session_id`：网关提取的会话标识，依次取请求体 `session_id` / `prompt_cache_key`、会话亲和规则命中值、`X-Session-Id` / `X-Conversation-Id` 头、提示词首块哈希。`text` 为空而 `session_id` 不为空时，通常是加密下发任务的子 Agent，建议沿用 `session_context.last_turn`。
 - `is_compaction`：是否为客户端上下文压缩（Context Compaction）请求；压缩请求用于总结当前会话上下文，建议直接沿用 `session_context.last_turn.model` 避免中途切模。
 
-#### （4）`turn_signals`：步态与跨轮前缀重合度
-- `is_tool_result_turn`：最后一条消息是否为纯 `tool_result` / `role: "tool"` 回传（即处于同一用户指令下的工具执行中间步）。
-- `has_signed_thinking_blocks`：历史消息中是否包含带加密签名的 `thinking` / `redacted_thinking` 块（Anthropic 协议常见；网关转换层虽有兼容处理，但保留在同家族模型通常更稳妥）。
-- `system_unchanged` / `tools_unchanged`：相对本会话上一轮，System Prompt 与 Tools 定义是否完全未变（首轮无历史时为 `null`/省略）。
-- `matched_prefix_bytes` / `total_prompt_bytes`：分块哈希算出的与上一轮精确匹配的请求前缀字节数及当前总字节数。
-- `estimated_input_tokens_by_family`：网关按五类分词器家族（`claude`、`gpt4o`、`deepseek_v3`、`qwen`、`unknown`）预估的本次输入 token 数。
+#### （4）`turn_signals`：本轮特征
+- `estimated_input_tokens_by_family`：网关按分词器家族（`openai`、`claude`、`claude4.7`、`gemini`、`unknown`）预估的本次输入 token 数，与 Catalog 里的 `tokenizer_family` 对应，用于选阶梯价档位。
 
-#### （5）`session_context`：策略隔离的多轮会话账本
-- 按 `(strategy_id, token_id, session_id)` 严格隔离（Redis / 内存双层缓存，TTL 2 小时），A/B 不同策略的记忆互不污染；首轮无历史时省略该字段。
-- `turn_count`：当前是本会话第几轮（从 2 开始，因第 1 轮尚无历史）。
-- `same_instruction_step`：同一条人类指令下的连续 Agent 步数（如连续调工具第 1、2、3 步）。
-- `consecutive_turns_on_model` / `model_switch_count` / `cumulative_cost_usd`：在上一模型上的连续轮数、本会话累计换模次数与累计真实美元花费。
-- `last_turn`：上一轮结算账本（含真实 `input_tokens`、`cached_tokens`、`cache_creation_tokens`、`output_tokens`、`reasoning_tokens`、`actual_cost_usd`、`ttft_ms`、`total_latency_ms`、`tps`、`finish_reason`、`channel_id`、`elapsed_ms` 距今毫秒数）。
-  > **并发时序说明**：Agent 客户端收到流式末尾 chunk 后可能立即发出下一跳，此时网关先写入了上一轮的**乐观账本**（`model`、`effort`、`channel_id`、`strategy_memo` 立即可读），随后在异步计费完成瞬间按同一 `request_id` 原地补齐 token 与美元花费。因此极紧密连发时 `last_turn.input_tokens` 可能短暂为 `0`，属正常现象。
-- `strategy_memo`：上一轮算法在 `RouteResponse.session_memo` 中交由网关代存的任意 JSON 原样回传（上限 **2048 字节**），可用于实现无状态服务的同轮钉住、分类缓存或 Bandit 状态传递。
+#### （5）`session_context`：策略隔离的会话账本
+- 按 `(strategy_id, token_id, session_id)` 严格隔离（Redis / 内存，TTL 2 小时），A/B 不同策略的记忆互不污染；首轮无历史时省略该字段。
+- `last_turn`：本会话上一轮实际落地的路由：`model`（基础模型名）、`effort`（实际写入的推理档位，保留客户端参数时为空）、`task_type`、`classified`（上一轮是否拿到了任务分类）。选路后网关立即写入，换模重试成功后改写为实际回答的模型。
+- `strategy_memo`：上一轮算法在 `RouteResponse.session_memo` 中交由网关代存的任意 JSON 原样回传（上限 **2048 字节**）。
 
-#### （6）`messages`：可选脱敏消息列表（取决于 `messages_mode`）
-仅当网关侧该策略配置为 `"window"` 或 `"full_sanitized"` 时出现：
-- 每项为 `{"role": "system|developer|user|assistant|tool|omitted", "parts": [...], "omitted_count": N}`。
-- 当 `messages_mode == "window"` 且总消息数超过 `head + tail` 时，中间被裁掉的消息合并为一条 `{"role": "omitted", "omitted_count": 18}`。
-- `parts[]` 元素结构：
-  - 文本：`{"type": "text", "text": "..."}`
-  - 思考块：`{"type": "thinking", "text": "...(最长2KB)", "signed": true}`
-  - 工具调用：`{"type": "tool_use", "tool_name": "bash", "text": "{...参数预览最长4KB}"}`
-  - 工具结果：`{"type": "tool_result", "text": "...结果预览最长8KB"}`
-  - 媒体占位（不传原始 base64）：`{"type": "media_ref", "media_kind": "image|audio|video|file", "mime": "image/png", "approx_bytes": 245760}`
-
-#### （7）`candidates`：本次过门控的可行候选集合（核心输入）
+#### （6）`candidates`：本次过门控的可行候选集合（核心输入）
 - `model`：基础模型名（不含 `-high` 等档位后缀）。**策略返回的模型必须严格取自本数组。**
-- `allowed_efforts`：该模型在本请求可用渠道上支持的推理档位列表（如 `["low", "medium", "high"]`）；若模型未做能力声明且无后缀变体，可能为空（此时仍支持 `"keep_client"` 或由网关按默认规则处理）。
 - `allows_client_reasoning`：按客户端请求体原样携带的推理参数（如客户端传了 `reasoning_effort: "xhigh"`），该模型是否有渠道能直接服务。**若为 `false`，策略对该模型绝不能返回 `effort_mode: "keep_client"`，只能用 `"set"`（改写为它支持的档位）或 `"strip"`。**
-- `allowed_channel_ids` / `preselected_channel_id` / `affinity_channel_id` / `channel_source`（`"affinity"` | `"scheduler"` | `"expected"`）：用于结合 Catalog 渠道表精确计算倍率与容量。
-- `hot_cache_reachable`：布尔值，网关仅基于确定性路由拓扑与前缀不变量判定**「同模型 + 首跳仍落入上一轮同一渠道 + System/Tools 未变」**（不绑死固定过期时间；KV-Cache 随时间的衰减请结合 `session_context.last_turn.elapsed_ms` 自行建模）。
-
-#### （8）`retry_state`：换模重试上下文
-仅当策略注册开启了 `reroute_on_retry: true` 且本请求前序模型上游调用失败时传入（此前已失败的模型网关已从本次 `candidates` 中剔除）：
-```json
-{
-  "attempt_index": 1,
-  "failed_attempts": [
-    {
-      "model": "claude-sonnet-4-5",
-      "resolved_model": "claude-sonnet-4-5",
-      "effort": "high",
-      "channel_id": 12,
-      "http_status": 529,
-      "error_code": "bad_response_status_code",
-      "is_refusal": false,
-      "sent_first_token": false,
-      "latency_ms": 840
-    }
-  ]
-}
-```
+- `allowed_channel_ids` / `preselected_channel_id` / `channel_source`（`"affinity"` | `"scheduler"` | `"expected"`）：用于结合 Catalog 渠道表精确计算倍率与容量。
+- `group_ratio_override`：该模型命中的分组倍率与 `caller.effective_group_ratio` 不同时给出。
 
 ---
 
@@ -389,7 +289,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
       "effort_mode": "set",
       "effort": "high",
       "score": 0.914,
-      "reason": "hot_cache_utility_top1"
+      "reason": "utility_top1"
     },
     {
       "model": "deepseek-v3",
@@ -399,6 +299,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
     }
   ],
   "task_type": "code.build",
+  "reusable": true,
   "session_memo": {
     "classified_intent": "code.build",
     "difficulty": 3
@@ -433,14 +334,15 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
    - `effort_mode` 与 `effort` 三种合法组合：
      | `effort_mode` | `effort` 填法 | 网关执行语义与校验条件 |
      | --- | --- | --- |
-     | `"set"` | `"none"` / `"minimal"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`（留空默认按 `"medium"`） | 覆写思考强度。若模型通过请求体传参，网关自动按渠道能力上下限 `Clamp` 收敛；若模型仅靠后缀变体渠道（如 `model-high`）提供推理且对应后缀渠道不存在，则该决策项判无效跳过。建议优先从 `candidate.allowed_efforts` 选取 |
+     | `"set"` | `"none"` / `"minimal"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`（留空默认按 `"medium"`） | 覆写思考强度。若模型通过请求体传参，网关自动按渠道能力上下限 `Clamp` 收敛；若模型仅靠后缀变体渠道（如 `model-high`）提供推理，网关取最接近的可用档位变体，一个都没有时该决策项判无效跳过。Catalog 的 `declared_efforts` 与 `channels[].efforts` 列出了可用档位 |
      | `"keep_client"` | 留空 `""` | 原样保留客户端传入的推理参数。**强校验：该候选的 `allows_client_reasoning` 必须为 `true`**，否则该决策项会被网关直接剔除 |
      | `"strip"` | 留空 `""` | 剥离客户端请求中的思考/推理字段（适用于选中不支持推理的非思考模型，防止上游报 400） |
    - `score`（可选 `float64`）与 `reason`（可选字符串）：写入管理后台选路日志的「策略 Top-K 候选」表格供观测。
 2. **`task_type`（可选字符串）**：写入选路日志 `task_type` 列及下一轮 `session_context.last_turn.task_type`（仅作观测与会话回传，不影响下游渠道调度）。
-3. **`session_memo`（可选任意 JSON）**：最大 **2048 字节**。超出 2048 字节时网关会静默丢弃 `session_memo`（本次模型决策仍正常生效）。
-4. **`trace`（可选任意 JSON）**：算法自定义诊断留痕，网关原样存入 `auto_route_logs.detail.strategy_trace`（仅管理员可见，普通用户 `/self` 接口服务端已自动脱敏剥离；整行 `detail` 超过 32KB 时优先裁剪该字段）。
-5. **触发网关自动 Fallback 的全部情形**：
+3. **`reusable`（可选布尔，默认 `false`）**：声明这组 `decisions` 可在同一条人类指令的后续请求里复用。只应对拿到了任务判断的决策置 `true`；分类器失败时给出的兜底路由应保持 `false`，下一轮网关会再来调用，分类器恢复后即可重新分类。复用规则见第 6 节。
+4. **`session_memo`（可选任意 JSON）**：最大 **2048 字节**。超出 2048 字节时网关会静默丢弃 `session_memo`（本次模型决策仍正常生效）。
+5. **`trace`（可选任意 JSON）**：算法自定义诊断留痕，网关原样存入 `auto_route_logs.detail.strategy_trace`（仅管理员可见，普通用户 `/self` 接口服务端已自动脱敏剥离；整行 `detail` 超过 32KB 时优先裁剪该字段）。
+6. **触发网关自动 Fallback 的全部情形**：
    - 连接失败或超过 `timeout_ms` → `fallback_reason = "strategy_timeout"` / `"strategy_error"`
    - HTTP 状态码非 `200` 或响应非合法 JSON → `fallback_reason = "strategy_error"`
    - `abstain == true` → `fallback_reason = "abstained"`
@@ -448,14 +350,49 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 
 ---
 
-## 6. 灰度上线演进与实验评估对齐
+## 6. 网关同轮复用与会话失败记忆
 
-### 6.1 推荐上线四步走
+Agent 客户端的一条人类指令通常会带出一串工具轮请求，它们的 `instruction.text` 与 `previous` 都不变。网关把真正选路得到的结果记在缓存里（Redis 优先，否则单实例内存 LRU，TTL 2 小时），后续请求能复用时直接落地，不调用策略，也不跑 Shadow、不写选路日志。
+
+### 6.1 三类缓存
+
+| 缓存 | 键 | 写入时机 | 读取时机 |
+| --- | --- | --- | --- |
+| 指令路由 | 策略 ID + 令牌 + 客户端会话 ID + 指令文本 | 有指令文本的请求真正选路成功后；复用时续期；换模重试成功后改写为实际回答的那个决策 | 有指令文本的请求 |
+| 会话路由 | 策略 ID + 令牌 + 客户端会话 ID | 同上，但父 Agent 下发的任务（如 Codex `NEW_TASK`）不写 | 无指令文本的子 Agent 请求、带会话的上下文压缩请求 |
+| 会话失败模型 | 令牌 + 客户端会话 ID（无会话时用指令文本） | 请求在某个模型上失败而换模，或最终失败在它上面；客户端自身错误（参数非法、上下文超长、额度不足、取消）不记 | 每个请求开始选路时，10 分钟内跳过这些模型 |
+
+客户端会话 ID 取自 Codex 的 `client_metadata.session_id` 或 Claude Code 的 `metadata.user_id.session_id`；没有会话 ID 时，指令路由只按令牌和指令文本区分。上下文压缩请求本身不写缓存。
+
+### 6.2 复用条件
+
+指令路由要同时满足以下条件才复用，否则照常调用策略：
+
+1. 记录的上一条指令与本轮 `previous` 相同。同一句话作为新一轮再发时上一条指令变了，会重新选路。
+2. 记录时策略返回了 `reusable: true`。
+3. 记录里的首选模型不在会话失败模型里、仍在该策略的 `candidate_models` 内，并按它的 `effort_mode` 在本次请求下仍可服务（令牌白名单、分组、渠道、能力门控都重新判定，比如中途加了图片、客户端推理参数变了）。
+
+会话路由只看第 3 条。复用时其余备选进入重试队列：上游失败后按队列 0ms 顺延；策略开了 `reroute_on_retry` 时重新调用策略，这次调用算真正选路，会补写一条选路日志，复用的那次尝试记为失败。
+
+会话失败模型剔除后，若该策略的模型池里一个可服务的模型都不剩，这份列表会被忽略。
+
+### 6.3 多策略隔离
+
+- 指令路由和会话路由都按实际给出路由的策略 ID 存放：主策略、兜底策略与各实验变体互不读取。主策略失败、由兜底策略给出的路由存在兜底策略名下，下一轮仍会先调用主策略。
+- 白名单或实验分桶把令牌换到另一个策略后，原策略的记录不会被沿用。
+- Shadow 策略只在真正选路时调用，不读也不写这些缓存，结果只进选路日志的 `detail.shadows[]`。
+- 会话失败模型说的是上游模型本身，所有策略共用，同时从发给各策略的 `candidates` 里剔除。
+
+---
+
+## 7. 灰度上线演进与实验评估对齐
+
+### 7.1 推荐上线四步走
 
 在管理后台 **「系统设置 → 智能路由 → 灰度与实验」** 无需重启即可热切换：
 
 1. **阶段一：Shadow 旁路暗跑（支持最多 4 个策略同单并行对比，零线上风险）**
-   - 将一个或多个新策略选入 `旁路暗跑策略（shadow_strategies）`。网关对正式请求异步并行复制 `run_mode = "shadow"` 请求发给各旁路策略（自动跳过与当前命中正式策略相同的 ID），绝不阻塞线上响应，并在选路日志 `detail.shadows[]` 中汇总各策略选模结果、耗时与线上一致率（`agreed_with_live`）。
+   - 将一个或多个新策略选入 `旁路暗跑策略（shadow_strategies）`。正式请求真正选路时，网关把同一份 `RouteRequest` 异步并行发给各旁路策略（自动跳过与当前命中正式策略相同的 ID），绝不阻塞线上响应，并在选路日志 `detail.shadows[]` 中汇总各策略选模结果、耗时与线上一致率（`agreed_with_live`）。复用同轮路由的请求不调用旁路策略。
 2. **阶段二：Allowlist 定向白名单内测**
    - 配置测试团队的 `user_ids` 或 `token_ids` 定向路由至新策略，同时把稳定基线策略设为 `Fallback 兜底策略`。
 3. **阶段三：一致性哈希小流量 A/B 实验**
@@ -464,11 +401,12 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 4. **阶段四：全量切换主策略**
    - 指标验收通过后将新策略设为默认 `Active 主策略`，原主策略退居 `Fallback 兜底策略`。
 
-### 6.2 实验日志关联口径
+### 7.2 实验日志关联口径
 
 通过全局唯一的 **`request_id`** 关联三张核心日志表：
 
 - **`auto_route_logs`（选路决策日志）**：
+  - 由 `autorouter_setting.route_log_mode`（`on` / `off`）开关。开启时每次真正选路（调用了策略，或判定没有可用模型）写一行；复用同轮路由的请求不写，它们的路由摘要仍在 `logs` 的 `other.admin_info.auto_router` 里，判断为 `cache` / `session` / `compaction`。
   - `request_params` 自动注入检索标签：`"_auto_strategy"`、`"_auto_exp"`、`"_auto_var"`、`"_auto_fallback"`。
   - `detail` JSON 包含 `result`、`decisions`（Top-K 候选）、`attempts`（上游报错换模轨迹）、`shadows`（多策略旁路对比数组）与 `strategy_trace`。
 - **`logs`（消费结算日志）**：关联同一 `request_id` 获取最终计费金额、输入/输出/缓存命中 token 数与端到端总耗时。
@@ -476,9 +414,9 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 
 ---
 
-## 7. 最小可运行参考实现（Python FastAPI）
+## 8. 最小可运行参考实现（Python FastAPI）
 
-以下示例展示一个符合 V2.1 契约的最小无状态算法服务骨架（含后台定时拉取 Catalog、常量时间 Bearer 鉴权、平台真实成本估算与 Top-K 返回）：
+以下示例展示一个符合 V2.2 契约的最小无状态算法服务骨架（含后台定时拉取 Catalog、常量时间 Bearer 鉴权、平台真实成本估算与 Top-K 返回）：
 
 ```python
 import asyncio
@@ -576,20 +514,17 @@ async def route(request: Request, authorization: str | None = Header(default=Non
     if not candidates:
         return {"decisions": []}
 
-    # 示例策略：按热缓存加成与预估成本排序，返回 Top-3 候选
+    # 示例策略：按预估成本排序，返回 Top-3 候选
     scored = []
     for cand in candidates:
         cost = estimate_blended_cost(cand, req)
-        cache_bonus = 0.25 if cand.get("hot_cache_reachable") else 0.0
-        score = round(1.0 / (1.0 + cost) + cache_bonus, 4)
+        score = round(1.0 / (1.0 + cost), 4)
 
-        allowed_efforts = cand.get("allowed_efforts") or []
-        if "medium" in allowed_efforts:
+        declared = catalog_snapshot.get("models", {}).get(cand["model"], {}).get("declared_efforts") or []
+        if "medium" in declared:
             effort_mode, effort = "set", "medium"
         elif cand.get("allows_client_reasoning"):
             effort_mode, effort = "keep_client", ""
-        elif allowed_efforts:
-            effort_mode, effort = "set", allowed_efforts[0]
         else:
             effort_mode, effort = "strip", ""
 
@@ -598,7 +533,7 @@ async def route(request: Request, authorization: str | None = Header(default=Non
             "effort_mode": effort_mode,
             "effort": effort,
             "score": score,
-            "reason": "cost_and_cache_rank",
+            "reason": "cost_rank",
         }))
 
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -607,6 +542,8 @@ async def route(request: Request, authorization: str | None = Header(default=Non
     return {
         "decisions": top_decisions,
         "task_type": "general.chat",
+        # 排序只看指令以外的信号，同一条指令的工具轮可直接复用这组结果
+        "reusable": True,
         "session_memo": {"last_picked": top_decisions[0]["model"]},
         "trace": {
             "catalog_version": catalog_snapshot.get("version", ""),

@@ -11,7 +11,10 @@ import (
 	"github.com/go-redis/redis/v8"
 )
 
-const autoModelMetricsTTL = 10 * time.Minute
+const (
+	autoModelMetricsWindowSeconds = int64(autorouter.MetricsWindow / time.Second)
+	autoModelMetricsTTL           = 2 * autorouter.MetricsWindow
+)
 
 var autoModelMetricsScript = redis.NewScript(`
 local function prune(key)
@@ -61,7 +64,7 @@ func (m *autoModelMetrics) update(model, outcome string, ttftMs int64) {
 	defer cancel()
 	err := autoModelMetricsScript.Run(ctx, common.RDB,
 		[]string{autoModelMetricsKey(model, "outcomes"), autoModelMetricsKey(model, "ttft")},
-		now.Unix()-300, outcome, autoModelMetricsTTL.Milliseconds(), now.Unix(), ttftMs).Err()
+		now.Unix()-autoModelMetricsWindowSeconds, outcome, autoModelMetricsTTL.Milliseconds(), now.Unix(), ttftMs).Err()
 	if err != nil {
 		common.SysError("auto model metrics: " + err.Error())
 	}
@@ -101,7 +104,7 @@ func (m *autoModelMetrics) Snapshot(models []string) map[string]autorouter.Metri
 		common.SysError("auto model metrics: " + err.Error())
 		return m.fallback.Snapshot(models)
 	}
-	cutoff := now.Unix() - 300
+	cutoff := now.Unix() - autoModelMetricsWindowSeconds
 	result := make(map[string]autorouter.MetricSample, len(models))
 	for model, cmd := range cmds {
 		var sample autorouter.MetricSample

@@ -147,6 +147,7 @@ function ProcessStep(props: {
               : undefined
           }
           pressure={trace?.continuation ? undefined : trace?.previous_pressure}
+          failedModels={trace?.failed_models}
           onOpenErrorLog={props.onOpenErrorLog}
         />
       )

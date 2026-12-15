@@ -19,7 +19,8 @@ func TestMiddlewareDefaultsAndOptionReload(t *testing.T) {
 
 	assert.Equal(t, 10, setting.MaxRetries)
 	assert.Equal(t, autorouter.PreferenceBalanced, setting.DefaultPreference)
-	assert.Equal(t, RouteLogDecisions, setting.RouteLogMode)
+	assert.Equal(t, RouteLogOn, setting.RouteLogMode)
+	assert.True(t, setting.RouteLogEnabled())
 	assert.Equal(t, DefaultRouteLogRetentionDays, setting.RouteLogRetentionDays)
 	assert.False(t, setting.Ready())
 
@@ -27,7 +28,7 @@ func TestMiddlewareDefaultsAndOptionReload(t *testing.T) {
 		"autorouter_setting.enabled":                  "true",
 		"autorouter_setting.max_retries":              "5",
 		"autorouter_setting.default_preference":       "cost",
-		"autorouter_setting.route_log_mode":           "all",
+		"autorouter_setting.route_log_mode":           "off",
 		"autorouter_setting.route_log_retention_days": "30",
 		"autorouter_setting.catalog_api_key":          "cat-key-1",
 		"autorouter_setting.strategy_api_key":         `{"autorouter_v1":"sk-1","algo_b":"sk-2"}`,
@@ -39,7 +40,7 @@ func TestMiddlewareDefaultsAndOptionReload(t *testing.T) {
 	assert.Equal(t, 5, setting.MaxRetries)
 	assert.Equal(t, autorouter.PreferenceCost, setting.EffectivePreference(""))
 	assert.Equal(t, autorouter.PreferenceCapability, setting.EffectivePreference(autorouter.PreferenceCapability))
-	assert.Equal(t, RouteLogAll, setting.RouteLogMode)
+	assert.False(t, setting.RouteLogEnabled())
 	assert.Equal(t, 30*24*time.Hour, setting.RouteLogRetention())
 	assert.True(t, setting.Ready())
 	assert.Equal(t, Connection{Value: "cat-key-1", Source: SourceOption}, setting.CatalogToken())
@@ -54,6 +55,12 @@ func TestMiddlewareDefaultsAndOptionReload(t *testing.T) {
 	assert.Equal(t, "sk-updated", setting.StrategyAPIKey["autorouter_v1"])
 	assert.NotContains(t, setting.StrategyAPIKey, "algo_b")
 	assert.Equal(t, map[string]string{"autorouter_v1": SourceOption, "algo_b": SourceEnv}, setting.StrategyKeySources())
+
+	// 早期存下的 decisions / all 两档都是开启。
+	for _, legacy := range []string{"decisions", "all"} {
+		setting.RouteLogMode = legacy
+		assert.True(t, setting.RouteLogEnabled(), legacy)
+	}
 
 	for _, days := range []int{0, -3, MaxRouteLogRetentionDays + 1} {
 		setting.RouteLogRetentionDays = days
@@ -79,10 +86,10 @@ func TestValidateOption(t *testing.T) {
 		{"autorouter_setting.default_preference", "capability", true},
 		{"autorouter_setting.default_preference", "adaptive", false},
 		{"autorouter_setting.default_preference", "cheap", false},
+		{"autorouter_setting.route_log_mode", "on", true},
 		{"autorouter_setting.route_log_mode", "off", true},
-		{"autorouter_setting.route_log_mode", "decisions", true},
-		{"autorouter_setting.route_log_mode", "all", true},
-		{"autorouter_setting.route_log_mode", "everything", false},
+		{"autorouter_setting.route_log_mode", "decisions", false},
+		{"autorouter_setting.route_log_mode", "all", false},
 		{"autorouter_setting.route_log_mode", "", false},
 		{"autorouter_setting.route_log_retention_days", "7", true},
 		{"autorouter_setting.route_log_retention_days", "365", true},
@@ -96,10 +103,9 @@ func TestValidateOption(t *testing.T) {
 		{"autorouter_setting.strategy_api_key", `{"algo_b":"sk-123","old_algo":""}`, true},
 		{"autorouter_setting.strategy_api_key", `{"":"sk-123"}`, false},
 		{"autorouter_setting.strategy_api_key", `{"algo_b":"bad\nkey"}`, false},
-		{"autorouter_setting.strategies", `[{"id":"algo_b","type":"remote_http","endpoint":"http://127.0.0.1:8310/v1/route","timeout_ms":1200,"messages_mode":"window","head_messages":2,"tail_messages":3}]`, true},
+		{"autorouter_setting.strategies", `[{"id":"algo_b","type":"remote_http","endpoint":"http://127.0.0.1:8310/v1/route","timeout_ms":1200}]`, true},
 		{"autorouter_setting.strategies", `[{"id":"none","type":"remote_http","endpoint":"http://127.0.0.1:8310"}]`, false},
 		{"autorouter_setting.strategies", `[{"id":"algo_b","type":"remote_http","endpoint":"ftp://127.0.0.1:8310"}]`, false},
-		{"autorouter_setting.strategies", `[{"id":"algo_b","type":"remote_http","endpoint":"http://127.0.0.1:8310","messages_mode":"window","head_messages":0,"tail_messages":0}]`, false},
 		{"autorouter_setting.traffic_policy", `{"active_strategy":"autorouter_v1","fallback_strategy":"autorouter_v1","shadow_strategies":["algo_b","algo_c"],"allowlist":[{"token_ids":[7],"strategy_id":"algo_b"}],"experiment":{"id":"exp1","unit":"token","buckets":[{"variant":"control","strategy_id":"autorouter_v1","weight_bps":5000},{"variant":"treatment","strategy_id":"algo_b","weight_bps":5000}]}}`, true},
 		{"autorouter_setting.traffic_policy", `{"active_strategy":"autorouter_v1","shadow_strategies":["s1","s2","s3","s4"]}`, true},
 		{"autorouter_setting.traffic_policy", `{"active_strategy":"autorouter_v1","shadow_strategies":["s1","s2","s3","s4","s5"]}`, false},

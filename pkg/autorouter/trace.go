@@ -21,10 +21,10 @@ const (
 const (
 	JudgmentLive          = "live"           // jev was called
 	JudgmentLiveFailed    = "live_failed"    // jev was called and failed
-	JudgmentCache         = "cache"          // the decision was cached
+	JudgmentCache         = "cache"          // the route chosen earlier for this instruction was reused
 	JudgmentRecentFailure = "recent_failure" // jev failed moments ago and is not retried yet
-	JudgmentSession       = "session"        // a sub-agent task without text, routed by its session
-	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session
+	JudgmentSession       = "session"        // a sub-agent task without text, routed by its session's route
+	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session's route
 	JudgmentNoInstruction = "no_instruction" // nothing readable to classify
 	JudgmentUnroutable    = "unroutable"     // no model could serve it, so jev was not called
 	JudgmentRemote        = "remote"         // decided by an external pluggable strategy
@@ -57,6 +57,9 @@ type Trace struct {
 	Continuation *Continuation `json:"continuation,omitempty"`
 	Effort       *EffortTrace  `json:"effort,omitempty"`
 	Ladder       []LadderStep  `json:"ladder,omitempty"`
+	// FailedModels are the ranked models a recent request of the same conversation
+	// failed on; this request's selection left them out.
+	FailedModels []string `json:"failed_models,omitempty"`
 }
 
 // RequestTrace holds what the instruction looked like, never its text.

@@ -138,7 +138,7 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
       <div>
         <h4 className='text-sm font-medium'>{t('Routing logs')}</h4>
         <p className='text-muted-foreground mt-0.5 text-xs'>
-          {t('How each auto request got to its model, newest first.')}
+          {t('How each request routed afresh got to its model, newest first.')}
         </p>
       </div>
       <DataTableToolbar

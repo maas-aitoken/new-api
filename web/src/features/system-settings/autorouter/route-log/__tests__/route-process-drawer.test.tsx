@@ -1737,3 +1737,37 @@ test('a request that recovered on a retry lists each failed try and marks the mo
   const servedRow = screen.getByText('Chosen').closest('tr') as HTMLElement
   expect(within(servedRow).getByText('haiku')).toBeVisible()
 })
+
+test('models the conversation failed on are listed as skipped in the model selection', async () => {
+  mockLog(
+    structuredClone({
+      ...logItem,
+      detail: {
+        result: { resolved_model: 'general', model: 'general' },
+        trace: {
+          request: { human_turns: 1, text_runes: 4, session: true },
+          judgment: 'remote',
+          failed_models: ['grok-4.6', 'coder'],
+          ladder: [{ outcome: 'compared', models: 1, model: 'general' }],
+        },
+      },
+    }) as RouteLog
+  )
+  renderDrawer({})
+
+  expect(
+    await screen.findByText(
+      'Skipped after failing in this conversation: grok-4.6, coder'
+    )
+  ).toBeVisible()
+})
+
+test('a selection without failed models shows no skipped line', async () => {
+  mockLog(routed)
+  renderDrawer({})
+
+  await screen.findByText('Chosen')
+  expect(
+    screen.queryByText(/Skipped after failing in this conversation/)
+  ).not.toBeInTheDocument()
+})

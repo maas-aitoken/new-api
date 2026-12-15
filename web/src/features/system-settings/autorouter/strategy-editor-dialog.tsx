@@ -26,26 +26,17 @@ import { TagInput } from '@/components/tag-input'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 
 import {
   DEFAULT_STRATEGY_TIMEOUT_MS,
   FALLBACK_DISABLED,
-  MAX_MESSAGE_WINDOW,
   MAX_STRATEGY_TIMEOUT_MS,
   MIN_STRATEGY_TIMEOUT_MS,
   isValidHttpUrl,
 } from './settings'
 import type {
   AutoRouterConnectionSource,
-  AutoRouterMessagesMode,
   AutoRouterStrategyConfig,
 } from './types'
 
@@ -73,10 +64,6 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
   )
   const [apiKeyEnv, setApiKeyEnv] = useState('')
   const [apiKey, setApiKey] = useState('')
-  const [messagesMode, setMessagesMode] =
-    useState<AutoRouterMessagesMode>('none')
-  const [headMessages, setHeadMessages] = useState('1')
-  const [tailMessages, setTailMessages] = useState('4')
   const [needPreview, setNeedPreview] = useState(true)
   const [rerouteOnRetry, setRerouteOnRetry] = useState(false)
   const [candidateModels, setCandidateModels] = useState<string[]>([])
@@ -90,20 +77,11 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
     setTimeoutMs(String(init?.timeout_ms ?? DEFAULT_STRATEGY_TIMEOUT_MS))
     setApiKeyEnv(init?.api_key_env ?? '')
     setApiKey('')
-    setMessagesMode(init?.messages_mode ?? 'none')
-    setHeadMessages(String(init?.head_messages ?? 1))
-    setTailMessages(String(init?.tail_messages ?? 4))
     setNeedPreview(Boolean(init?.need_scheduler_preview))
     setRerouteOnRetry(Boolean(init?.reroute_on_retry))
     setCandidateModels(init?.candidate_models ?? [])
     setError('')
   }, [props.open, props.initial])
-
-  const messagesOptions = [
-    { value: 'none', label: t('No message body') },
-    { value: 'window', label: t('Head and tail window') },
-    { value: 'full_sanitized', label: t('Sanitized full messages') },
-  ]
 
   const handleSubmit = async () => {
     setError('')
@@ -151,27 +129,6 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
       return
     }
 
-    let head = 0
-    let tail = 0
-    if (messagesMode === 'window') {
-      head = Number(headMessages)
-      tail = Number(tailMessages)
-      if (
-        !Number.isInteger(head) ||
-        !Number.isInteger(tail) ||
-        head < 0 ||
-        head > MAX_MESSAGE_WINDOW ||
-        tail < 0 ||
-        tail > MAX_MESSAGE_WINDOW ||
-        (head === 0 && tail === 0)
-      ) {
-        setError(
-          t('Window messages mode requires at least 1 head or tail message')
-        )
-        return
-      }
-    }
-
     const nextStrategy: AutoRouterStrategyConfig = {
       id: trimmedId,
       type: 'remote_http',
@@ -183,10 +140,6 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
         : {}),
       ...(needPreview ? { need_scheduler_preview: true } : {}),
       ...(rerouteOnRetry ? { reroute_on_retry: true } : {}),
-      ...(messagesMode !== 'none' ? { messages_mode: messagesMode } : {}),
-      ...(messagesMode === 'window'
-        ? { head_messages: head, tail_messages: tail }
-        : {}),
     }
 
     const ok = await props.onSave(nextStrategy, trimmedSecret)
@@ -306,67 +259,6 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
           </div>
         </div>
 
-        <div className='grid gap-4 sm:grid-cols-3'>
-          <div className='space-y-1.5'>
-            <div className='flex items-center gap-1.5'>
-              <Label>{t('Message payload mode')}</Label>
-              <LearnMore>
-                {t(
-                  'No message body sends only extracted instructions and turn signals; Head and tail window keeps the first N and last M messages with an omitted marker in between; Sanitized full messages sends all turns with inline base64 media replaced by media_ref.'
-                )}
-              </LearnMore>
-            </div>
-            <Select
-              items={messagesOptions}
-              value={messagesMode}
-              onValueChange={(val) =>
-                setMessagesMode((val as AutoRouterMessagesMode) ?? 'none')
-              }
-            >
-              <SelectTrigger className='w-full'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {messagesOptions.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          {messagesMode === 'window' ? (
-            <>
-              <div className='space-y-1.5'>
-                <Label htmlFor='autorouter-strategy-head'>
-                  {t('Head messages')}
-                </Label>
-                <Input
-                  id='autorouter-strategy-head'
-                  type='number'
-                  min={0}
-                  max={MAX_MESSAGE_WINDOW}
-                  value={headMessages}
-                  onChange={(e) => setHeadMessages(e.target.value)}
-                />
-              </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor='autorouter-strategy-tail'>
-                  {t('Tail messages')}
-                </Label>
-                <Input
-                  id='autorouter-strategy-tail'
-                  type='number'
-                  min={0}
-                  max={MAX_MESSAGE_WINDOW}
-                  value={tailMessages}
-                  onChange={(e) => setTailMessages(e.target.value)}
-                />
-              </div>
-            </>
-          ) : null}
-        </div>
-
         <div className='space-y-1.5'>
           <div className='flex items-center gap-1.5'>
             <Label>{t('Candidate model pool')}</Label>
@@ -401,7 +293,7 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
                 {t('Reroute on upstream retry')}
               </p>
               <p className='text-muted-foreground text-xs'>
-                {t('Re-call strategy with failure context instead of Top-K queue')}
+                {t('Ask the strategy again without the failed models instead of using the Top-K queue')}
               </p>
             </div>
             <Switch

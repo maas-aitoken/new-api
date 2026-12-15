@@ -25,16 +25,10 @@ const (
 	autoSessionLedgerTTL       = 2 * time.Hour
 )
 
+// autoSessionLedgerRecord 是会话上一轮实际落地的路由与策略代存的 Memo，下一次真正选路时原样交给策略。
 type autoSessionLedgerRecord struct {
-	TurnCount               int                        `json:"turn_count"`
-	LastInstruction         string                     `json:"last_instruction,omitempty"`
-	SameInstructionStep     int                        `json:"same_instruction_step"`
-	ConsecutiveTurnsOnModel int                        `json:"consecutive_turns_on_model"`
-	ModelSwitchCount        int                        `json:"model_switch_count"`
-	CumulativeCostUSD       float64                    `json:"cumulative_cost_usd"`
-	LastTurn                *autorouter.LastTurnLedger `json:"last_turn,omitempty"`
-	LastPrefix              attemptlog.PrefixHashes    `json:"last_prefix"`
-	StrategyMemo            json.RawMessage            `json:"strategy_memo,omitempty"`
+	LastTurn     *autorouter.LastTurnLedger `json:"last_turn,omitempty"`
+	StrategyMemo json.RawMessage            `json:"strategy_memo,omitempty"`
 }
 
 var (
@@ -67,37 +61,34 @@ func autoSessionLedgerKey(strategyID, kind string, tokenID int, keyPart string) 
 	return kind + ":" + hex.EncodeToString(sum[:])
 }
 
-// resolveAutoSessionIdentity 提取会话串联标识及其来源：
+// resolveAutoSessionIdentity 提取会话串联标识：
 // 1. 请求体显式 session_id / prompt_cache_key；
 // 2. 会话亲和规则命中的 Header 或字段值；
 // 3. 退回提示词首块哈希（覆盖无 session_id 的裸 SDK 对话）。
-func resolveAutoSessionIdentity(c *gin.Context, body []byte, instruction autorouter.Instruction, prefix attemptlog.PrefixHashes) (sessionID, source string) {
-	if id, src := autorouter.ExtractBodySessionKey(body); id != "" {
-		return id, src
+func resolveAutoSessionIdentity(c *gin.Context, body []byte, instruction autorouter.Instruction, prefix attemptlog.PrefixHashes) string {
+	if id := autorouter.ExtractBodySessionKey(body); id != "" {
+		return id
 	}
 	if instruction.Session != "" {
-		return instruction.Session, autorouter.SessionSourceClientMetadata
+		return instruction.Session
 	}
 	if c != nil {
 		if setting := operation_setting.GetChannelAffinitySetting(); setting != nil && setting.Enabled {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			if match, ok := matchChannelAffinityRule(c, setting, autorouter.AutoModel, usingGroup); ok && match.affinityValue != "" {
-				return match.affinityValue, autorouter.SessionSourceAffinityHeader
+				return match.affinityValue
 			}
 		}
 		for _, header := range []string{"X-Session-Id", "X-Conversation-Id"} {
 			if val := strings.TrimSpace(c.GetHeader(header)); val != "" {
-				return val, autorouter.SessionSourceAffinityHeader
+				return val
 			}
 		}
 	}
 	if root := attemptlog.RootPrefixBlock(prefix.Prefix); root != "" {
-		return root, autorouter.SessionSourcePrefixChain
+		return root
 	}
-	if instruction.Text != "" {
-		return instruction.Text, autorouter.SessionSourceInstruction
-	}
-	return "", ""
+	return instruction.Text
 }
 
 func loadAutoSessionLedger(strategyID string, tokenID int, sessionID string, instruction autorouter.Instruction) (autoSessionLedgerRecord, bool) {
@@ -140,78 +131,16 @@ func relayFormatFromAutoProtocol(protocol autorouter.Protocol) types.RelayFormat
 	}
 }
 
-// buildSessionAndPrefixSignals 读取指定策略隔离的会话账本，计算跨轮前缀重合度与本次会话上下文。
-func buildSessionAndPrefixSignals(
-	strategyID string,
-	tokenID int,
-	sessionID string,
-	instruction autorouter.Instruction,
-	currPrefix attemptlog.PrefixHashes,
-	totalPromptBytes int,
-	nowMs int64,
-) (*autorouter.SessionContext, *bool, *bool, int) {
+// loadAutoSessionContext 读取指定策略隔离的会话账本，没有上一轮时返回 nil。
+func loadAutoSessionContext(strategyID string, tokenID int, sessionID string, instruction autorouter.Instruction) *autorouter.SessionContext {
 	rec, found := loadAutoSessionLedger(strategyID, tokenID, sessionID, instruction)
 	if !found || rec.LastTurn == nil {
-		return nil, nil, nil, 0
+		return nil
 	}
-
 	lastTurn := *rec.LastTurn
-	if lastTurn.CompletedAtMs > 0 && nowMs >= lastTurn.CompletedAtMs {
-		lastTurn.ElapsedMs = nowMs - lastTurn.CompletedAtMs
-	}
-	sameStep := 1
-	if instruction.Text != "" && instruction.Text == rec.LastInstruction {
-		sameStep = rec.SameInstructionStep + 1
-	}
-
-	sysUnchanged := rec.LastPrefix.System == currPrefix.System
-	toolsUnchanged := rec.LastPrefix.Tools == currPrefix.Tools
-	matchedBytes := attemptlog.MatchedPrefixBytes(rec.LastPrefix.Prefix, currPrefix.Prefix, totalPromptBytes)
-
 	var memo json.RawMessage
 	if len(rec.StrategyMemo) > 0 {
 		memo = append(json.RawMessage(nil), rec.StrategyMemo...)
 	}
-
-	ctx := &autorouter.SessionContext{
-		TurnCount:               rec.TurnCount + 1,
-		SameInstructionStep:     sameStep,
-		ConsecutiveTurnsOnModel: rec.ConsecutiveTurnsOnModel,
-		ModelSwitchCount:        rec.ModelSwitchCount,
-		CumulativeCostUSD:       rec.CumulativeCostUSD,
-		LastTurn:                &lastTurn,
-		StrategyMemo:            memo,
-	}
-	return ctx, &sysUnchanged, &toolsUnchanged, matchedBytes
-}
-
-// isHotCacheReachable 仅基于网关掌握的确定性路由拓扑与前缀不变量判断热缓存是否可达：
-// 同模型 + 本次首跳仍路由至上一轮同一渠道 + System/Tools 未变。
-// 上游显存 KV-Cache 的实际存活时间因模型与负载而异，网关不绑死时间阈值，由算法结合 last_turn.elapsed_ms 自行建模衰减。
-func isHotCacheReachable(
-	candidateModel string,
-	preselectedChannelID int,
-	affinityChannelID int,
-	sess *autorouter.SessionContext,
-	sysUnchanged *bool,
-	toolsUnchanged *bool,
-) bool {
-	if sess == nil || sess.LastTurn == nil {
-		return false
-	}
-	last := sess.LastTurn
-	if last.Model == "" || candidateModel != last.Model || last.ChannelID <= 0 {
-		return false
-	}
-	if sysUnchanged != nil && !*sysUnchanged {
-		return false
-	}
-	if toolsUnchanged != nil && !*toolsUnchanged {
-		return false
-	}
-	targetChannel := preselectedChannelID
-	if targetChannel == 0 {
-		targetChannel = affinityChannelID
-	}
-	return targetChannel > 0 && targetChannel == last.ChannelID
+	return &autorouter.SessionContext{LastTurn: &lastTurn, StrategyMemo: memo}
 }
