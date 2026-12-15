@@ -75,6 +75,7 @@ func (a *Attempt) Finish(c *gin.Context, in FinishInput) string {
 	a.finished = true
 
 	endTime := time.Now()
+	a.elapsed = endTime.Sub(a.startTime)
 
 	httpStatus := a.httpStatus
 	if in.HTTPStatus != 0 {
