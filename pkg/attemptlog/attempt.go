@@ -101,6 +101,8 @@ type Attempt struct {
 	reasoningTokens     int
 	costActual          int
 
+	// set by Finish
+	elapsed  time.Duration
 	finished bool
 }
 
@@ -156,6 +158,16 @@ func (a *Attempt) TTFTMs() (int64, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.ttftMs, a.hasTtft
+}
+
+// Elapsed returns how long the attempt ran, from BeginAttempt to Finish.
+func (a *Attempt) Elapsed() time.Duration {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.elapsed
 }
 
 func fromContext(c *gin.Context) *Attempt {

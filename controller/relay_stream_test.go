@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/attemptlog"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -1025,4 +1026,33 @@ func TestRelayClaudeStreamErrorHonorsResponseHoldAndCircuitBreaker(t *testing.T)
 			return model.IsChannelModelDisabled(ch1.Id, modelName)
 		}, time.Second, 10*time.Millisecond, "mid-stream upstream error must trip consecutive circuit breaker instead of resetting streak")
 	})
+}
+
+func TestAttemptJudgesModel(t *testing.T) {
+	gaveUp := clientGiveUpWait
+	for _, tt := range []struct {
+		name         string
+		outcome      string
+		internalCode string
+		autoRouted   bool
+		sentContent  bool
+		elapsed      time.Duration
+		want         bool
+	}{
+		{name: "success", outcome: attemptlog.OutcomeOK, autoRouted: true, want: true},
+		{name: "upstream error", outcome: attemptlog.OutcomeUpstream5xx, want: true},
+		{name: "auto request rejected", outcome: attemptlog.OutcomeInvalidRequest, internalCode: "400", autoRouted: true, want: true},
+		{name: "named request rejected", outcome: attemptlog.OutcomeInvalidRequest, internalCode: "400", want: false},
+		{name: "named request without the model", outcome: attemptlog.OutcomeInvalidRequest, internalCode: string(types.ErrorCodeModelNotFound), want: true},
+		{name: "auto client gave up before content", outcome: attemptlog.OutcomeClientCancelled, autoRouted: true, elapsed: gaveUp, want: true},
+		{name: "auto client left early", outcome: attemptlog.OutcomeClientCancelled, autoRouted: true, elapsed: gaveUp - time.Second, want: false},
+		{name: "auto client left after content", outcome: attemptlog.OutcomeClientCancelled, autoRouted: true, sentContent: true, elapsed: 10 * gaveUp, want: false},
+		{name: "named client gave up before content", outcome: attemptlog.OutcomeClientCancelled, elapsed: 10 * gaveUp, want: false},
+		{name: "context too long", outcome: attemptlog.OutcomeContextLengthExceeded, autoRouted: true, want: false},
+		{name: "quota exhausted", outcome: attemptlog.OutcomeQuotaExhausted, autoRouted: true, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, attemptJudgesModel(tt.outcome, tt.internalCode, tt.autoRouted, tt.sentContent, tt.elapsed))
+		})
+	}
 }

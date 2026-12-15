@@ -1059,6 +1059,7 @@ func (s *autoRouteSession) finalizeRemotePick(
 			Models:  len(req.Candidates),
 			Outcome: autorouter.OutcomeCompared,
 			Model:   res.Model,
+				Skipped: skippedAutoModels(req, candidates, s.conversationFailed),
 		}},
 		FailedModels: s.conversationFailed,
 	}
@@ -1068,6 +1069,37 @@ func (s *autoRouteSession) finalizeRemotePick(
 	// 先写入乐观路由与 Memo（与内置 rememberAutoRoute 同理），结算完成时按同一 request_id 原地补齐真实用量。
 	RecordAutoSessionSuccess(c, attemptlog.AttemptSummary{}, 0)
 	return res, nil
+}
+
+func skippedAutoModels(req *autorouter.RouteRequest, candidates AutoCandidates, failedModels []string) []autorouter.Skipped {
+	if req == nil || candidates.AllModels == nil {
+		return nil
+	}
+	eligible := make(map[string]struct{}, len(req.Candidates))
+	for _, candidate := range req.Candidates {
+		eligible[candidate.Model] = struct{}{}
+	}
+	failed := make(map[string]struct{}, len(failedModels))
+	for _, model := range failedModels {
+		failed[model] = struct{}{}
+	}
+	skipped := make([]autorouter.Skipped, 0)
+	for _, model := range candidates.AllModels() {
+		if _, ok := eligible[model]; ok {
+			continue
+		}
+		reason := ""
+		if _, ok := failed[model]; ok {
+			reason = "conversation_failed"
+		} else if candidates.Why != nil {
+			reason = candidates.Why(model)
+		}
+		if reason == "" {
+			reason = autorouter.ReasonUnavailable
+		}
+		skipped = append(skipped, autorouter.Skipped{Model: model, Reason: reason})
+	}
+	return skipped
 }
 
 func buildRequestTraceFromPayload(protocol autorouter.Protocol, instruction autorouter.Instruction, truncated bool) autorouter.RequestTrace {
