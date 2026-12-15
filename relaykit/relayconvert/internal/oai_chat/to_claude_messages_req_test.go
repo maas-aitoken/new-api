@@ -112,6 +112,101 @@ func TestOpenAIChatRequestToClaudeMessagesNormalizesToolInputSchema(t *testing.T
 	}
 }
 
+func TestOpenAIChatRequestToClaudeMessagesPreservesSystemCacheControl(t *testing.T) {
+	ephemeral := map[string]any{"type": "ephemeral"}
+	tests := []struct {
+		name              string
+		systemContent     any
+		wantTexts         []string
+		wantCacheControls []string // 空串表示该块不得携带 cache_control
+	}{
+		{
+			name: "ephemeral breakpoint on system part",
+			systemContent: []any{map[string]any{
+				"type":          "text",
+				"text":          "You are a helpful assistant.",
+				"cache_control": ephemeral,
+			}},
+			wantTexts:         []string{"You are a helpful assistant."},
+			wantCacheControls: []string{`{"type":"ephemeral"}`},
+		},
+		{
+			name: "ttl variant passes through",
+			systemContent: []any{map[string]any{
+				"type":          "text",
+				"text":          "Long-lived prefix.",
+				"cache_control": map[string]any{"type": "ephemeral", "ttl": "1h"},
+			}},
+			wantTexts:         []string{"Long-lived prefix."},
+			wantCacheControls: []string{`{"type":"ephemeral","ttl":"1h"}`},
+		},
+		{
+			name: "breakpoint stays on its own part",
+			systemContent: []any{
+				map[string]any{"type": "text", "text": "First part."},
+				map[string]any{"type": "text", "text": "Second part.", "cache_control": ephemeral},
+			},
+			wantTexts:         []string{"First part.", "Second part."},
+			wantCacheControls: []string{"", `{"type":"ephemeral"}`},
+		},
+		{
+			name:              "no breakpoint stays absent",
+			systemContent:     []any{map[string]any{"type": "text", "text": "Plain instructions."}},
+			wantTexts:         []string{"Plain instructions."},
+			wantCacheControls: []string{""},
+		},
+		{
+			name:              "string system content unchanged",
+			systemContent:     "Plain instructions.",
+			wantTexts:         []string{"Plain instructions."},
+			wantCacheControls: []string{""},
+		},
+		{
+			name: "typed media content parts",
+			systemContent: []dto.MediaContent{
+				{Type: "text", Text: "First part."},
+				{Type: "text", Text: "Second part.", CacheControl: json.RawMessage(`{"type":"ephemeral"}`)},
+			},
+			wantTexts:         []string{"First part.", "Second part."},
+			wantCacheControls: []string{"", `{"type":"ephemeral"}`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			maxTokens := uint(16)
+			got, err := OpenAIChatRequestToClaudeMessages(context.Background(), nil, dto.GeneralOpenAIRequest{
+				Model:     "claude-test",
+				MaxTokens: &maxTokens,
+				Messages: []dto.Message{
+					{Role: "system", Content: tt.systemContent},
+					{Role: "user", Content: "hello"},
+				},
+			})
+			require.NoError(t, err)
+			blocks, ok := got.System.([]dto.ClaudeMediaMessage)
+			require.True(t, ok)
+			require.Len(t, blocks, len(tt.wantTexts))
+			hasBreakpoint := false
+			for i, block := range blocks {
+				assert.Equal(t, "text", block.Type)
+				assert.Equal(t, tt.wantTexts[i], block.GetText())
+				if tt.wantCacheControls[i] == "" {
+					assert.Nil(t, block.CacheControl)
+					continue
+				}
+				hasBreakpoint = true
+				assert.JSONEq(t, tt.wantCacheControls[i], string(block.CacheControl))
+			}
+			data, err := kitutil.Marshal(got)
+			require.NoError(t, err)
+			if !hasBreakpoint {
+				assert.NotContains(t, string(data), "cache_control")
+			}
+		})
+	}
+}
+
 func TestOpenAIChatRequestToClaudeMessagesMergesAdjacentAssistantToolCalls(t *testing.T) {
 	toolCall := func(id string) []dto.ToolCallRequest {
 		return []dto.ToolCallRequest{{
