@@ -1,31 +1,59 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
-	"github.com/QuantumNous/new-api/setting/autorouter_setting"
+	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/hot"
 )
 
 const (
 	ginKeyAutoFailedModels = "auto_failed_models"
-	// ginKeyAutoFailedModelsKey is the cache key of the conversation's failed
-	// models, set by ResolveAutoModel; empty when the request names no
-	// conversation and carries no instruction.
+	// ginKeyAutoFailedModelsKey 是会话失败名单的缓存键，选路时由 conversationFailedModels 放进请求上下文；
+	// 认不出会话时为空，失败只在本次请求内生效。
 	ginKeyAutoFailedModelsKey = "auto_failed_models_key"
-	// autoRouterFailedModelTTL is how long the conversation's next requests
-	// skip a model after a request failed on it. A request that fails again
-	// renews it; a model that recovers gets its traffic back soon after.
-	autoRouterFailedModelTTL = 10 * time.Minute
+	// autoRouterFailedModelTTL 是请求在某个模型上失败后，同一会话后续请求跳过它的时长。会话里再有
+	// 请求失败时整份名单续期；模型恢复后很快就能重新拿到流量。
+	autoRouterFailedModelTTL  = 10 * time.Minute
+	autoFailedModelsNamespace = "new-api:autorouter:failed:v1"
 )
 
-// ResolveAutoRetryModel selects another model within the current request after
-// an auto-routed attempt failed, leaving out every model the request and its
-// conversation failed on.
+var (
+	autoFailedModelsOnce  sync.Once
+	autoFailedModelsCache *cachex.HybridCache[[]string]
+)
+
+func getAutoFailedModelsCache() *cachex.HybridCache[[]string] {
+	autoFailedModelsOnce.Do(func() {
+		autoFailedModelsCache = cachex.NewHybridCache[[]string](cachex.HybridCacheConfig[[]string]{
+			Namespace: cachex.Namespace(autoFailedModelsNamespace),
+			Redis:     common.RDB,
+			RedisEnabled: func() bool {
+				return common.RedisEnabled && common.RDB != nil
+			},
+			RedisCodec: cachex.JSONCodec[[]string]{},
+			Memory: func() *hot.HotCache[string, []string] {
+				return hot.NewHotCache[string, []string](hot.LRU, 50_000).
+					WithTTL(autoRouterFailedModelTTL).
+					WithJanitor().
+					Build()
+			},
+		})
+	})
+	return autoFailedModelsCache
+}
+
+// ResolveAutoRetryModel 在单次 Auto 请求的上游尝试失败后从 Top-K 备选队列顺延或重调策略换模，
+// 跳过本次请求和所在会话失败过的模型。
 func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorouter.Result, bool) {
 	if !common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
 		return nil, false
@@ -34,79 +62,49 @@ func ResolveAutoRetryModel(c *gin.Context, candidates AutoCandidates) (*autorout
 	if len(failed) == 0 {
 		return nil, false
 	}
-	available := func(name string) bool { return candidates.Serves(name, false) }
+	sess := getAutoRouteSession(c)
+	if sess == nil || sess.effectiveStrategyID == "" {
+		return nil, false
+	}
+	return sess.resolveRemoteRetry(c, candidates, failed)
+}
+
+// RememberAutoRetrySuccess 保留兼容签名；多轮路由状态现统一由 RecordAutoSessionSuccess 按实际结算写入会话账本。
+func RememberAutoRetrySuccess(_ *gin.Context) {}
+
+// conversationFailedModels 读出会话失败名单：同一会话近期有请求失败过的模型。这次请求所有策略
+// （主策略、外部兜底、内置兜底和 Shadow）都不把它们当候选，请求内换模型也不回到它们。
+// 会话按 sessionID 认，与会话账本同一个标识，内置兜底策略沿用的"上一轮"刚失败时也就跳过了。
+// 剔除后 pool（内置兜底策略的完整模型池）里一个能服务的模型都不剩时返回 nil、照常选路，
+// 任何请求最后都还能落到某个模型上。
+func conversationFailedModels(c *gin.Context, tokenID int, sessionID string, pool []string, candidates AutoCandidates) []string {
+	if sessionID == "" {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(strconv.Itoa(tokenID) + "\x00" + sessionID))
+	key := hex.EncodeToString(sum[:])
+	c.Set(ginKeyAutoFailedModelsKey, key)
+	stored, found, _ := getAutoFailedModelsCache().Get(key)
+	if !found || len(stored) == 0 {
+		return nil
+	}
 	overridable := func(name string) bool { return candidates.Serves(name, true) }
-	policy := withoutFailedModels(autorouter_setting.GetAutoRouterSetting().Policy(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference)), failed)
-	routing := autorouter.Candidates{
-		Available: available, Overridable: overridable, Price: candidates.Price,
-		Why: candidates.Why, Costs: candidates.Costs, Metrics: candidates.Metrics,
-	}
-	if routing.Metrics == nil {
-		routing.Metrics = autoModelMetricsStore.Snapshot
-	}
-	initial := GetInitialAutoRouterResult(c)
-	var decision *autorouter.Decision
-	if initial != nil {
-		decision = initial.Decision
-	}
-	retryTrace := &autorouter.Trace{}
-	route, _, ok, pick := autorouter.SelectRoute(decision, nil, policy, routing, retryTrace)
-	if !ok {
-		return nil, false
-	}
-	serves := available
-	effortOverride := initial != nil && initial.EffortOverride
-	if effortOverride {
-		serves = overridable
-	}
-	resolved, effortInBody, ok := AutoServingModel(route.Model, route.Effort, serves)
-	if !ok {
-		return nil, false
-	}
-	result := &autorouter.Result{Route: route, ResolvedModel: resolved, EffortInBody: effortInBody, EffortOverride: effortOverride, Pick: pick, Decision: decision}
-	if initial != nil {
-		result.Source = initial.Source
-		result.Preference = initial.Preference
-		result.Jev = initial.Jev
-	}
-	if effortInBody {
-		result.EffortAction = autorouter.EffortKeep
-		if effortOverride {
-			support := CapabilityGateFromContext(c).EffortSupport(resolved, candidates.Channels(resolved))
-			result.AppliedEffort, result.EffortAction = support.Clamp(route.Effort)
-			CapabilityGateFromContext(c).OverrideReasoning(result.EffortAction, result.AppliedEffort)
+	remains := slices.ContainsFunc(pool, func(name string) bool {
+		if slices.Contains(stored, name) {
+			return false
 		}
+		_, _, ok := AutoServingModel(name, defaultMiddlewareEffort, overridable)
+		return ok
+	})
+	if !remains {
+		return nil
 	}
-	AppendAutoRouteRetryAttempt(c, result, retryTrace.Ladder)
-	c.Set(ginKeyAutoRouterResult, result)
-	return result, true
+	c.Set(ginKeyAutoFailedModels, slices.Clone(stored))
+	return stored
 }
 
-// RememberAutoRetrySuccess replaces the optimistically cached route with the
-// route that actually answered. Cache failures remain best-effort after success.
-func RememberAutoRetrySuccess(c *gin.Context) {
-	if !common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
-		return
-	}
-	result := GetAutoRouterResult(c)
-	if result == nil {
-		return
-	}
-	storage, err := common.GetBodyStorage(c)
-	if err != nil {
-		return
-	}
-	body, err := storage.Bytes()
-	if err != nil {
-		return
-	}
-	rememberAutoRoute(c, autorouter.ExtractInstruction(body), result, result.Decision.Classified())
-}
-
-// ExcludeAutoModel remembers the ranked base model a request failed on, with
-// all its effort variants. The rest of the request and, for
-// autoRouterFailedModelTTL, the next requests of the same conversation route
-// without it; other conversations are not affected.
+// ExcludeAutoModel 记下请求失败的基础模型（连同它的推理档位变体）：本次请求后面换模型不再选它，
+// 同一会话后续请求在 autoRouterFailedModelTTL 内也不选它，其他会话不受影响。
 func ExcludeAutoModel(c *gin.Context, modelName string) {
 	if !common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) || modelName == "" {
 		return
@@ -124,35 +122,18 @@ func ExcludeAutoModel(c *gin.Context, modelName string) {
 	if key == "" {
 		return
 	}
-	// Other requests of the conversation may have recorded failures since this
-	// one routed, so merge into what is stored now instead of overwriting it.
-	cache := getAutoRouterCache()
+	// 本次请求选路之后，同一会话的其他请求可能也记了失败，合并进现存的名单而不是覆盖它。
+	cache := getAutoFailedModelsCache()
 	stored := failed
-	if entry, found, _ := cache.Get(key); found {
-		stored = slices.Clone(entry.FailedModels)
+	if existing, found, _ := cache.Get(key); found {
+		stored = slices.Clone(existing)
 		for _, name := range failed {
 			if !slices.Contains(stored, name) {
 				stored = append(stored, name)
 			}
 		}
 	}
-	_ = cache.SetWithTTL(key, autoRouterEntry{FailedModels: stored}, autoRouterFailedModelTTL)
-}
-
-// withoutFailedModels removes failed models from every ranking, including the
-// default fallback, by their ranking entry. Matching the names a ranking entry
-// resolves to cannot tell a model whose name ends in an effort, such as
-// qwen3.7-max, from an effort variant of another model. Policy shares its
-// ranking slices with the global setting, so it filters copies.
-func withoutFailedModels(policy autorouter.Policy, failed []string) autorouter.Policy {
-	hasFailed := func(entry string) bool { return slices.Contains(failed, entry) }
-	policy.DefaultModels = slices.DeleteFunc(slices.Clone(policy.DefaultModels), hasFailed)
-	taskModels := make(map[string][]string, len(policy.TaskModels))
-	for task, entries := range policy.TaskModels {
-		taskModels[task] = slices.DeleteFunc(slices.Clone(entries), hasFailed)
-	}
-	policy.TaskModels = taskModels
-	return policy
+	_ = cache.SetWithTTL(key, stored, autoRouterFailedModelTTL)
 }
 
 func failedAutoModels(c *gin.Context) []string {

@@ -61,6 +61,8 @@ function secondsOf(date?: Date) {
   return date ? String(Math.floor(date.getTime() / 1000)) : ''
 }
 const JUDGMENTS = [
+  'remote',
+  'remote_failed',
   'live',
   'live_failed',
   'cache',
@@ -82,7 +84,7 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
   const [pageIndex, setPageIndex] = useState(0)
   const [viewing, setViewing] = useState('')
   const logsQuery = useRouteLogs(filters, pageIndex, scope)
-  const columns = useRouteLogColumns(setViewing)
+  const columns = useRouteLogColumns(setViewing, scope)
 
   const items = logsQuery.data?.items ?? EMPTY_ITEMS
   const { table } = useDataTable({
@@ -109,6 +111,8 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
       ...draft,
       request_id: draft.request_id.trim(),
       request_params: draft.request_params.trim(),
+      strategy: draft.strategy.trim(),
+      experiment: draft.experiment.trim(),
     })
   }
   const reset = () => {
@@ -177,6 +181,8 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
               }
             />
             {field('request_id', t('Request ID'))}
+            {scope === 'all' && field('strategy', t('Strategy'))}
+            {scope === 'all' && field('experiment', t('Experiment'))}
             {field('request_params', t('Request parameters'))}
             {scope === 'all' && field('user_id', t('User ID'))}
             {field('model', t('Model'))}

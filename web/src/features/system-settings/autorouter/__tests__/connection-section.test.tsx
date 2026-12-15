@@ -34,23 +34,19 @@ import { SettingsPageProvider } from '../../components/settings-page-context'
 import { ConnectionSection } from '../connection-section'
 import type { AutoRouterConnectionSource, AutoRouterSettings } from '../types'
 
-const settings: AutoRouterSettings = {
+const baseSettings: AutoRouterSettings = {
   'autorouter_setting.enabled': true,
-  'autorouter_setting.jev_endpoint': 'https://jev.example/v1/decisions',
-  'autorouter_setting.jev_model': '',
-  'autorouter_setting.jev_timeout_ms': 5000,
-  'autorouter_setting.max_runes': 2000,
-  'autorouter_setting.previous_max_runes': 500,
-  'autorouter_setting.cache_ttl_seconds': 7200,
   'autorouter_setting.max_retries': 10,
   'autorouter_setting.default_preference': 'balanced',
-  'autorouter_setting.preference_weights': '{}',
-  'autorouter_setting.continuation_task_change': 0.5,
-  'autorouter_setting.upgrade_benefit': 0.5,
-  'autorouter_setting.default_effort': 'medium',
-  'autorouter_setting.difficulty_efforts': ['low', 'medium', 'high', 'xhigh'],
-  'autorouter_setting.rank_refresh_enabled': true,
-  'autorouter_setting.rank_refresh_interval_hours': 24,
+  'autorouter_setting.strategies': JSON.stringify([
+    {
+      id: 'autorouter-v1',
+      type: 'remote_http',
+      endpoint: 'http://127.0.0.1:8310/v1/route',
+      timeout_ms: 1500,
+    },
+  ]),
+  'autorouter_setting.traffic_policy': '{"active_strategy":"autorouter-v1"}',
   'autorouter_setting.route_log_mode': 'decisions',
   'autorouter_setting.route_log_retention_days': 7,
 }
@@ -61,30 +57,27 @@ function Fixture(props: { values?: Partial<AutoRouterSettings> }) {
     <>
       <div ref={setContainer} />
       <SettingsPageProvider actionsContainer={container}>
-        <ConnectionSection settings={{ ...settings, ...props.values }} />
+        <ConnectionSection settings={{ ...baseSettings, ...props.values }} />
       </SettingsPageProvider>
     </>
   )
 }
 
-function mockStatus(jevApiKey: AutoRouterConnectionSource, jevReady = true) {
+function mockStatus(
+  catalogKeySource: AutoRouterConnectionSource = 'option',
+  strategyKeySources: Record<string, AutoRouterConnectionSource> = {}
+) {
   vi.spyOn(api, 'get').mockResolvedValue({
     data: {
       success: true,
       data: {
         enabled: true,
-        jev_ready: jevReady,
-        rank_keys_ready: false,
-        ranking_current: true,
-        taxonomy_version: '3',
-        rank_sources: {},
+        ready: true,
+        active_strategy: 'autorouter-v1',
+        strategy_count: 1,
+        strategy_key_sources: strategyKeySources,
         sources: {
-          jev_endpoint: jevReady ? 'option' : '',
-          jev_model: '',
-          jev_api_key: jevApiKey,
-          artificial_analysis_api_key: '',
-          design_arena_api_key: '',
-          openrouter_api_key: '',
+          catalog_api_key: catalogKeySource,
         },
       },
     },
@@ -106,123 +99,56 @@ beforeEach(() => {
   vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
 })
 
-test('saving writes only the classifier key that was typed and empties the field afterwards', async () => {
+test('saving writes only the catalog token when typed and clears the input afterwards', async () => {
   const user = userEvent.setup()
   mockStatus('option')
   renderSection()
 
-  const key = await screen.findByLabelText('Classifier API key')
+  const key = await screen.findByLabelText('Catalog read-only token')
   expect(key).toHaveValue('')
-  await user.type(key, 'sk-new-key')
+  await user.type(key, 'cat-new-token')
   await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
   await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
   expect(api.put).toHaveBeenCalledWith('/api/option/', {
-    key: 'autorouter_setting.jev_api_key',
-    value: 'sk-new-key',
+    key: 'autorouter_setting.catalog_api_key',
+    value: 'cat-new-token',
   })
   await waitFor(() => expect(key).toHaveValue(''))
 })
 
-test('saving with nothing changed writes nothing', async () => {
-  const user = userEvent.setup()
-  mockStatus('option')
-  renderSection()
-
-  await screen.findByLabelText('Classifier API key')
-  await user.click(screen.getByRole('button', { name: 'Save Changes' }))
-
-  await waitFor(() =>
-    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled()
-  )
-  expect(api.put).not.toHaveBeenCalled()
-})
-
-test('clearing a saved key asks first and then writes an empty value', async () => {
-  const user = userEvent.setup()
-  mockStatus('option')
-  renderSection()
-
-  await user.click(
-    await screen.findByRole('button', { name: 'Clear saved key' })
-  )
-  const dialog = await screen.findByRole('alertdialog')
-  expect(api.put).not.toHaveBeenCalled()
-
-  await user.click(within(dialog).getByRole('button', { name: 'Clear' }))
-
-  await waitFor(() =>
-    expect(api.put).toHaveBeenCalledWith('/api/option/', {
-      key: 'autorouter_setting.jev_api_key',
-      value: '',
-    })
-  )
-  await waitFor(() =>
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
-  )
-})
-
-test('a key that comes from the environment names its variable and offers no clear button', async () => {
-  mockStatus('env')
-  renderSection()
+test('enabled without any registered strategy warns the administrator', async () => {
+  mockStatus('', {})
+  renderSection({ 'autorouter_setting.strategies': '[]' })
 
   expect(
-    await screen.findByText(
-      'Using the JEV_API_KEY environment variable. A value entered here overrides it.'
-    )
+    await screen.findByText('No routing strategy service is registered')
   ).toBeVisible()
-  expect(
-    screen.queryByRole('button', { name: 'Clear saved key' })
-  ).not.toBeInTheDocument()
 })
 
-test('a timeout under 100 ms is rejected on the field and nothing is saved', async () => {
+test('adding a strategy writes strategies and patches strategy_api_key when a key is entered', async () => {
   const user = userEvent.setup()
   mockStatus('option')
   renderSection()
 
-  const timeout = await screen.findByLabelText('Classification timeout (ms)')
-  fireEvent.change(timeout, { target: { value: '50' } })
-  await user.click(screen.getByRole('button', { name: 'Save Changes' }))
-
-  await waitFor(() => expect(timeout).toHaveAttribute('aria-invalid', 'true'))
-  expect(api.put).not.toHaveBeenCalled()
-})
-
-test('enabled without any classifier endpoint warns, and typing an endpoint clears the warning', async () => {
-  const user = userEvent.setup()
-  mockStatus('', false)
-  renderSection({ 'autorouter_setting.jev_endpoint': '' })
-
-  expect(
-    await screen.findByText('No classifier endpoint is configured')
-  ).toBeVisible()
-
+  await user.click(await screen.findByRole('button', { name: 'Add strategy' }))
+  const dialog = await screen.findByRole('dialog')
+  await user.type(within(dialog).getByLabelText('Strategy ID'), 'algo-team-b')
   await user.type(
-    screen.getByLabelText('Classifier endpoint'),
-    'https://jev.example'
+    within(dialog).getByLabelText('Route endpoint URL'),
+    'http://algo-b.internal:9000/v1/route'
   )
-  await waitFor(() =>
-    expect(
-      screen.queryByText('No classifier endpoint is configured')
-    ).not.toBeInTheDocument()
-  )
-})
+  await user.type(within(dialog).getByLabelText('Strategy API key'), 'sk-b-1')
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
 
-test('saving a changed auto retry limit writes only that option', async () => {
-  const user = userEvent.setup()
-  mockStatus('option')
-  renderSection()
-
-  const limit = await screen.findByLabelText('Auto retry limit')
-  expect(limit).toHaveValue(10)
-  fireEvent.change(limit, { target: { value: '3' } })
-  await user.click(screen.getByRole('button', { name: 'Save Changes' }))
-
-  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
-  expect(api.put).toHaveBeenCalledWith('/api/option/', {
-    key: 'autorouter_setting.max_retries',
-    value: 3,
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2))
+  expect(api.put).toHaveBeenNthCalledWith(1, '/api/option/', {
+    key: 'autorouter_setting.strategies',
+    value: expect.stringContaining('"id":"algo-team-b"'),
+  })
+  expect(api.put).toHaveBeenNthCalledWith(2, '/api/option/', {
+    key: 'autorouter_setting.strategy_api_key',
+    value: '{"algo-team-b":"sk-b-1"}',
   })
 })
 

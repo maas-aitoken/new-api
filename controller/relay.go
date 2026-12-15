@@ -492,7 +492,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerInputTokens),
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
-		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, attemptOutcomeErr))
+		finishIn := finishInputFor(c, relayInfo, attemptOutcomeErr)
+		attemptSummary := attempt.Summary(finishIn.RelayFirstResponseTime)
+		outcome := attempt.Finish(c, finishIn)
 		// Failures the client caused say nothing about the model.
 		judgesModel := true
 		switch outcome {
@@ -522,6 +524,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if relayInfo.RetryIndex > 0 {
 				service.RememberAutoRetrySuccess(c)
 			}
+			service.RecordAutoSessionSuccess(c, attemptSummary, relayInfo.RetryIndex)
 			if outcome != attemptlog.OutcomeClientCancelled {
 				service.ResetChannelModelFailureConsecutive(channel.Id, relayInfo.OriginModelName)
 			}
@@ -546,6 +549,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		service.RecordAutoAttemptFailure(c, attemptSummary, newAPIError)
 		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
 		// Invalid reasoning settings are the client's own even though the

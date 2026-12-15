@@ -9,10 +9,10 @@ import (
 // instances. Successes and Failures count only outcomes attributable to the model.
 // TtftSumMs and TtftCount add up the measured times to first content.
 type MetricSample struct {
-	Successes int64
-	Failures  int64
-	TtftSumMs int64
-	TtftCount int64
+	Successes int64 `json:"successes"`
+	Failures  int64 `json:"failures"`
+	TtftSumMs int64 `json:"ttft_sum_ms,omitempty"`
+	TtftCount int64 `json:"ttft_count,omitempty"`
 }
 
 // Metrics records the relay attempt outcomes of ranked models, auto-routed or
