@@ -227,7 +227,14 @@ Success_i = 1                                  (Samples < 20)
 Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 ```
 
-客户端取消、参数错误、上下文超限和额度耗尽不计样本；超时、上游错误、异常截断等计失败，正常完成计成功。该统计独立于尝试日志开关和采样率。跨实例使用 Redis，Redis 不可用或读取失败时使用本节点内存窗口。
+一次失败只在换个模型能服务同一请求时计入，按下面的口径：
+
+- 参数错误：auto 请求计失败，因为模型名和推理档位由 auto 写进请求，这个模型拒了这次 auto 请求，也会拒下一次；客户端点名模型的请求不计，参数是客户端为这个模型写的，预测不了 auto 请求。上游说渠道没有这个模型（`model_not_found`）时不论哪种请求都计失败。
+- 客户端取消：auto 请求等了 60 秒仍没收到任何内容（流式的第一段内容，非流式的整个回答）就取消，计失败；60 秒内取消、收到内容后取消，以及点名请求的取消不计。成功的尝试里超过 98% 在 60 秒内给出了内容。
+- 上下文超限和额度耗尽不计样本。
+- 超时、上游错误、异常截断等计失败，正常完成计成功。
+
+该统计独立于尝试日志开关和采样率。跨实例使用 Redis，Redis 不可用或读取失败时使用本节点内存窗口。
 
 **参数**：`autorouter_setting.preference_weights`（偏好 → 完整策略）和 `default_preference`（默认 `balanced`）。三档默认原始强度见上表。改动即时生效。JSON 里没写的偏好或维度用内置值，直接写库的负数和 NaN 按 0，大于 1 按 1；设置接口会把五个存储值都限制在 0 到 1。所有画像共用同一套偏好策略；按令牌设的只有偏好这一档。
 
@@ -427,7 +434,7 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 | `pkg/autorouter/select.go`、`policy.go`、`trace.go` | `Candidates.Costs`：一次取齐比较成本；`Excluded` 的模型不参与比较；跳过原因 `scheduler_no_candidate`；`band` 多出成本惩罚、容量惩罚、成功率惩罚和 Utility 字段 |
 | `middleware/auto_route_cost.go`、`middleware/distributor.go` | 实现 `Costs`：调度器预览或原生规则定渠道、按首次命中的分组报价、乘渠道费用倍率，并复用同一批渠道计算容量；预览说没有渠道的模型记进这次请求的拒绝原因 |
 | `web/src/features/system-settings/autorouter/route-log/` | 候选表显示费用倍率、比较成本、成本惩罚、四个运行维度和 Utility；没用上调度器预览时在表上方说明原因，单个模型没用上时写在它的倍率下面 |
-| `pkg/autorouter/metrics.go`、`service/auto_model_metrics.go`、`controller/relay.go` | 按 base model 记录十五分钟结果样本；Redis 跨实例共享，读取失败退回节点内存；客户端取消、参数错误、上下文超限和额度耗尽不计结果样本 |
+| `pkg/autorouter/metrics.go`、`service/auto_model_metrics.go`、`controller/relay.go` | 按 base model 记录十五分钟结果样本；Redis 跨实例共享，读取失败退回节点内存；参数错误只计 auto 请求和 `model_not_found`，客户端取消只计 auto 请求等满 60 秒没收到内容的，上下文超限和额度耗尽不计结果样本 |
 | `pkg/autorouter/jev.go`、`setting/autorouter_setting/ranking_edit.go`、`config.go` | 第 8.1 节：`RankingProfiles()` 列出全部画像；`EditedRanking` 校验整份手工榜单、与当前榜单比出改动，返回要写的四项榜单和关掉的定时刷新；`Ranking.Profiles()` 是读写共用的画像列表；`encodeOptions` 与恢复内置共用 |
 | `controller/autorouter.go`、`controller/audit.go`、`router/api-router.go`、`middleware/access_token_routes.go` | `PUT /api/autorouter/ranking`（刷新进行中拒绝、审计 `autorouter.rank_edit`、访问令牌作用域 `option:write`）；`GET /api/autorouter/ranking` 按全部画像列出并给每个模型加 `served` |
 | `web/src/features/system-settings/autorouter/` | 榜单编辑（`ranking-viewer.tsx`、`ranking-table.tsx`、`ranking-add-dialog.tsx`，纯逻辑在 `ranking-draft.ts`）；状态卡标出手工编辑过的榜单，立即刷新前确认 |
