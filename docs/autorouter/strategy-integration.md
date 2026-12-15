@@ -26,7 +26,7 @@
   1. **硬过滤**：自动剔除不在 API Key 白名单、当前分组无启用渠道、未配置有效价格、不满足请求模态/工具硬约束（Capability Gate）、或本请求内已尝试失败的模型。**推给算法的 `candidates[]` 100% 是当下可合法调度的模型。**
   2. **多协议改写**：客户端可能是 `/v1/chat/completions`、`/v1/responses` 或 `/v1/messages`，算法只需返回统一的 `(model, effort_mode, effort)`，网关负责把模型名与推理参数改写进对应协议或映射到后缀变体渠道。
   3. **0ms 换模重试**：算法首轮返回有序 Top-K `decisions[]` 后，若首选模型上游返回 429 / 5xx / 非本地 400 拒答，网关默认直接在内存顺延第 2、3 个候选，无需再次发起请求（也可按策略开启重试重算）。
-  4. **高可用兜底**：算法服务超时、HTTP 非 200、主动弃权（`abstain`）或返回越权模型时，网关自动切至回退策略，不会因实验策略抖动中断线上流量。
+  4. **高可用兜底**：算法服务超时、HTTP 非 200、主动弃权（`abstain`）或返回越权模型时，网关先切至配置的回退策略，再不行由网关内置兜底策略 `builtin` 接手（规则见 5.4），不会因实验策略抖动中断线上流量。
 
 ---
 
@@ -36,7 +36,7 @@
 
 | 配置字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `id` | 必填 | 策略唯一标识（如 `team-b-router-v1`，最长 64 字符，不可为 `none`） |
+| `id` | 必填 | 策略唯一标识（如 `team-b-router-v1`，最长 64 字符，不可为保留值 `none` / `builtin`） |
 | `endpoint` | 必填 | 算法服务 HTTP/HTTPS 地址。若路径为空或 `/`（如 `http://router-svc:8310`），网关自动拼接 `/v1/route`；若带自定义路径（如 `http://router-svc:8000/api/route`）则原样请求 |
 | `timeout_ms` | `1500` | 单次 `POST /v1/route` 超时上限（范围 `50 ~ 30000` ms；Shadow 旁路模式下封顶 `2500` ms） |
 | 调用密钥 | 空 | 网关请求策略时携带 `Authorization: Bearer <key>`（支持在后台只写配置或绑定网关环境变量 `api_key_env`） |
@@ -445,6 +445,18 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
    - HTTP 状态码非 `200` 或响应非合法 JSON → `fallback_reason = "strategy_error"`
    - `abstain == true` → `fallback_reason = "abstained"`
    - `decisions` 为空，或所有条目均未通过上述候选/档位校验 → `fallback_reason = "invalid_decision"`
+   - 策略 ID 未注册 → `fallback_reason = "strategy_not_found"`；策略限定的 `candidate_models` 与本次候选没有交集 → `fallback_reason = "no_candidates"`
+
+### 5.4 网关内置兜底策略 `builtin`
+
+兜底顺序固定为：分流选中的主策略 → `fallback_strategy`（填 `none` 表示跳过）→ 内置 `builtin`。注册表为空时 `builtin` 直接就是主策略。选路日志里 `strategy_id = "builtin"`，`fallback_from` / `fallback_reason` 记第一个失败的策略和原因。
+
+`builtin` 只做最小干预，不调用任何外部服务：
+
+1. **沿用上一轮**：会话上一轮的模型仍在 `candidates` 里时排第一，推理处置也照上一轮（上一轮的档位已不在 `allowed_efforts` 里时改用最高档）。它作为兜底接手时读写的是主策略名下的会话账本，所以"上一轮"就是真实的上一轮，不管当时由谁选出；主策略恢复后看到的上一轮也是真实的，`session_memo` 原样保留。
+2. **按价格排其余候选**：用网关的混合单价（输入:输出按 3:1，含分组倍率）排序，能力优先（`capability`）从贵到便宜，其它偏好从便宜到贵；按次计价的模型排最后。
+3. **锁定最高档**：每个模型取 `allowed_efforts` 的最后一档；没有可写档位时，客户端推理字段能用就保留，不能用就去掉。
+4. 决策条数不超过 `max_retries + 1`，失败后按顺序 0ms 顺延。
 
 ---
 

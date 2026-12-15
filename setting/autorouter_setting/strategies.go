@@ -14,6 +14,11 @@ import (
 
 const (
 	StrategyTypeRemoteHTTP = "remote_http"
+	// StrategyTypeBuiltin 是网关进程内的兜底选路，只能通过保留 ID BuiltinStrategyID 引用，不可注册。
+	StrategyTypeBuiltin = "builtin"
+	// BuiltinStrategyID 是内置兜底策略的保留 ID：注册表为空时它就是主策略，
+	// 其余策略超时、报错、弃权或没有合法决策时最后由它选路。
+	BuiltinStrategyID = "builtin"
 
 	DefaultRemoteStrategyTimeoutMs = 1500
 	MinRemoteStrategyTimeoutMs     = 50
@@ -92,8 +97,8 @@ type ExperimentConfig struct {
 type TrafficPolicy struct {
 	// ActiveStrategy 是未命中白名单与实验桶时的默认主策略；未显式填写且仅注册了策略时默认取第一条策略。
 	ActiveStrategy string `json:"active_strategy,omitempty"`
-	// FallbackStrategy 是主策略超时、报错、弃权或返回非法候选时自动回退的稳定策略 ID；
-	// 空值或 "none" 表示禁用自动兜底直接报错。
+	// FallbackStrategy 是主策略超时、报错、弃权或返回非法候选时先回退的外部策略 ID；
+	// 空值或 "none" 表示不经外部兜底，直接交给内置兜底策略。
 	FallbackStrategy string            `json:"fallback_strategy,omitempty"`
 	ShadowStrategy   string            `json:"shadow_strategy,omitempty"`
 	ShadowStrategies []string          `json:"shadow_strategies,omitempty"`
@@ -122,7 +127,7 @@ func (p TrafficPolicy) EffectiveShadowStrategies() []string {
 	return out
 }
 
-// EffectiveActiveStrategy 返回当前默认生效的主策略 ID；若未显式填写但已注册策略则默认取首条策略。
+// EffectiveActiveStrategy 返回当前默认生效的主策略 ID：未显式填写时取首条注册策略，注册表为空时是内置兜底策略。
 func (s *AutoRouterSetting) EffectiveActiveStrategy() string {
 	if s == nil {
 		return ""
@@ -133,7 +138,7 @@ func (s *AutoRouterSetting) EffectiveActiveStrategy() string {
 	if len(s.Strategies) > 0 {
 		return strings.TrimSpace(s.Strategies[0].ID)
 	}
-	return ""
+	return BuiltinStrategyID
 }
 
 // Ready 报告网关是否已配置有效可调用的主选路策略。
@@ -153,6 +158,9 @@ func (s *AutoRouterSetting) LookupStrategy(id string) (StrategyConfig, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" || id == FallbackDisabled {
 		return StrategyConfig{}, false
+	}
+	if id == BuiltinStrategyID {
+		return StrategyConfig{ID: BuiltinStrategyID, Type: StrategyTypeBuiltin}, true
 	}
 	for _, cfg := range s.Strategies {
 		if strings.TrimSpace(cfg.ID) == id {
@@ -242,7 +250,7 @@ func validateStrategiesOption(raw string) error {
 	seen := map[string]bool{}
 	for _, item := range list {
 		id := strings.TrimSpace(item.ID)
-		if id == "" || id == FallbackDisabled || seen[id] {
+		if id == "" || id == FallbackDisabled || id == BuiltinStrategyID || seen[id] {
 			return common.NewMessage("Each custom strategy must have a unique non-reserved id")
 		}
 		if err := plainText(id, 64); err != nil {
@@ -317,6 +325,10 @@ func validateTrafficPolicyOption(raw string) error {
 	}
 	if len(policy.EffectiveShadowStrategies()) > MaxShadowStrategies {
 		return common.NewMessage("At most {{max}} shadow strategies can be enabled at once", map[string]any{"max": MaxShadowStrategies})
+	}
+	// 旁路暗跑只对比外部策略；内置兜底策略在线上本来就随时可用，不需要暗跑。
+	if slices.Contains(policy.EffectiveShadowStrategies(), BuiltinStrategyID) {
+		return common.NewMessage("Invalid strategy id {{id}}", map[string]any{"id": BuiltinStrategyID})
 	}
 	for _, rule := range policy.Allowlist {
 		if strings.TrimSpace(rule.StrategyID) == "" || rule.StrategyID == FallbackDisabled {

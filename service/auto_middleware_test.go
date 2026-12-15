@@ -361,3 +361,135 @@ func TestPluggableFallbackOnRogueModelAndTimeoutPlusShadowLog(t *testing.T) {
 	assert.Equal(t, "slow_algo", res2.FallbackFrom)
 	assert.Equal(t, "strategy_timeout", res2.FallbackReason)
 }
+
+func TestRouteBuiltinStrategyKeepsTheLastTurnAndOrdersTheRestByPrice(t *testing.T) {
+	candidates := []autorouter.CandidateRouteInfo{
+		{Model: "per-call", AllowsClientReasoning: true},
+		{Model: "pricey", AllowedEfforts: []string{"low", "high", "max"}, AllowsClientReasoning: true},
+		{Model: "cheap-b", AllowedEfforts: []string{"none", "medium"}},
+		{Model: "cheap-a", AllowsClientReasoning: true},
+		{Model: "no-think"},
+	}
+	prices := map[string]float64{"pricey": 9, "cheap-a": 1, "cheap-b": 1, "no-think": 3}
+	price := func(name string) (float64, bool) {
+		p, ok := prices[name]
+		return p, ok
+	}
+	cheapA := autorouter.DecisionItem{Model: "cheap-a", EffortMode: autorouter.EffortModeKeepClient, Reason: builtinReasonPriceOrder}
+	cheapB := autorouter.DecisionItem{Model: "cheap-b", EffortMode: autorouter.EffortModeSet, Effort: "medium", Reason: builtinReasonPriceOrder}
+	noThink := autorouter.DecisionItem{Model: "no-think", EffortMode: autorouter.EffortModeStrip, Reason: builtinReasonPriceOrder}
+	pricey := autorouter.DecisionItem{Model: "pricey", EffortMode: autorouter.EffortModeSet, Effort: "max", Reason: builtinReasonPriceOrder}
+	perCall := autorouter.DecisionItem{Model: "per-call", EffortMode: autorouter.EffortModeKeepClient, Reason: builtinReasonPriceOrder}
+
+	tests := []struct {
+		name       string
+		preference string
+		lastTurn   *autorouter.LastTurnLedger
+		limit      int
+		want       []autorouter.DecisionItem
+	}{
+		{"cheapest first at the highest effort, per-call priced last", autorouter.PreferenceBalanced, nil, 10,
+			[]autorouter.DecisionItem{cheapA, cheapB, noThink, pricey, perCall}},
+		{"capability reverses the price order", autorouter.PreferenceCapability, nil, 10,
+			[]autorouter.DecisionItem{pricey, noThink, cheapA, cheapB, perCall}},
+		{"the last turn's model and effort come first", autorouter.PreferenceBalanced,
+			&autorouter.LastTurnLedger{Model: "pricey", EffortMode: autorouter.EffortModeSet, Effort: "low"}, 10,
+			[]autorouter.DecisionItem{{Model: "pricey", EffortMode: autorouter.EffortModeSet, Effort: "low", Reason: builtinReasonPreviousTurn}, cheapA, cheapB, noThink, perCall}},
+		{"an effort no longer allowed falls back to the highest", autorouter.PreferenceBalanced,
+			&autorouter.LastTurnLedger{Model: "pricey", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"}, 10,
+			[]autorouter.DecisionItem{{Model: "pricey", EffortMode: autorouter.EffortModeSet, Effort: "max", Reason: builtinReasonPreviousTurn}, cheapA, cheapB, noThink, perCall}},
+		{"a last turn model that left the pool is ignored", autorouter.PreferenceBalanced,
+			&autorouter.LastTurnLedger{Model: "retired", EffortMode: autorouter.EffortModeKeepClient}, 10,
+			[]autorouter.DecisionItem{cheapA, cheapB, noThink, pricey, perCall}},
+		{"decisions stop at the retry budget", autorouter.PreferenceCost, nil, 2,
+			[]autorouter.DecisionItem{cheapA, cheapB}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &autorouter.RouteRequest{
+				Caller:     autorouter.CallerContext{AutoPreference: tt.preference},
+				Candidates: candidates,
+			}
+			if tt.lastTurn != nil {
+				req.SessionContext = &autorouter.SessionContext{LastTurn: tt.lastTurn}
+			}
+			assert.Equal(t, tt.want, routeBuiltinStrategy(req, price, tt.limit).Decisions)
+		})
+	}
+}
+
+// 没注册策略时由内置策略选路；外部策略挂掉时内置策略读写它名下的会话账本，沿用真实的上一轮，
+// 外部策略恢复后看到的上一轮也是内置策略那一轮。
+func TestBuiltinStrategyRoutesWithoutStrategiesAndKeepsTheSessionWhenTheRemoteFails(t *testing.T) {
+	setting := snapshotAndRestoreAutoSetting(t)
+	setting.Enabled = true
+	setting.MaxRetries = 3
+	setting.Strategies = nil
+	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{}
+
+	candidates := testAutoCandidates(
+		map[string][]int{"cheap": {1}, "cheap-high": {1}, "mid": {2}, "pricey": {3}, "pricey-xhigh": {3}},
+		map[string]float64{"cheap": 1, "cheap-high": 1, "mid": 2, "pricey": 9, "pricey-xhigh": 9},
+	)
+	chatBody := `{"model":"auto","messages":[{"role":"user","content":"hello"}]}`
+
+	res, err := ResolveAutoModel(newAutoTestGinContext(t, "/v1/chat/completions", chatBody, 1, 301, "default"), candidates)
+	require.NoError(t, err)
+	assert.Equal(t, autorouter_setting.BuiltinStrategyID, res.StrategyID)
+	assert.Equal(t, "cheap", res.Model)
+	assert.Equal(t, "cheap-high", res.ResolvedModel, "the cheapest model at its highest effort variant")
+	assert.Empty(t, res.FallbackFrom)
+
+	capabilityCtx := newAutoTestGinContext(t, "/v1/chat/completions", chatBody, 1, 302, "default")
+	common.SetContextKey(capabilityCtx, constant.ContextKeyTokenAutoPreference, autorouter.PreferenceCapability)
+	res, err = ResolveAutoModel(capabilityCtx, candidates)
+	require.NoError(t, err)
+	assert.Equal(t, "pricey-xhigh", res.ResolvedModel)
+
+	var down atomic.Bool
+	var lastSeen atomic.Pointer[autorouter.RouteRequest]
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req autorouter.RouteRequest
+		require.NoError(t, common.DecodeJson(r.Body, &req))
+		lastSeen.Store(&req)
+		if down.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"decisions":[{"model":"mid","effort_mode":"keep_client"}]}`))
+	}))
+	defer remote.Close()
+	setting.Strategies = []autorouter_setting.StrategyConfig{{ID: "team_b", Type: autorouter_setting.StrategyTypeRemoteHTTP, Endpoint: remote.URL, TimeoutMs: 1000}}
+	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "team_b", FallbackStrategy: autorouter_setting.FallbackDisabled}
+	sessionBody := `{"model":"auto","metadata":{"user_id":{"session_id":"sess-builtin-1"}},"messages":[{"role":"user","content":"fix the flaky test"}]}`
+
+	turn1 := newAutoTestGinContext(t, "/v1/messages", sessionBody, 2, 303, "default")
+	res, err = ResolveAutoModel(turn1, candidates)
+	require.NoError(t, err)
+	assert.Equal(t, "team_b", res.StrategyID)
+	assert.Equal(t, "mid", res.Model)
+	RecordAutoSessionSuccess(turn1, attemptlog.AttemptSummary{ChannelID: 2, UsageKnown: true}, 0)
+
+	down.Store(true)
+	turn2 := newAutoTestGinContext(t, "/v1/messages", sessionBody, 2, 303, "default")
+	res, err = ResolveAutoModel(turn2, candidates)
+	require.NoError(t, err)
+	assert.Equal(t, autorouter_setting.BuiltinStrategyID, res.StrategyID)
+	assert.Equal(t, "team_b", res.FallbackFrom)
+	assert.Equal(t, "strategy_error", res.FallbackReason)
+	assert.Equal(t, "mid", res.Model, "the built-in strategy keeps the model the session used last turn instead of the cheapest")
+	assert.Equal(t, autorouter.SourceInherit, res.Source)
+	assert.False(t, res.EffortOverride, "and keeps the client's reasoning as the last turn did")
+	RecordAutoSessionSuccess(turn2, attemptlog.AttemptSummary{ChannelID: 2, UsageKnown: true}, 0)
+
+	down.Store(false)
+	turn3 := newAutoTestGinContext(t, "/v1/messages", sessionBody, 2, 303, "default")
+	_, err = ResolveAutoModel(turn3, candidates)
+	require.NoError(t, err)
+	seen := lastSeen.Load()
+	require.NotNil(t, seen)
+	require.NotNil(t, seen.SessionContext)
+	require.NotNil(t, seen.SessionContext.LastTurn)
+	assert.Equal(t, 3, seen.SessionContext.TurnCount, "the recovered strategy sees the turn the built-in strategy served")
+	assert.Equal(t, "mid", seen.SessionContext.LastTurn.Model)
+}

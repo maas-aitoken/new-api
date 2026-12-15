@@ -1014,7 +1014,8 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 		rejected bool
 	}{
 		{name: "a pool with a ranked model", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "ranked-model,private-model"}},
-		{name: "a pool with only unranked models", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "private-model,auto"}, rejected: true},
+		{name: "a pool outside every strategy's candidates is routed by the built-in strategy", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "private-model,auto"}},
+		{name: "a pool holding nothing but auto", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "auto"}, rejected: true},
 		{name: "no pool", request: map[string]any{"routing_mode": "smart"}},
 		{name: "a locked key may hold unranked models", request: map[string]any{"routing_mode": "fixed", "model_limits_enabled": true, "model_limits": "private-model"}},
 		{name: "a hybrid key may hold unranked models for direct calls", request: map[string]any{"routing_mode": "hybrid", "model_limits_enabled": true, "model_limits": "private-model"}},
@@ -1047,7 +1048,7 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 		token := seedToken(t, db, 1, "smart-pool", "smart-pool-key")
 		require.NoError(t, db.Model(token).UpdateColumns(map[string]any{"routing_mode": "smart"}).Error)
 		body := map[string]any{"id": token.Id, "name": "smart-pool", "expired_time": -1, "unlimited_quota": true,
-			"model_limits_enabled": true, "model_limits": "private-model"}
+			"model_limits_enabled": true, "model_limits": "auto"}
 		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
 		UpdateToken(ctx)
 

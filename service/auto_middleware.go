@@ -252,54 +252,8 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 	}
 	c.Set(ginKeyAutoRouteSession, sess)
 
-	primaryCfg, exists := setting.LookupStrategy(assign.StrategyID)
-	if !exists {
-		if assign.FallbackID != "" && assign.FallbackID != autorouter_setting.FallbackDisabled {
-			if fallbackCfg, fbOK := setting.LookupStrategy(assign.FallbackID); fbOK {
-				sess.fallbackFrom = assign.StrategyID
-				sess.fallbackReason = "strategy_not_found"
-				sess.effectiveStrategyID = fallbackCfg.ID
-				primaryCfg = fallbackCfg
-				exists = true
-			}
-		}
-		if !exists {
-			errMsg := "auto router has no configured strategy"
-			if assign.StrategyID != "" {
-				errMsg = "configured auto strategy not found: " + assign.StrategyID
-			}
-			return failPluggableRoute(c, assign, assign.StrategyID, "", sess, errors.New(errMsg))
-		}
-	}
-	sess.strategyCfg = primaryCfg
-
 	otelRuntime := observability.FromContext(c.Request.Context())
 	routeCtx, routeSpan := otelRuntime.StartAutoRouter(c.Request.Context())
-
-	req := sess.buildRouteRequest(c, setting, primaryCfg.ID, autorouter.RunModeLive, candidates, nil, nil)
-	if len(req.Candidates) == 0 {
-		pool := discoverStrategyModelPool(primaryCfg, candidates)
-		trace := &autorouter.Trace{
-			Request:    buildRequestTraceFromPayload(protocol, instruction, false),
-			Judgment:   autorouter.JudgmentUnroutable,
-			Unroutable: explainPoolUnroutable(pool, candidates.Why),
-		}
-		err := errors.New("auto router found no available model for this token and group")
-		result := &autorouter.Result{
-			Source:         autorouter.SourceRemote,
-			Preference:     req.Caller.AutoPreference,
-			StrategyID:     primaryCfg.ID,
-			ExperimentID:   assign.ExperimentID,
-			Variant:        assign.Variant,
-			FallbackFrom:   sess.fallbackFrom,
-			FallbackReason: sess.fallbackReason,
-			Trace:          trace,
-		}
-		otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: err, Output: result})
-		langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
-		recordAutoRouteWithMeta(c, result, err, langfuseURL, sess.logMeta(), nil)
-		return result, err
-	}
 
 	type shadowTarget struct {
 		id  string
@@ -312,86 +266,117 @@ func executePluggableAutoModel(c *gin.Context, candidates AutoCandidates) (*auto
 		}
 	}
 
-	started := time.Now()
-	resp, callErr := callRemoteHTTPStrategy(routeCtx, setting, primaryCfg, req)
-	latencyMs := time.Since(started).Milliseconds()
+	// 依次尝试分流选中的主策略、配置的外部兜底策略和内置兜底策略：前一个未注册、没有候选、超时、
+	// 报错、弃权或没有合法决策时换下一个。fallback_from / fallback_reason 记第一个失败的策略和原因。
+	noteFailure := func(id, reason string) {
+		if sess.fallbackFrom == "" {
+			sess.fallbackFrom, sess.fallbackReason = id, reason
+		}
+	}
+	var lastReq *autorouter.RouteRequest
+	var lastCfg autorouter_setting.StrategyConfig
+	var lastErr error
+	tried := map[string]bool{}
+	for _, id := range []string{assign.StrategyID, assign.FallbackID, autorouter_setting.BuiltinStrategyID} {
+		if id == "" || id == autorouter_setting.FallbackDisabled || tried[id] {
+			continue
+		}
+		tried[id] = true
+		cfg, ok := setting.LookupStrategy(id)
+		if !ok {
+			noteFailure(id, "strategy_not_found")
+			continue
+		}
+		sess.effectiveStrategyID, sess.strategyCfg = cfg.ID, cfg
+		req := sess.buildRouteRequest(c, setting, cfg.ID, autorouter.RunModeLive, candidates, nil, nil)
+		lastReq, lastCfg = req, cfg
+		if len(req.Candidates) == 0 {
+			noteFailure(cfg.ID, "no_candidates")
+			continue
+		}
 
-	validated, fallbackReason := sess.validateDecisions(resp, callErr, req.Candidates, candidates)
-	if len(validated) == 0 {
+		started := time.Now()
+		var resp *autorouter.RouteResponse
+		var callErr error
+		if cfg.Type == autorouter_setting.StrategyTypeBuiltin {
+			builtin := routeBuiltinStrategy(req, candidates.Price, setting.MaxRetries+1)
+			resp = &builtin
+		} else {
+			resp, callErr = callRemoteHTTPStrategy(routeCtx, setting, cfg, req)
+		}
+		latencyMs := time.Since(started).Milliseconds()
+		validated, reason := sess.validateDecisions(resp, callErr, req.Candidates, candidates)
+		if len(validated) > 0 {
+			result, err := sess.finalizeRemotePick(c, req, resp, validated, latencyMs, candidates, "")
+			if err == nil {
+				otelRuntime.FinishObservation(routeSpan, observability.Observation{
+					Output: result,
+					Metadata: map[string]string{
+						"strategy_id":     sess.effectiveStrategyID,
+						"experiment_id":   assign.ExperimentID,
+						"variant":         assign.Variant,
+						"fallback_from":   sess.fallbackFrom,
+						"fallback_reason": sess.fallbackReason,
+						"route_model":     result.Model,
+						"resolved_model":  result.ResolvedModel,
+					},
+				})
+				if tracker := getAutoRouteTracker(c); tracker != nil {
+					if langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan); langfuseURL != "" {
+						tracker.langfuseTraceURL = langfuseURL
+					}
+					tracker.setShadowOrder(assign.ShadowStrategyIDs)
+				}
+				for _, sh := range shadowSnapshots {
+					if sh.id != cfg.ID {
+						launchShadowStrategy(c, setting, sh.id, sh.req, result.Model)
+					}
+				}
+				return result, nil
+			}
+			callErr, reason = err, "invalid_decision"
+		}
 		if reqErr := c.Request.Context().Err(); reqErr != nil {
 			otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: reqErr})
 			return nil, reqErr
 		}
-		// 主策略超时、故障、弃权或没有返回任何合法可行模型：若配置了另一稳定兜底策略则自动回退调用。
-		if assign.FallbackID != "" && assign.FallbackID != autorouter_setting.FallbackDisabled && assign.FallbackID != primaryCfg.ID {
-			if fallbackCfg, ok := setting.LookupStrategy(assign.FallbackID); ok {
-				otelRuntime.FinishObservation(routeSpan, observability.Observation{
-					Err: callErr,
-					Metadata: map[string]string{
-						"strategy_id":     primaryCfg.ID,
-						"fallback_to":     fallbackCfg.ID,
-						"fallback_reason": fallbackReason,
-					},
-				})
-				sess.fallbackFrom = primaryCfg.ID
-				sess.fallbackReason = fallbackReason
-				sess.effectiveStrategyID = fallbackCfg.ID
-				sess.strategyCfg = fallbackCfg
-				fbReq := sess.buildRouteRequest(c, setting, fallbackCfg.ID, autorouter.RunModeLive, candidates, nil, nil)
-				fbStart := time.Now()
-				fbResp, fbErr := callRemoteHTTPStrategy(c.Request.Context(), setting, fallbackCfg, fbReq)
-				fbLatency := time.Since(fbStart).Milliseconds()
-				if fbValid, _ := sess.validateDecisions(fbResp, fbErr, fbReq.Candidates, candidates); len(fbValid) > 0 {
-					res, err := sess.finalizeRemotePick(c, fbReq, fbResp, fbValid, fbLatency, candidates, "")
-					if err == nil {
-						if tracker := getAutoRouteTracker(c); tracker != nil {
-							tracker.setShadowOrder(assign.ShadowStrategyIDs)
-						}
-						for _, sh := range shadowSnapshots {
-							if sh.id != fallbackCfg.ID {
-								launchShadowStrategy(c, setting, sh.id, sh.req, res.Model)
-							}
-						}
-					}
-					return res, err
-				}
-			}
+		noteFailure(cfg.ID, reason)
+		lastErr = callErr
+		if lastErr == nil {
+			lastErr = fmt.Errorf("auto strategy %s failed (%s)", cfg.ID, reason)
 		}
+	}
 
-		if callErr == nil {
-			callErr = fmt.Errorf("auto strategy %s failed (%s)", primaryCfg.ID, fallbackReason)
+	if lastReq != nil && len(lastReq.Candidates) == 0 {
+		// 内置兜底策略看的是不限候选的完整模型池，它也没有候选时按它的池子解释原因。
+		pool := discoverStrategyModelPool(lastCfg, candidates)
+		trace := &autorouter.Trace{
+			Request:    buildRequestTraceFromPayload(protocol, instruction, false),
+			Judgment:   autorouter.JudgmentUnroutable,
+			Unroutable: explainPoolUnroutable(pool, candidates.Why),
 		}
-		otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: callErr})
+		err := errors.New("auto router found no available model for this token and group")
+		result := &autorouter.Result{
+			Source:         autorouter.SourceRemote,
+			Preference:     lastReq.Caller.AutoPreference,
+			StrategyID:     lastCfg.ID,
+			ExperimentID:   assign.ExperimentID,
+			Variant:        assign.Variant,
+			FallbackFrom:   sess.fallbackFrom,
+			FallbackReason: sess.fallbackReason,
+			Trace:          trace,
+		}
+		otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: err, Output: result})
 		langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
-		return failPluggableRoute(c, assign, primaryCfg.ID, langfuseURL, sess, callErr)
+		recordAutoRouteWithMeta(c, result, err, langfuseURL, sess.logMeta(), nil)
+		return result, err
 	}
-
-	langfuseURL := ""
-	result, err := sess.finalizeRemotePick(c, req, resp, validated, latencyMs, candidates, langfuseURL)
-	otelRuntime.FinishObservation(routeSpan, observability.Observation{
-		Err:    err,
-		Output: result,
-		Metadata: map[string]string{
-			"strategy_id":    sess.effectiveStrategyID,
-			"experiment_id":  assign.ExperimentID,
-			"variant":        assign.Variant,
-			"route_model":    result.Model,
-			"resolved_model": result.ResolvedModel,
-		},
-	})
-	langfuseURL = otelRuntime.LangfuseObservationURL(routeSpan)
-	if tracker := getAutoRouteTracker(c); tracker != nil && langfuseURL != "" {
-		tracker.langfuseTraceURL = langfuseURL
+	if lastErr == nil {
+		lastErr = errors.New("auto router has no usable strategy")
 	}
-	if err == nil {
-		if tracker := getAutoRouteTracker(c); tracker != nil {
-			tracker.setShadowOrder(assign.ShadowStrategyIDs)
-		}
-		for _, sh := range shadowSnapshots {
-			launchShadowStrategy(c, setting, sh.id, sh.req, result.Model)
-		}
-	}
-	return result, err
+	otelRuntime.FinishObservation(routeSpan, observability.Observation{Err: lastErr})
+	langfuseURL := otelRuntime.LangfuseObservationURL(routeSpan)
+	return failPluggableRoute(c, assign, sess.effectiveStrategyID, langfuseURL, sess, lastErr)
 }
 
 func failPluggableRoute(
@@ -423,6 +408,16 @@ func failPluggableRoute(
 	}
 	recordAutoRouteWithMeta(c, result, err, langfuseURL, meta, nil)
 	return result, err
+}
+
+// ledgerStrategyID 返回会话账本归属的策略。内置兜底策略接手时记在分流选中的策略名下：
+// 它读到的上一轮就是真实的上一轮（不管当时是谁选的），可以原样沿用；主策略恢复后看到的上一轮也是真实的。
+// 内置策略不写 session_memo，账本里主策略的 memo 会原样保留。
+func (s *autoRouteSession) ledgerStrategyID(strategyID string) string {
+	if strategyID == autorouter_setting.BuiltinStrategyID && s.assignment.StrategyID != "" {
+		return s.assignment.StrategyID
+	}
+	return strategyID
 }
 
 func (s *autoRouteSession) logMeta() map[string]string {
@@ -542,7 +537,7 @@ func (s *autoRouteSession) buildRouteRequest(
 	inspection := autorouter.InspectAndSanitizePrompt(s.originalBody, s.protocol, windowSpec)
 
 	sessCtx, sysUnchanged, toolsUnchanged, matchedBytes := buildSessionAndPrefixSignals(
-		strategyID, tokenID, s.sessionID, s.instruction, s.prefixHashes, s.totalPromptBytes, nowMs,
+		s.ledgerStrategyID(strategyID), tokenID, s.sessionID, s.instruction, s.prefixHashes, s.totalPromptBytes, nowMs,
 	)
 
 	rectified := buildRectifiedCandidates(
@@ -947,6 +942,13 @@ func (s *autoRouteSession) materializeDecision(
 		return nil, false
 	}
 
+	source := autorouter.SourceRemote
+	if s.strategyCfg.Type == autorouter_setting.StrategyTypeBuiltin {
+		source = autorouter.SourceDefault
+		if item.Reason == builtinReasonPreviousTurn {
+			source = autorouter.SourceInherit
+		}
+	}
 	res := &autorouter.Result{
 		Route: autorouter.Route{
 			Profile: taskType,
@@ -954,7 +956,7 @@ func (s *autoRouteSession) materializeDecision(
 			Effort:  desiredEffort,
 		},
 		ResolvedModel:     resolved,
-		Source:            autorouter.SourceRemote,
+		Source:            source,
 		Preference:        preference,
 		StrategyID:        s.effectiveStrategyID,
 		ExperimentID:      s.assignment.ExperimentID,
@@ -1175,7 +1177,7 @@ func RecordAutoSessionSuccess(c *gin.Context, summary attemptlog.AttemptSummary,
 
 	if sess != nil {
 		if sess.effectiveStrategyID != "" {
-			strategyID = sess.effectiveStrategyID
+			strategyID = sess.ledgerStrategyID(sess.effectiveStrategyID)
 		}
 		instruction = sess.instruction
 		sessionID = sess.sessionID

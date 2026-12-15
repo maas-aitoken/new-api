@@ -45,41 +45,30 @@ func AutoRouterProtocol(path string) (protocol autorouter.Protocol, ok bool) {
 	return "", false
 }
 
-// AutoRouterListed 报告模型池 visible 是否包含可由已注册 Auto 策略选出的模型。
-// 若存在未限制 candidate_models 的策略，任何非空模型池均可解析；若所有策略均限定了候选模型，
-// 则要求至少一个候选基础模型（或其推理档位后缀变体）在 visible 中可用。
+// AutoRouterListed 报告模型池 visible 里是否有 auto 能选的模型。内置兜底策略不额外限定候选模型，
+// 外部策略都选不出时也由它选路，所以池子里只要有任意一个真实模型就可以列出 auto。
 func AutoRouterListed(visible []string) bool {
-	setting := autorouter_setting.GetAutoRouterSetting()
-	if !setting.Enabled || len(setting.Strategies) == 0 || slices.Contains(visible, autorouter.AutoModel) {
+	if !autorouter_setting.GetAutoRouterSetting().Enabled || slices.Contains(visible, autorouter.AutoModel) {
 		return false
 	}
-	hasAnyModel := slices.ContainsFunc(visible, func(m string) bool {
-		m = strings.TrimSpace(m)
-		return m != "" && m != autorouter.AutoModel
+	return slices.ContainsFunc(visible, func(m string) bool {
+		return strings.TrimSpace(m) != ""
 	})
-	if !hasAnyModel {
-		return false
-	}
-	isVisible := func(m string) bool { return slices.Contains(visible, m) }
-	for _, cfg := range setting.Strategies {
-		if len(cfg.CandidateModels) == 0 {
-			return true
-		}
-		if slices.ContainsFunc(cfg.CandidateModels, func(m string) bool {
-			return autorouter.ModelAvailable(strings.TrimSpace(m), isVisible)
-		}) {
-			return true
-		}
-	}
-	return false
 }
 
 // AutoRankedModel 返回请求模型在 5 分钟成功率统计中归属的基础模型名，供 /api/autorouter/catalog 导出。
+// 内置兜底策略不限候选模型，所以每个模型都计入；策略显式登记的候选名（如 gpt-5.1-codex-max）按原名计，
+// 不把看起来像档位的尾巴剥掉。
 func AutoRankedModel(name string) string {
 	setting := autorouter_setting.GetAutoRouterSetting()
 	name = strings.TrimSpace(name)
-	if !setting.Enabled || len(setting.Strategies) == 0 || name == "" || name == autorouter.AutoModel {
+	if !setting.Enabled || name == "" || name == autorouter.AutoModel {
 		return ""
+	}
+	for _, cfg := range setting.Strategies {
+		if slices.Contains(cfg.CandidateModels, name) {
+			return name
+		}
 	}
 	base := reasoning.BaseModelName(name)
 	if base == "" {
@@ -88,23 +77,7 @@ func AutoRankedModel(name string) string {
 	if idx := strings.LastIndex(base, "-"); idx > 0 && slices.Contains(autorouter.Efforts(), base[idx+1:]) {
 		base = base[:idx]
 	}
-	unrestricted := false
-	for _, cfg := range setting.Strategies {
-		if len(cfg.CandidateModels) == 0 {
-			unrestricted = true
-			continue
-		}
-		if slices.Contains(cfg.CandidateModels, name) {
-			return name
-		}
-		if base != name && slices.Contains(cfg.CandidateModels, base) {
-			return base
-		}
-	}
-	if unrestricted {
-		return base
-	}
-	return ""
+	return base
 }
 
 // AutoCandidates 由分发中间件提供，回答一个候选模型在当前令牌、分组、能力门控与定价下的可用性。

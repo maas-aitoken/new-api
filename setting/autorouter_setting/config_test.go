@@ -21,7 +21,8 @@ func TestMiddlewareDefaultsAndOptionReload(t *testing.T) {
 	assert.Equal(t, autorouter.PreferenceBalanced, setting.DefaultPreference)
 	assert.Equal(t, RouteLogDecisions, setting.RouteLogMode)
 	assert.Equal(t, DefaultRouteLogRetentionDays, setting.RouteLogRetentionDays)
-	assert.False(t, setting.Ready())
+	assert.Equal(t, BuiltinStrategyID, setting.EffectiveActiveStrategy(), "an empty registry routes through the built-in strategy")
+	assert.True(t, setting.Ready())
 
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
 		"autorouter_setting.enabled":                  "true",
@@ -98,6 +99,7 @@ func TestValidateOption(t *testing.T) {
 		{"autorouter_setting.strategy_api_key", `{"algo_b":"bad\nkey"}`, false},
 		{"autorouter_setting.strategies", `[{"id":"algo_b","type":"remote_http","endpoint":"http://127.0.0.1:8310/v1/route","timeout_ms":1200,"messages_mode":"window","head_messages":2,"tail_messages":3}]`, true},
 		{"autorouter_setting.strategies", `[{"id":"none","type":"remote_http","endpoint":"http://127.0.0.1:8310"}]`, false},
+		{"autorouter_setting.strategies", `[{"id":"builtin","type":"remote_http","endpoint":"http://127.0.0.1:8310"}]`, false},
 		{"autorouter_setting.strategies", `[{"id":"algo_b","type":"remote_http","endpoint":"ftp://127.0.0.1:8310"}]`, false},
 		{"autorouter_setting.strategies", `[{"id":"algo_b","type":"remote_http","endpoint":"http://127.0.0.1:8310","messages_mode":"window","head_messages":0,"tail_messages":0}]`, false},
 		{"autorouter_setting.traffic_policy", `{"active_strategy":"autorouter_v1","fallback_strategy":"autorouter_v1","shadow_strategies":["algo_b","algo_c"],"allowlist":[{"token_ids":[7],"strategy_id":"algo_b"}],"experiment":{"id":"exp1","unit":"token","buckets":[{"variant":"control","strategy_id":"autorouter_v1","weight_bps":5000},{"variant":"treatment","strategy_id":"algo_b","weight_bps":5000}]}}`, true},
@@ -106,6 +108,8 @@ func TestValidateOption(t *testing.T) {
 		{"autorouter_setting.traffic_policy", `{"active_strategy":"autorouter_v1","shadow_strategies":["s1","s1"]}`, false},
 		{"autorouter_setting.traffic_policy", `{"active_strategy":"autorouter_v1","fallback_strategy":"none"}`, true},
 		{"autorouter_setting.traffic_policy", `{"active_strategy":"none"}`, false},
+		{"autorouter_setting.traffic_policy", `{"active_strategy":"builtin","fallback_strategy":"builtin"}`, true},
+		{"autorouter_setting.traffic_policy", `{"active_strategy":"autorouter_v1","shadow_strategies":["builtin"]}`, false},
 		{"autorouter_setting.traffic_policy", `{"experiment":{"id":"exp1","buckets":[{"variant":"a","strategy_id":"s1","weight_bps":6000},{"variant":"b","strategy_id":"s2","weight_bps":5000}]}}`, false},
 		{"other_setting.enabled", "yes", true},
 	}

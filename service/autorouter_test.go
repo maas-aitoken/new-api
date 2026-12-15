@@ -331,7 +331,8 @@ func TestEncodeAutoRouteDetailShrinksToFit(t *testing.T) {
 	})
 }
 
-func TestAutoRouterListedOnlyWhenResolvable(t *testing.T) {
+// 内置兜底策略能选池子里的任何对话模型，所以只要池子非空就列出 auto，与外部策略的 candidate_models 无关。
+func TestAutoRouterListedWheneverThePoolHasAModel(t *testing.T) {
 	setting := autorouter_setting.GetAutoRouterSetting()
 	saved := *setting
 	t.Cleanup(func() { *setting = saved })
@@ -340,13 +341,15 @@ func TestAutoRouterListedOnlyWhenResolvable(t *testing.T) {
 		ID:              "s1",
 		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
 		Endpoint:        "http://127.0.0.1:8310/v1/route",
-		CandidateModels: []string{"coder", "general", "chat"},
+		CandidateModels: []string{"coder"},
 	}}
 
-	assert.True(t, AutoRouterListed([]string{"other", "coder-high"}), "an effort variant makes its model resolvable")
-	assert.True(t, AutoRouterListed([]string{"general"}))
-	assert.False(t, AutoRouterListed([]string{"other", "coder-turbo"}))
+	assert.True(t, AutoRouterListed([]string{"other"}), "a model outside every strategy's candidate list is still routed by the built-in strategy")
 	assert.False(t, AutoRouterListed([]string{"auto", "chat"}), "a real auto model is listed already")
+	assert.False(t, AutoRouterListed(nil))
+
+	setting.Strategies = nil
+	assert.True(t, AutoRouterListed([]string{"chat"}), "no registered strategy still routes through the built-in one")
 
 	setting.Enabled = false
 	assert.False(t, AutoRouterListed([]string{"chat"}))
@@ -549,7 +552,7 @@ func TestAutoRouteLogRecordsModelRetriesAndFinalOutcome(t *testing.T) {
 	})
 }
 
-func TestAutoRankedModelCountsDirectRequestsOfRankedModels(t *testing.T) {
+func TestAutoRankedModelCountsDirectRequests(t *testing.T) {
 	setting := autorouter_setting.GetAutoRouterSetting()
 	saved := *setting
 	t.Cleanup(func() { *setting = saved })
@@ -558,7 +561,7 @@ func TestAutoRankedModelCountsDirectRequestsOfRankedModels(t *testing.T) {
 		ID:              "s1",
 		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
 		Endpoint:        "http://127.0.0.1:8310/v1/route",
-		CandidateModels: []string{"coder", "general", "chat", "gpt-5.1-codex-max"},
+		CandidateModels: []string{"coder", "gpt-5.1-codex-max"},
 	}}
 
 	tests := []struct {
@@ -566,12 +569,11 @@ func TestAutoRankedModelCountsDirectRequestsOfRankedModels(t *testing.T) {
 		want string
 	}{
 		{"coder", "coder"},
-		{"general", "general"},
 		{"coder-high", "coder"},
 		{"chat-none", "chat"},
 		{"gpt-5.1-codex-max", "gpt-5.1-codex-max"},
-		{"coder-turbo", ""},
-		{"unranked", ""},
+		{"coder-turbo", "coder-turbo"},
+		{"unranked", "unranked"},
 		{"", ""},
 	}
 	for _, tt := range tests {
