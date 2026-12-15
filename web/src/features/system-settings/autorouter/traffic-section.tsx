@@ -158,7 +158,7 @@ export function TrafficSection(props: TrafficSectionProps) {
     () => [
       {
         value: FALLBACK_DISABLED,
-        label: t('Disable fallback (return error)'),
+        label: t('Built-in strategy only'),
       },
       ...strategyOptions,
     ],
@@ -354,7 +354,7 @@ export function TrafficSection(props: TrafficSectionProps) {
                   <Label>{t('Fallback strategy')}</Label>
                   <LearnMore>
                     {t(
-                      'Automatically invoked when the primary strategy times out, errors, abstains, or returns no valid candidate.'
+                      'Invoked when the primary strategy times out, errors, abstains, or returns no valid candidate. If this one fails too, the built-in strategy routes the request.'
                     )}
                   </LearnMore>
                 </div>

@@ -315,7 +315,7 @@ export function ConnectionSection(props: ConnectionSectionProps) {
                 </AlertTitle>
                 <AlertDescription>
                   {t(
-                    'Register at least one HTTP routing service below (for example autorouterd) before sending "auto" traffic.'
+                    'Until one is registered, auto requests are routed by the built-in fallback strategy: it keeps the model the session used last turn, otherwise ranks models by price at their highest reasoning effort.'
                   )}
                 </AlertDescription>
               </Alert>

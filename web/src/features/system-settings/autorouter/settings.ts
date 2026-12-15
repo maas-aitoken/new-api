@@ -33,6 +33,8 @@ import type {
 
 export const OPTION_PREFIX = 'autorouter_setting.'
 export const FALLBACK_DISABLED = 'none'
+// 网关内置兜底策略的保留 ID，不能拿来注册外部策略。
+export const BUILTIN_STRATEGY_ID = 'builtin'
 export const DEFAULT_STRATEGY_TIMEOUT_MS = 1500
 export const MIN_STRATEGY_TIMEOUT_MS = 50
 export const MAX_STRATEGY_TIMEOUT_MS = 30000

@@ -27,6 +27,7 @@ import { Textarea } from '@/components/ui/textarea'
 
 import { useSaveAutoRouterOptions } from './hooks'
 import {
+  BUILTIN_STRATEGY_ID,
   FALLBACK_DISABLED,
   OPTION_PREFIX,
   isValidHttpUrl,
@@ -95,7 +96,11 @@ export function JsonTransferDialog(props: JsonTransferDialogProps) {
       return
     }
     for (const item of strategies) {
-      if (item.id === FALLBACK_DISABLED || /\s/.test(item.id)) {
+      if (
+        item.id === FALLBACK_DISABLED ||
+        item.id === BUILTIN_STRATEGY_ID ||
+        /\s/.test(item.id)
+      ) {
         setError(t('Each custom strategy must have a unique non-reserved id'))
         return
       }

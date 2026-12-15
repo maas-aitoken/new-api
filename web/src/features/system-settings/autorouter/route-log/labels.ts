@@ -101,7 +101,7 @@ export function judgmentNote(t: TFunction, judgment: string): string {
       )
     case 'remote_failed':
       return t(
-        'The routing strategy timed out or returned no valid decision, and automatic fallback was disabled.'
+        'No strategy, including the built-in fallback, returned a valid decision.'
       )
     default:
       return ''
@@ -283,6 +283,8 @@ export function fallbackReasonLabel(t: TFunction, reason: string): string {
       return t('Returned ineligible model')
     case 'strategy_not_found':
       return t('Strategy not registered')
+    case 'no_candidates':
+      return t('No candidate in the strategy pool')
     case 'empty_response':
       return t('Empty strategy response')
     default:

@@ -36,6 +36,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 
 import {
+  BUILTIN_STRATEGY_ID,
   DEFAULT_STRATEGY_TIMEOUT_MS,
   FALLBACK_DISABLED,
   MAX_MESSAGE_WINDOW,
@@ -111,6 +112,7 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
     if (
       !trimmedId ||
       trimmedId === FALLBACK_DISABLED ||
+      trimmedId === BUILTIN_STRATEGY_ID ||
       trimmedId.length > 64 ||
       /\s/.test(trimmedId)
     ) {
