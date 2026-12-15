@@ -42,12 +42,40 @@ type AutoRouteAttempt struct {
 	ResolvedModel string                  `json:"resolved_model,omitempty"`
 	Ladder        []autorouter.LadderStep `json:"ladder,omitempty"`
 	Status        string                  `json:"status"`
+	// Failures 是这个模型上失败过的上游请求（含原生重试），按发生顺序最多记
+	// maxAutoRouteAttemptFailures 条，其余只计入 FailuresMore。
+	Failures     []AutoRouteFailure `json:"failures,omitempty"`
+	FailuresMore int                `json:"failures_more,omitempty"`
+}
+
+// AutoRouteFailure 是一次失败的上游请求：落到的渠道、状态码、错误码和脱敏后的错误。
+type AutoRouteFailure struct {
+	ChannelID  int    `json:"channel_id,omitempty"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Error      string `json:"error"`
 }
 
 const (
 	AutoRouteAttemptSucceeded = "succeeded"
 	AutoRouteAttemptFailed    = "failed"
+
+	maxAutoRouteAttemptFailures   = 8
+	maxAutoRouteFailureErrorBytes = 512
 )
+
+func (a *AutoRouteAttempt) addFailure(c *gin.Context, statusCode int, code string, err error) {
+	if len(a.Failures) >= maxAutoRouteAttemptFailures {
+		a.FailuresMore++
+		return
+	}
+	a.Failures = append(a.Failures, AutoRouteFailure{
+		ChannelID:  common.GetContextKeyInt(c, constant.ContextKeyChannelId),
+		StatusCode: statusCode,
+		Code:       code,
+		Error:      autoRouteUTF8Prefix(err.Error(), maxAutoRouteFailureErrorBytes),
+	})
+}
 
 type autoRouteTracker struct {
 	initialResult    *autorouter.Result
@@ -251,6 +279,7 @@ func RecordAutoRouteAttemptOutcome(c *gin.Context, apiErr *types.NewAPIError) {
 	}
 	last.Status = AutoRouteAttemptFailed
 	tracker.finalErr = maskAutoRouteError(c, apiErr)
+	last.addFailure(c, apiErr.StatusCode, string(apiErr.GetErrorCode()), tracker.finalErr)
 }
 
 // FinishAutoRouteRelay 在 Relay 退出时结算未完成尝试并提交选路日志，重复调用无副作用。
@@ -273,6 +302,7 @@ func FinishAutoRouteRelay(c *gin.Context, apiErr *types.NewAPIError) {
 			if tracker.finalErr == nil {
 				tracker.finalErr = errors.New("request terminated before completion")
 			}
+			tracker.attempts[n-1].addFailure(c, 0, "", tracker.finalErr)
 		}
 	}
 	commitAutoRouteTracker(c, tracker)
@@ -313,6 +343,7 @@ func finalizeAutoRouteLog(c *gin.Context, panicked bool) {
 				}
 			}
 			tracker.finalErr = errors.New(errText)
+			tracker.attempts[n-1].addFailure(c, status, "", tracker.finalErr)
 		}
 	}
 	commitAutoRouteTracker(c, tracker)
@@ -344,7 +375,8 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 		judgment = tracker.initialTrace.Judgment
 	}
 	succeeded := tracker.finalResult != nil
-	retried := len(tracker.attempts) > 1
+	// 同一模型的原生重试不新增尝试，但失败过就和换模型一样算重试过。
+	retried := len(tracker.attempts) > 1 || (len(tracker.attempts) == 1 && len(tracker.attempts[0].Failures) > 0)
 	shadows := tracker.getShadowSummaries()
 	hasPluggableEvent := len(shadows) > 0 || tracker.initialResult.FallbackFrom != "" || tracker.initialResult.ExperimentID != ""
 	if !shouldRecordAutoRoute(judgment, !succeeded, retried || hasPluggableEvent) {
@@ -364,8 +396,8 @@ func commitAutoRouteTracker(c *gin.Context, tracker *autoRouteTracker) {
 		}
 	}
 	attempts := tracker.attempts
-	if len(attempts) == 1 && attempts[0].Status == AutoRouteAttemptSucceeded {
-		// 没有重试且请求成功时，顶层 result 已完整表达这次选路，不再附带 attempts。
+	if len(attempts) == 1 && !retried && attempts[0].Status == AutoRouteAttemptSucceeded {
+		// 一次就成功时，顶层 result 已完整表达这次选路，不再附带 attempts。
 		attempts = nil
 	}
 	entry := buildAutoRouteLogWithExtras(c, &resultForLog, tracker.initialTrace, tracker.decisions, attempts, resolveErr, tracker.langfuseTraceURL, tracker.strategyTrace, shadows)

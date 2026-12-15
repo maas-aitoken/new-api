@@ -9084,6 +9084,8 @@
     "Strategy diagnostic trace": "Strategy diagnostic trace",
     "Strategy failed": "Strategy failed",
     "Strategy latency": "Strategy latency",
+    "Channel #{{id}}": "Channel #{{id}}",
+    "{{count}} more failed tries": "{{count}} more failed tries",
     "Build": "Build",
     "Config fingerprint": "Config fingerprint",
     "Catalog version": "Catalog version",

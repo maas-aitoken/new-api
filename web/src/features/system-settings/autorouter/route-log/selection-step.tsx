@@ -151,7 +151,44 @@ function LadderBlock(props: {
   )
 }
 
-/** Every ranking tried in order and the comparison. */
+/** Every failed upstream request in order, the native retries of one model included. */
+function FailedTries(props: { attempts: RouteAttempt[] }) {
+  const { t } = useTranslation()
+  const rows = props.attempts.flatMap((attempt) => {
+    const model = attemptModel(attempt)
+    const lines = (attempt.failures ?? []).map((failure, index) => ({
+      key: `${attempt.retry_index}-${index}`,
+      text: [
+        model,
+        failure.channel_id
+          ? t('Channel #{{id}}', { id: failure.channel_id })
+          : '',
+        failure.status_code ? String(failure.status_code) : '',
+        failure.code ?? '',
+        failure.error,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    }))
+    if (attempt.failures_more) {
+      lines.push({
+        key: `${attempt.retry_index}-more`,
+        text: `${model} · ${t('{{count}} more failed tries', { count: attempt.failures_more })}`,
+      })
+    }
+    return lines
+  })
+  if (rows.length === 0) return null
+  return (
+    <ul className='text-destructive space-y-0.5 font-mono text-xs break-words'>
+      {rows.map((row) => (
+        <li key={row.key}>{row.text}</li>
+      ))}
+    </ul>
+  )
+}
+
+/** Every ranking tried in order, the comparison, and every failed upstream request. */
 export function SelectionStep(props: {
   ladder?: RouteTraceStep[]
   attempts?: RouteAttempt[]
@@ -272,6 +309,7 @@ export function SelectionStep(props: {
       {attempts.length === 0 && props.ladder && props.ladder.length > 0 && (
         <LadderBlock ladder={props.ladder} pick={props.pick} />
       )}
+      <FailedTries attempts={attempts} />
     </StepFrame>
   )
 }

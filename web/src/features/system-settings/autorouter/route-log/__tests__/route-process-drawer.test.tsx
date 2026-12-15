@@ -1731,3 +1731,43 @@ test('an autorouterd decision shows its classification, comparison and version l
   expect(screen.getByText('412 ms')).toBeVisible()
   expect(screen.getByText('Strategy Top-K candidates')).toBeVisible()
 })
+
+test('a request that recovered on a retry lists each failed try and marks the model that served it', async () => {
+  mockLog({
+    ...routed,
+    detail: {
+      ...routed.detail,
+      attempts: [
+        {
+          retry_index: 0,
+          route: { profile: 'code.build', model: 'sonnet' },
+          status: 'failed',
+          failures: [
+            {
+              channel_id: 5,
+              status_code: 500,
+              code: 'do_request_failed',
+              error: 'http2: timeout awaiting response headers',
+            },
+          ],
+          failures_more: 2,
+        },
+        {
+          retry_index: 1,
+          route: { profile: 'code.build', model: 'haiku' },
+          status: 'succeeded',
+        },
+      ],
+    },
+  })
+  renderDrawer({})
+
+  expect(
+    await screen.findByText(
+      'sonnet · Channel #5 · 500 · do_request_failed · http2: timeout awaiting response headers'
+    )
+  ).toBeVisible()
+  expect(screen.getByText('sonnet · 2 more failed tries')).toBeVisible()
+  const servedRow = screen.getByText('Chosen').closest('tr') as HTMLElement
+  expect(within(servedRow).getByText('haiku')).toBeVisible()
+})

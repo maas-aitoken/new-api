@@ -550,6 +550,153 @@ func TestAutoRouteLogRecordsModelRetriesAndFinalOutcome(t *testing.T) {
 		assert.Equal(t, AutoRouteAttemptFailed, got.Attempts[0].Status)
 		assert.Equal(t, AutoRouteAttemptSucceeded, got.Attempts[1].Status)
 	})
+
+	t.Run("size truncation keeps the first failed tries and counts the rest", func(t *testing.T) {
+		failures := make([]AutoRouteFailure, maxAutoRouteAttemptFailures)
+		for i := range failures {
+			failures[i] = AutoRouteFailure{ChannelID: i + 1, StatusCode: http.StatusBadGateway, Error: strings.Repeat("upstream overloaded ", 25)}
+		}
+		attempts := make([]AutoRouteAttempt, 12)
+		for i := range attempts {
+			attempts[i] = AutoRouteAttempt{RetryIndex: i, Route: autorouter.Route{Model: "model-" + strconv.Itoa(i)}, Status: AutoRouteAttemptFailed, Failures: slices.Clone(failures), FailuresMore: 3}
+		}
+		attempts[len(attempts)-1].Status = AutoRouteAttemptSucceeded
+		result := &autorouter.Result{Route: autorouter.Route{Model: "model-11"}, ResolvedModel: "model-11", Trace: &autorouter.Trace{Judgment: autorouter.JudgmentRemote}}
+
+		encoded := encodeAutoRouteDetailWithAttempts(result, result.Trace, attempts, nil, "")
+		assert.LessOrEqual(t, len(encoded), model.AutoRouteLogDetailMax)
+		var got struct {
+			Attempts []AutoRouteAttempt `json:"attempts"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(encoded, &got))
+		require.Len(t, got.Attempts, len(attempts))
+		for _, attempt := range got.Attempts {
+			assert.Equal(t, maxAutoRouteAttemptFailures+3, len(attempt.Failures)+attempt.FailuresMore, "每次模型尝试的失败次数都要留下")
+			if len(attempt.Failures) > 0 {
+				assert.Equal(t, 1, attempt.Failures[0].ChannelID, "留下的是最先发生的失败")
+			}
+		}
+		assert.Len(t, attempts[0].Failures, maxAutoRouteAttemptFailures, "编码不改动调用方的尝试记录")
+	})
+}
+
+// recoveredDetail 是选路日志里每次模型尝试和它的失败记录。
+type recoveredDetail struct {
+	Attempts []struct {
+		Route    autorouter.Route `json:"route"`
+		Status   string           `json:"status"`
+		Failures []struct {
+			ChannelID  int    `json:"channel_id"`
+			StatusCode int    `json:"status_code"`
+			Code       string `json:"code"`
+			Error      string `json:"error"`
+		} `json:"failures"`
+		FailuresMore int `json:"failures_more"`
+	} `json:"attempts"`
+}
+
+func TestAutoRouteLogKeepsTheFailedTriesOfARecoveredRequest(t *testing.T) {
+	timeout := func() *types.NewAPIError {
+		return types.NewErrorWithStatusCode(errors.New("http2: timeout awaiting response headers"), types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+	}
+	singleModel := func(t *testing.T, models ...string) AutoCandidates {
+		decisions := make([]autorouter.DecisionItem, 0, len(models))
+		for _, name := range models {
+			decisions = append(decisions, autorouter.DecisionItem{Model: name, EffortMode: autorouter.EffortModeKeepClient})
+		}
+		useMockStrategy(t, "autorouter_v1", models, false, func(_ *autorouter.RouteRequest) autorouter.RouteResponse {
+			return autorouter.RouteResponse{TaskType: "code.build", Decisions: decisions}
+		})
+		return candidatesFrom(func(string) bool { return true }, models...)
+	}
+
+	t.Run("a native retry of the same model that succeeds leaves one routed log with the failed try", func(t *testing.T) {
+		candidates := singleModel(t, "coder")
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9981, `{"messages":[{"role":"user","content":"hard"}]}`)
+		_, err := ResolveAutoModel(c, candidates)
+		require.NoError(t, err)
+
+		common.SetContextKey(c, constant.ContextKeyChannelId, 5)
+		RecordAutoRouteAttemptOutcome(c, timeout())
+		common.SetContextKey(c, constant.ContextKeyChannelId, 6)
+		RecordAutoRouteAttemptOutcome(c, nil)
+		FinishAutoRouteRelay(c, nil)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		assert.Equal(t, model.AutoRouteOutcomeRouted, logs[0].Outcome)
+		assert.Equal(t, "coder", logs[0].Model)
+		var detail recoveredDetail
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 1)
+		assert.Equal(t, AutoRouteAttemptSucceeded, detail.Attempts[0].Status)
+		require.Len(t, detail.Attempts[0].Failures, 1)
+		failure := detail.Attempts[0].Failures[0]
+		assert.Equal(t, 5, failure.ChannelID)
+		assert.Equal(t, http.StatusInternalServerError, failure.StatusCode)
+		assert.Equal(t, string(types.ErrorCodeDoRequestFailed), failure.Code)
+		assert.Contains(t, failure.Error, "timeout awaiting response headers")
+	})
+
+	t.Run("moving to the next model keeps each failed try under the model it ran on", func(t *testing.T) {
+		candidates := singleModel(t, "coder", "backup")
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9982, `{"messages":[{"role":"user","content":"hard"}]}`)
+		first, err := ResolveAutoModel(c, candidates)
+		require.NoError(t, err)
+
+		common.SetContextKey(c, constant.ContextKeyChannelId, 5)
+		RecordAutoRouteAttemptOutcome(c, timeout())
+		common.SetContextKey(c, constant.ContextKeyChannelId, 7)
+		RecordAutoRouteAttemptOutcome(c, types.NewErrorWithStatusCode(errors.New("upstream 502 bad gateway"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway))
+		ExcludeAutoModel(c, first.ResolvedModel)
+		_, found := ResolveAutoRetryModel(c, candidates)
+		require.True(t, found)
+		common.SetContextKey(c, constant.ContextKeyChannelId, 9)
+		RecordAutoRouteAttemptOutcome(c, nil)
+		FinishAutoRouteRelay(c, nil)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		assert.Equal(t, model.AutoRouteOutcomeRouted, logs[0].Outcome)
+		assert.Equal(t, "backup", logs[0].Model)
+		var detail recoveredDetail
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 2)
+		assert.Equal(t, "coder", detail.Attempts[0].Route.Model)
+		assert.Equal(t, AutoRouteAttemptFailed, detail.Attempts[0].Status)
+		require.Len(t, detail.Attempts[0].Failures, 2)
+		assert.Equal(t, 5, detail.Attempts[0].Failures[0].ChannelID)
+		assert.Equal(t, 7, detail.Attempts[0].Failures[1].ChannelID)
+		assert.Contains(t, detail.Attempts[0].Failures[1].Error, "502 bad gateway")
+		assert.Equal(t, AutoRouteAttemptSucceeded, detail.Attempts[1].Status)
+		assert.Empty(t, detail.Attempts[1].Failures)
+	})
+
+	t.Run("failed tries past the cap are only counted", func(t *testing.T) {
+		candidates := singleModel(t, "coder")
+		collect := captureAutoRouteLogs(t)
+		c := newAutoRouterContext(9983, `{"messages":[{"role":"user","content":"hard"}]}`)
+		_, err := ResolveAutoModel(c, candidates)
+		require.NoError(t, err)
+		for range maxAutoRouteAttemptFailures + 2 {
+			RecordAutoRouteAttemptOutcome(c, timeout())
+		}
+		RecordAutoRouteAttemptOutcome(c, nil)
+		FinishAutoRouteRelay(c, nil)
+		FinalizeAutoRouteLog(c)
+
+		logs := collect()
+		require.Len(t, logs, 1)
+		var detail recoveredDetail
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Detail, &detail))
+		require.Len(t, detail.Attempts, 1)
+		assert.Len(t, detail.Attempts[0].Failures, maxAutoRouteAttemptFailures)
+		assert.Equal(t, 2, detail.Attempts[0].FailuresMore)
+	})
 }
 
 func TestAutoRankedModelCountsDirectRequests(t *testing.T) {
