@@ -835,6 +835,61 @@ func TestAutoRouteReuseIsSeparatedByStrategy(t *testing.T) {
 	})
 }
 
+func TestAutoRouteLogJudgesAContinuedTaskAsFollowingTheSession(t *testing.T) {
+	tests := []struct {
+		name      string
+		decisions []string
+		trace     string
+		want      string
+	}{
+		{
+			name:      "autorouterd continued the previous task on its model",
+			decisions: []string{"coder", "backup"},
+			trace:     `{"schema":"autorouterd.trace/v1","trace":{"continuation":{"previous":"coder","task_change":0.1,"threshold":0.5,"continued":true}}}`,
+			want:      autorouter.JudgmentSession,
+		},
+		{
+			name:      "autorouterd ranked a new task",
+			decisions: []string{"coder", "backup"},
+			trace:     `{"schema":"autorouterd.trace/v1","trace":{"continuation":{"previous":"coder","task_change":0.9,"threshold":0.5,"continued":false}}}`,
+			want:      autorouter.JudgmentRemote,
+		},
+		{
+			name:      "the gateway could not land on the previous model",
+			decisions: []string{"retired", "coder"},
+			trace:     `{"schema":"autorouterd.trace/v1","trace":{"continuation":{"previous":"retired","task_change":0.1,"threshold":0.5,"continued":true}}}`,
+			want:      autorouter.JudgmentRemote,
+		},
+		{
+			name:      "another strategy's trace",
+			decisions: []string{"coder", "backup"},
+			trace:     `{"trace":{"continuation":{"previous":"coder","continued":true}}}`,
+			want:      autorouter.JudgmentRemote,
+		},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, endpoint := newCountingStrategy(t, func(*autorouter.RouteRequest) autorouter.RouteResponse {
+				resp := autorouter.RouteResponse{Trace: json.RawMessage(tt.trace)}
+				for _, model := range tt.decisions {
+					resp.Decisions = append(resp.Decisions, autorouter.DecisionItem{Model: model, EffortMode: autorouter.EffortModeKeepClient})
+				}
+				return resp
+			})
+			useCountingStrategies(t, autorouter_setting.TrafficPolicy{ActiveStrategy: "primary"}, remoteStrategy("primary", endpoint))
+			collect := captureAutoRouteLogs(t)
+			c := newAutoRouterContext(7121+i, fixTheBug)
+			_, err := ResolveAutoModel(c, candidatesFrom(func(string) bool { return true }, "coder", "backup"))
+			require.NoError(t, err)
+			FinishAutoRouteRelay(c, nil)
+
+			logs := collect()
+			require.Len(t, logs, 1)
+			assert.Equal(t, tt.want, logs[0].Judgment)
+		})
+	}
+}
+
 func TestAutoRouteRetryAfterAReusedRoute(t *testing.T) {
 	upstreamFailure := types.NewErrorWithStatusCode(errors.New("upstream 502"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
 

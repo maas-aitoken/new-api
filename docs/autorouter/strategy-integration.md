@@ -344,7 +344,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 2. **`task_type`（可选字符串）**：写入选路日志 `task_type` 列及下一轮 `session_context.last_turn.task_type`（仅作观测与会话回传，不影响下游渠道调度）。
 3. **`reusable`（可选布尔，默认 `false`）**：声明这组 `decisions` 可在同一条人类指令的后续请求里复用。只应对拿到了任务判断的决策置 `true`；分类器失败时给出的兜底路由应保持 `false`，下一轮网关会再来调用，分类器恢复后即可重新分类。复用规则见第 6 节。
 4. **`session_memo`（可选任意 JSON）**：最大 **2048 字节**。超出 2048 字节时网关会静默丢弃 `session_memo`（本次模型决策仍正常生效）。
-5. **`trace`（可选任意 JSON）**：算法自定义诊断留痕，网关原样存入 `auto_route_logs.detail.strategy_trace`（仅管理员可见，普通用户 `/self` 接口服务端已自动脱敏剥离；整行 `detail` 超过 32KB 时优先裁剪该字段）。
+5. **`trace`（可选任意 JSON）**：算法自定义诊断留痕，网关原样存入 `auto_route_logs.detail.strategy_trace`（仅管理员可见，普通用户 `/self` 接口服务端已自动脱敏剥离；整行 `detail` 超过 32KB 时优先裁剪该字段）。`schema` 为 `autorouterd.trace/v1` 的记录里 `trace.continuation.continued` 为 `true`、网关也落在 `trace.continuation.previous` 这个模型上时，选路日志的判断记为 `session`（沿用会话路由），否则记为 `remote`。
 6. **触发网关自动 Fallback 的全部情形**：
    - 连接失败或超过 `timeout_ms` → `fallback_reason = "strategy_timeout"` / `"strategy_error"`
    - HTTP 状态码非 `200` 或响应非合法 JSON → `fallback_reason = "strategy_error"`

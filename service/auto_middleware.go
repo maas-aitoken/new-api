@@ -35,6 +35,8 @@ const (
 	maxShadowTimeoutMs           = 2500
 	defaultMiddlewareEffort      = "medium"
 	maxRouteSpanInstructionBytes = 1 << 20
+	// autorouterdTraceSchema 标识 autorouterd 随响应 trace 交来的完整选路记录。
+	autorouterdTraceSchema = "autorouterd.trace/v1"
 )
 
 var autoRouterHTTPClient = &http.Client{}
@@ -1014,9 +1016,22 @@ func (s *autoRouteSession) finalizeRemotePick(
 	s.pendingMemo = resp.SessionMemo
 	s.strategyTrace = resp.Trace
 
+	// autorouterd 判定延续上一个任务、网关也落在上一轮的模型上时，这次选路沿用了会话路由。
+	judgment := autorouter.JudgmentRemote
+	var record struct {
+		Schema string `json:"schema"`
+		Trace  struct {
+			Continuation *autorouter.Continuation `json:"continuation"`
+		} `json:"trace"`
+	}
+	if common.Unmarshal(resp.Trace, &record) == nil && record.Schema == autorouterdTraceSchema {
+		if continuation := record.Trace.Continuation; continuation != nil && continuation.Continued && continuation.Previous == res.Model {
+			judgment = autorouter.JudgmentSession
+		}
+	}
 	res.Trace = &autorouter.Trace{
 		Request:  buildRequestTraceFromPayload(s.protocol, s.instruction, false),
-		Judgment: autorouter.JudgmentRemote,
+		Judgment: judgment,
 		Ladder: []autorouter.LadderStep{{
 			Profile: resp.TaskType,
 			Models:  len(req.Candidates),

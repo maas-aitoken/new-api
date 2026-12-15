@@ -508,7 +508,7 @@
     "A security operation is already in progress.": "已有安全操作正在进行。",
     "A selected model no longer exists. Reload the model list.": "所选模型已不存在，请重新加载模型列表。",
     "A symbol": "包含符号",
-    "A sub-agent task without readable text follows the route of its session.": "读不到文字的子 agent 任务沿用所在会话的路由。",
+    "The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.": "这次请求沿用所在会话的路由：它延续上一个任务，或是读不到文字的子 agent 任务。",
     "A token can select at most {{max}} Auto groups": "每个令牌最多可选择 {{max}} 个 Auto 分组",
     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "永不过期的令牌在撤销前一直有效，建议设置过期时间。",
     "A vendor with this name already exists.": "此模型厂商名称已存在。",

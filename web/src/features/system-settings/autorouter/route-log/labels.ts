@@ -83,7 +83,7 @@ export function judgmentNote(t: TFunction, judgment: string): string {
       )
     case 'session':
       return t(
-        'A sub-agent task without readable text follows the route of its session.'
+        'The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.'
       )
     case 'compaction':
       return t(

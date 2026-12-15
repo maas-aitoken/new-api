@@ -427,7 +427,7 @@
     "A security operation is already in progress.": "セキュリティ操作を実行中です。",
     "A selected model no longer exists. Reload the model list.": "選択したモデルは既に削除されています。一覧を再読み込みしてください。",
     "A symbol": "記号",
-    "A sub-agent task without readable text follows the route of its session.": "A sub-agent task without readable text follows the route of its session.",
+    "The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.": "このリクエストはセッションのルートに従います。前のタスクの続きか、読み取れるテキストのないサブエージェントのタスクです。",
     "A token can select at most {{max}} Auto groups": "1 つのトークンで選択できる Auto グループは最大 {{max}} 個です",
     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "無期限のトークンは取り消すまで有効です。可能な限り有効期限を設定してください。",
     "A vendor with this name already exists.": "この名前のプロバイダーは既に存在します。",

@@ -508,7 +508,7 @@
     "A security operation is already in progress.": "A security operation is already in progress.",
     "A selected model no longer exists. Reload the model list.": "A selected model no longer exists. Reload the model list.",
     "A symbol": "A symbol",
-    "A sub-agent task without readable text follows the route of its session.": "A sub-agent task without readable text follows the route of its session.",
+    "The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.": "The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.",
     "A token can select at most {{max}} Auto groups": "A token can select at most {{max}} Auto groups",
     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "A token that never expires stays valid until you revoke it. Set an expiration date when possible.",
     "A vendor with this name already exists.": "A vendor with this name already exists.",

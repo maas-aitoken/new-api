@@ -427,7 +427,7 @@
     "A security operation is already in progress.": "Операция безопасности уже выполняется.",
     "A selected model no longer exists. Reload the model list.": "Выбранная модель больше не существует. Обновите список моделей.",
     "A symbol": "Спецсимвол",
-    "A sub-agent task without readable text follows the route of its session.": "A sub-agent task without readable text follows the route of its session.",
+    "The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.": "Запрос следует маршруту своей сессии: он продолжает предыдущую задачу или это задача субагента без читаемого текста.",
     "A token can select at most {{max}} Auto groups": "Токен может выбрать не более {{max}} групп Auto",
     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "Бессрочный токен действует, пока вы его не отзовёте. По возможности задайте срок действия.",
     "A vendor with this name already exists.": "Поставщик с таким именем уже существует.",

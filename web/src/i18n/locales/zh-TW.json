@@ -427,7 +427,7 @@
     "A security operation is already in progress.": "已有安全操作正在進行。",
     "A selected model no longer exists. Reload the model list.": "所選模型已不存在，請重新載入模型清單。",
     "A symbol": "包含符號",
-    "A sub-agent task without readable text follows the route of its session.": "A sub-agent task without readable text follows the route of its session.",
+    "The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.": "這次請求沿用所在會話的路由：它延續上一個任務，或是讀不到文字的子 agent 任務。",
     "A token can select at most {{max}} Auto groups": "每個令牌最多可選擇 {{max}} 個 Auto 分組",
     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "永不過期的令牌在撤銷前一直有效，建議設定過期時間。",
     "A vendor with this name already exists.": "此模型廠商名稱已存在。",
