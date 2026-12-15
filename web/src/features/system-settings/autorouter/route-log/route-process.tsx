@@ -32,6 +32,11 @@ import {
 import { EffortStep, ResultStep } from './result-steps'
 import { SelectionStep } from './selection-step'
 import {
+  autorouterdRecord,
+  withAutorouterdRecord,
+  type AutorouterdRecord,
+} from './strategy-record'
+import {
   ShadowComparisonStep,
   StrategyGovernanceStep,
   StrategyTraceStep,
@@ -92,6 +97,7 @@ function TruncationNotice(props: { truncated?: RouteLogTruncation }) {
 function ProcessStep(props: {
   id: RouteProcessStepId
   detail: RouteLogDetail
+  record: AutorouterdRecord | null
   hasSelection: boolean
   onOpenErrorLog?: () => void
 }) {
@@ -101,7 +107,9 @@ function ProcessStep(props: {
     case 'request':
       return trace?.request ? <RequestStep request={trace.request} /> : null
     case 'strategy':
-      return result ? <StrategyGovernanceStep result={result} /> : null
+      return result ? (
+        <StrategyGovernanceStep result={result} record={props.record} />
+      ) : null
     case 'judgment':
       return trace ? (
         <JudgmentStep
@@ -134,7 +142,11 @@ function ProcessStep(props: {
         <SelectionStep
           ladder={trace?.ladder}
           attempts={attempts}
-          pick={props.detail.decisions?.length ? undefined : result?.pick}
+          pick={
+            props.record || !props.detail.decisions?.length
+              ? result?.pick
+              : undefined
+          }
           pressure={trace?.continuation ? undefined : trace?.previous_pressure}
           truncated={truncated}
           onOpenErrorLog={props.onOpenErrorLog}
@@ -178,18 +190,20 @@ export function RouteProcess(props: {
 }) {
   const { t } = useTranslation()
   const scope = props.scope ?? 'all'
+  const detail = withAutorouterdRecord(props.detail)
+  const record = autorouterdRecord(props.detail.strategy_trace)
   const empty =
-    !props.detail.result &&
-    !props.detail.trace &&
-    !props.detail.decisions?.length &&
-    !props.detail.attempts?.length &&
-    detailShadows(props.detail).length === 0 &&
-    !props.detail.error
-  const steps = routeProcessSteps(props.detail, scope)
+    !detail.result &&
+    !detail.trace &&
+    !detail.decisions?.length &&
+    !detail.attempts?.length &&
+    detailShadows(detail).length === 0 &&
+    !detail.error
+  const steps = routeProcessSteps(detail, scope)
   const hasSelection = steps.includes('selection')
   return (
     <div className='space-y-4'>
-      <TruncationNotice truncated={props.detail.truncated} />
+      <TruncationNotice truncated={detail.truncated} />
       {empty ? (
         <EmptyState
           title={t('No routing process details were stored for this request')}
@@ -200,7 +214,8 @@ export function RouteProcess(props: {
           <ProcessStep
             key={id}
             id={id}
-            detail={props.detail}
+            detail={detail}
+            record={record}
             hasSelection={hasSelection}
             onOpenErrorLog={props.onOpenErrorLog}
           />

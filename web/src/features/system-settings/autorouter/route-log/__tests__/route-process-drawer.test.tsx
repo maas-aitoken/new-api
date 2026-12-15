@@ -1729,3 +1729,95 @@ test('non-array pick.band in corrupted detail does not crash selection rendering
   expect(screen.getByText('Routed to')).toBeVisible()
 })
 
+test('an autorouterd decision shows its classification, comparison and version like the built-in algorithm', async () => {
+  mockLog({
+    ...logItem,
+    judgment: 'remote',
+    source: 'remote',
+    detail: {
+      result: {
+        model: 'sonnet',
+        resolved_model: 'sonnet',
+        source: 'remote',
+        strategy_id: 'autorouterd',
+        strategy_latency_ms: 430,
+      },
+      trace: {
+        request: { protocol: 'anthropic', human_turns: 2, text_runes: 80 },
+        judgment: 'remote',
+        ladder: [
+          {
+            profile: 'code.build',
+            models: 2,
+            outcome: 'compared',
+            model: 'sonnet',
+          },
+        ],
+      },
+      decisions: [
+        {
+          model: 'sonnet',
+          effort_mode: 'set',
+          effort: 'high',
+          score: 0.8,
+          reason: 'jev',
+        },
+        {
+          model: 'haiku',
+          effort_mode: 'set',
+          effort: 'high',
+          score: 0.7,
+          reason: 'utility_runner_up',
+        },
+      ],
+      attempts: [
+        { retry_index: 0, route: { model: 'sonnet' }, status: 'succeeded' },
+      ],
+      strategy_trace: {
+        schema: 'autorouterd.trace/v1',
+        build: 'a968e090c',
+        config: '9c41e2d0',
+        catalog_version: 'cat-1',
+        ranking: '2026-12-14T07:36:49Z',
+        elapsed_ms: 412,
+        judgment: 'live',
+        source: 'jev',
+        jev_latency_ms: 388,
+        jev: { model: 'jev-mock' },
+        decision: routed.detail?.result?.decision,
+        trace: {
+          ...routedTrace,
+          ladder: [
+            {
+              profile: 'code.build',
+              models: 39,
+              outcome: 'compared',
+              model: 'sonnet',
+              skipped: [
+                { model: 'opus', score: 0.97, reason: 'not_candidate' },
+              ],
+            },
+          ],
+        },
+        pick: { ...routed.detail?.result?.pick, band_total: 115 },
+        route: {
+          profile: 'code.build',
+          model: 'sonnet',
+          effort: 'high',
+          effort_mode: 'set',
+        },
+      },
+    },
+  })
+  renderDrawer({})
+
+  expect(await screen.findByText('Classified just now')).toBeVisible()
+  expect(screen.getByText('Validity check')).toBeVisible()
+  expect(screen.getByText('388 ms')).toBeVisible()
+  const chosenRow = (await screen.findByText('Chosen')).closest('tr')
+  expect(within(chosenRow as HTMLElement).getByText('sonnet')).toBeVisible()
+  expect(screen.getByText('a968e090c')).toBeVisible()
+  expect(screen.getByText('9c41e2d0')).toBeVisible()
+  expect(screen.getByText('412 ms')).toBeVisible()
+  expect(screen.getByText('Strategy Top-K candidates')).toBeVisible()
+})

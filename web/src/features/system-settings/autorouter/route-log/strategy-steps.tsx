@@ -29,6 +29,7 @@ import {
   ToneBadge,
   type FactRow,
 } from './route-process-parts'
+import type { AutorouterdRecord } from './strategy-record'
 import type {
   RouteAttempt,
   RouteDecisionItem,
@@ -36,9 +37,13 @@ import type {
   RouteShadowSummary,
 } from './types'
 
-export function StrategyGovernanceStep(props: { result: RouteResult }) {
+export function StrategyGovernanceStep(props: {
+  result: RouteResult
+  record?: AutorouterdRecord | null
+}) {
   const { t } = useTranslation()
   const r = props.result
+  const record = props.record
   const rows: FactRow[] = []
   if (r.strategy_id) {
     rows.push([
@@ -58,6 +63,37 @@ export function StrategyGovernanceStep(props: { result: RouteResult }) {
   }
   if (typeof r.strategy_latency_ms === 'number' && r.strategy_latency_ms > 0) {
     rows.push([t('Strategy latency'), `${r.strategy_latency_ms} ms`])
+  }
+  if (record) {
+    rows.push(
+      [
+        t('Build'),
+        <span key='build' className='font-mono'>
+          {record.build}
+        </span>,
+      ],
+      [
+        t('Config fingerprint'),
+        <span key='config' className='font-mono'>
+          {record.config}
+        </span>,
+      ],
+      [
+        t('Catalog version'),
+        <span key='catalog' className='font-mono'>
+          {record.catalog_version || '-'}
+        </span>,
+      ]
+    )
+    if (record.ranking) {
+      rows.push([
+        t('Ranking snapshot'),
+        <span key='ranking' className='font-mono'>
+          {record.ranking}
+        </span>,
+      ])
+    }
+    rows.push([t('Strategy compute time'), `${record.elapsed_ms} ms`])
   }
   if (r.fallback_from) {
     rows.push([
