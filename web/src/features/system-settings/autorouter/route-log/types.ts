@@ -291,12 +291,23 @@ export type RouteAttemptRoute = {
   effort?: string
 }
 
+/** One failed upstream request of an attempt; native retries of the same model each add one. */
+export type RouteAttemptFailure = {
+  channel_id?: number
+  status_code?: number
+  code?: string
+  error: string
+}
+
 export type RouteAttempt = {
   retry_index: number
   route: RouteAttemptRoute
   resolved_model?: string
   ladder?: RouteTraceStep[]
   status: RouteAttemptStatus
+  failures?: RouteAttemptFailure[]
+  /** Failed requests past the stored ones, only counted. */
+  failures_more?: number
 }
 
 export type RouteDecisionItem = {
