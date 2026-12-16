@@ -2,8 +2,10 @@ package standalone
 
 import (
 	_ "embed"
+	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"autorouterd/autorouter"
@@ -12,6 +14,13 @@ import (
 
 //go:embed task_models.json
 var embeddedTaskModelsJSON []byte
+
+// extra_models.json 是公开榜单之外要进内置榜单的模型（如内部部署名），格式为
+// 模型 → 画像 → 固定分数；general 画像的分数用于兜底列表 default_models。
+// 它不由 modelrank 生成，重新生成 task_models.json 后照样生效，分数也不随公开榜单变化。
+//
+//go:embed extra_models.json
+var embeddedExtraModelsJSON []byte
 
 // Ranking 是独立选路服务内部使用的任务画像模型榜单与基准得分。
 type Ranking struct {
@@ -57,6 +66,50 @@ func init() {
 		TaskScores:    scores,
 		Sources:       raw.RankSources,
 	}
+	if err := jsonx.Unmarshal(embeddedExtraModelsJSON, &shippedExtra); err != nil {
+		panic("autorouter/standalone: extra_models.json: " + err.Error())
+	}
+	if err := applyExtraModels(&shippedRanking, shippedExtra); err != nil {
+		panic("autorouter/standalone: extra_models.json: " + err.Error())
+	}
+}
+
+var shippedExtra map[string]map[string]float64
+
+// shippedExtraModels 返回 extra_models.json 的内容，只读。
+func shippedExtraModels() map[string]map[string]float64 {
+	return shippedExtra
+}
+
+// applyExtraModels 把补充模型按固定分数写进各画像，替换生成的分数，再按分数排进该画像的列表。
+func applyExtraModels(ranking *Ranking, extra map[string]map[string]float64) error {
+	for _, model := range slices.Sorted(maps.Keys(extra)) {
+		for profile, score := range extra[model] {
+			scores, ok := ranking.TaskScores[profile]
+			if !ok {
+				return fmt.Errorf("%s: unknown profile %q", model, profile)
+			}
+			scores[model] = score
+			if profile == autorouter.DefaultProfile {
+				ranking.DefaultModels = placeByScore(ranking.DefaultModels, scores, model)
+			} else {
+				ranking.TaskModels[profile] = placeByScore(ranking.TaskModels[profile], scores, model)
+			}
+		}
+	}
+	return nil
+}
+
+// placeByScore 把模型放到最后一个分数不低于它的模型后面。画像列表按分数降序；
+// default_models 前面是按价格排的前沿模型、后面按分数降序，分数不超过前沿最高分的模型落在后一段，
+// 超过时排到最前。
+func placeByScore(models []string, scores map[string]float64, model string) []string {
+	models = slices.DeleteFunc(models, func(m string) bool { return m == model })
+	i := len(models)
+	for i > 0 && scores[models[i-1]] < scores[model] {
+		i--
+	}
+	return slices.Insert(models, i, model)
 }
 
 // ShippedRanking 返回编译内嵌的默认榜单深拷贝。

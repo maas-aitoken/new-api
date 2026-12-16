@@ -1,0 +1,19 @@
+{
+  "glm-5.3-office": {
+    "code": 0.8829,
+    "code.build": 0.913,
+    "code.frontend": 0.7862,
+    "code.ops": 0.9090,
+    "data": 0.9123,
+    "data.analysis": 0.9377,
+    "data.business": 0.9284,
+    "general": 0.9279,
+    "general.browser": 0.95,
+    "general.chat": 0.9028,
+    "general.design": 0.92,
+    "general.knowledge": 0.9228,
+    "general.research": 0.94,
+    "general.search": 0.9256,
+    "general.writing": 0.9129
+  }
+}

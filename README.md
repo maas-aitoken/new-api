@@ -56,3 +56,5 @@ go run ./cmd/autorouterd -config ./config.json
 ARTIFICIAL_ANALYSIS_API_KEY=... DESIGN_ARENA_API_KEY=... \
   go run ./modelrank/cmd/modelrank -out standalone/task_models.json
 ```
+
+公开榜单之外的模型（如内部部署名 glm-5.3-office）写在 `standalone/extra_models.json`：模型 → 画像 → 固定分数，`general` 画像的分数用于兜底列表 `default_models`。加载内置榜单时，这些分数替换生成的分数，模型按分数排进对应列表；画像名写错时服务启动失败。这个文件不由 modelrank 生成，重新生成 `task_models.json` 后照样生效，分数也不随公开榜单变化。
