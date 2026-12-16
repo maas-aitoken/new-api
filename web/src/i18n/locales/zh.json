@@ -5368,6 +5368,7 @@
     "Pan": "平移",
     "Pancake": "煎饼",
     "Parallel tool calls requested by the client": "客户端请求并行工具调用",
+    "Tool definition types: function, custom, namespace and builtin tools": "工具定义类型：function、custom、namespace 和内置工具",
     "Param Override": "参数覆盖",
     "Parameter": "参数",
     "Parameter Configuration": "参数配置",

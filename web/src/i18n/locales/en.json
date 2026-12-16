@@ -5368,6 +5368,7 @@
     "Pan": "Pan",
     "Pancake": "Pancake",
     "Parallel tool calls requested by the client": "Parallel tool calls requested by the client",
+    "Tool definition types: function, custom, namespace and builtin tools": "Tool definition types: function, custom, namespace and builtin tools",
     "Param Override": "Param Override",
     "Parameter": "Parameter",
     "Parameter Configuration": "Parameter Configuration",

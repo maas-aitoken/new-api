@@ -5298,6 +5298,7 @@
     "Pan": "Pan",
     "Pancake": "Pancake",
     "Parallel tool calls requested by the client": "Yêu cầu gọi công cụ song song từ phía client",
+    "Tool definition types: function, custom, namespace and builtin tools": "Loại định nghĩa công cụ: function, custom, namespace và công cụ tích hợp",
     "Param Override": "Ghi đè tham số",
     "Parameter": "Tham số",
     "Parameter Configuration": "Cấu hình tham số",

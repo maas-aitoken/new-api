@@ -5298,6 +5298,7 @@
     "Pan": "パン",
     "Pancake": "Pancake",
     "Parallel tool calls requested by the client": "クライアントが要求した並列ツール呼び出し",
+    "Tool definition types: function, custom, namespace and builtin tools": "ツール定義の種類：function、custom、namespace、組み込みツール",
     "Param Override": "パラメータ上書き",
     "Parameter": "パラメータ",
     "Parameter Configuration": "パラメータ設定",

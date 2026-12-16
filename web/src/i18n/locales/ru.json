@@ -5298,6 +5298,7 @@
     "Pan": "Панорама",
     "Pancake": "Pancake",
     "Parallel tool calls requested by the client": "Параллельные вызовы инструментов, запрошенные клиентом",
+    "Tool definition types: function, custom, namespace and builtin tools": "Типы определений инструментов: function, custom, namespace и встроенные инструменты",
     "Param Override": "Переопределение параметров",
     "Parameter": "Параметр",
     "Parameter Configuration": "Настройка параметров",
