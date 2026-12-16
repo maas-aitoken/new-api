@@ -123,13 +123,12 @@ type cachedDecisionEntry struct {
 	expiresAt time.Time
 }
 
-// standaloneMemo 借由网关提供的 session_context.strategy_memo（≤2KB）记下上一轮的路由、
-// 推理档位是否由本服务改写、是否拿到过判断，供子 Agent、上下文压缩和下一条指令沿用，
-// 自身无需额外部署外部存储。同一条指令后续请求的复用由网关按响应里的 reusable 负责。
+// standaloneMemo 借由网关提供的 session_context.strategy_memo（≤2KB）记下上一轮的路由
+// 和是否拿到过判断，供子 Agent、上下文压缩和下一条指令沿用，自身无需额外部署外部存储。
+// 同一条指令后续请求的复用由网关按响应里的 reusable 负责。
 type standaloneMemo struct {
-	Route          autorouter.Route `json:"r"`
-	EffortOverride bool             `json:"eo,omitempty"`
-	Classified     bool             `json:"cl,omitempty"`
+	Route      autorouter.Route `json:"r"`
+	Classified bool             `json:"cl,omitempty"`
 }
 
 // Service 是遵循 V2.1 协议的独立内置选路服务实现。
@@ -334,17 +333,14 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		byModel[c.Model] = c
 	}
 
-	available := func(name string) bool {
-		c, ok := byModel[name]
-		return ok && c.AllowsClientReasoning
-	}
-	overridable := func(name string) bool {
+	// 每条路由都由本服务写推理档位，客户端自己的推理字段会被改写，所以只看模型是否在候选里。
+	servable := func(name string) bool {
 		_, ok := byModel[name]
 		return ok
 	}
 
 	policy := s.buildPolicy(req.Caller.AutoPreference, snap)
-	routing := s.buildRoutingCandidates(req, snap, byModel, available, overridable)
+	routing := s.buildRoutingCandidates(req, snap, byModel, servable)
 
 	var memo standaloneMemo
 	var hasMemo bool
@@ -365,6 +361,16 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 			Effort:  lt.Effort,
 		}
 		previousClassified = lt.Classified
+		// 账本的 task_type 是上报的判断，unknown 也照报，网关见非空就记成已分类；
+		// 画像和是否分类以本服务自己的 memo 为准，没有 memo 时 unknown 按未分类处理。
+		switch {
+		case hasMemo:
+			previous.Profile = memo.Route.Profile
+			previousClassified = memo.Classified
+		case lt.TaskType == autorouter.TaskTypeUnknown:
+			previous.Profile = ""
+			previousClassified = false
+		}
 		previousRecord = &previousTrace{Route: *previous, Classified: previousClassified, From: "last_turn"}
 	} else if hasMemo {
 		r := memo.Route
@@ -383,7 +389,6 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	var route autorouter.Route
 	var pick *autorouter.Pick
 	var decision *autorouter.Decision
-	effortOverride := false
 	classified := false
 	reusable := false
 	ok := false
@@ -395,13 +400,8 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	case req.Instruction.IsCompaction:
 		judgment = autorouter.JudgmentCompaction
 		if previous != nil {
-			serves := available
-			if hasMemo && memo.EffortOverride {
-				serves = overridable
-			}
-			if serves(previous.Model) {
+			if servable(previous.Model) {
 				route = *previous
-				effortOverride = hasMemo && memo.EffortOverride
 				source = autorouter.SourceInherit
 				ok = true
 				trace.Ladder = append(trace.Ladder, autorouter.LadderStep{Profile: previous.Profile, Outcome: autorouter.OutcomeInherited, Model: previous.Model})
@@ -411,13 +411,8 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	case req.Instruction.Text == "" && req.Instruction.SessionID != "":
 		judgment = autorouter.JudgmentSession
 		if previous != nil {
-			serves := available
-			if hasMemo && memo.EffortOverride {
-				serves = overridable
-			}
-			if serves(previous.Model) {
+			if servable(previous.Model) {
 				route = *previous
-				effortOverride = hasMemo && memo.EffortOverride
 				source = autorouter.SourceInherit
 				ok = true
 				trace.Ladder = append(trace.Ladder, autorouter.LadderStep{Profile: previous.Profile, Outcome: autorouter.OutcomeInherited, Model: previous.Model})
@@ -485,7 +480,6 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		}
 		var inherited bool
 		route, inherited, ok, pick = autorouter.SelectRoute(decision, effPrev, policy, routing, &trace)
-		effortOverride = !inherited
 		switch {
 		case !inherited && fromCache:
 			source = autorouter.SourceCache
@@ -505,7 +499,6 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		var fallback autorouter.Trace
 		route, _, ok, pick = autorouter.SelectRoute(nil, nil, policy, routing, &fallback)
 		trace.Ladder = append(trace.Ladder, fallback.Ladder...)
-		effortOverride = false
 		source = autorouter.SourceDefault
 	}
 	fallbackKind := ""
@@ -513,22 +506,21 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		// 榜单中的模型全不在该令牌候选池里时，退回网关给的第一个可行候选模型。
 		first := req.Candidates[0]
 		route = autorouter.Route{Model: first.Model, Effort: s.cfg.DefaultEffort}
-		effortOverride = false
 		source = autorouter.SourceDefault
 		fallbackKind = fallbackFirstCandidate
 		// ExplainUnroutable 假定没有一个榜单模型能服务。有任务榜单里的模型能服务、只是没判断时
 		// 轮不到它，默认榜单那一步的跳过列表已经说明原因。
-		if !policy.AnyModelAvailable(available) {
+		if !policy.AnyModelAvailable(servable) {
 			trace.Unroutable = policy.ExplainUnroutable(routing.Why)
 		}
 	}
 
-	effortMode := autorouter.EffortModeKeepClient
-	effortVal := ""
-	if effortOverride {
-		effortMode = autorouter.EffortModeSet
-		effortVal = route.Effort
+	// 推理档位都由本服务定：判断按难度给出，沿用上一轮用上一轮写入的档位，其余用默认档位。
+	if route.Effort == "" {
+		route.Effort = s.cfg.DefaultEffort
 	}
+	effortMode := autorouter.EffortModeSet
+	effortVal := route.Effort
 
 	decisions := make([]autorouter.DecisionItem, 0, s.cfg.TopK)
 	var topScore *float64
@@ -567,10 +559,6 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		}
 	}
 	if len(decisions) < s.cfg.TopK {
-		servesBackup := available
-		if effortOverride {
-			servesBackup = overridable
-		}
 		var backupLists [][]string
 		if route.Profile != "" {
 			backupLists = append(backupLists, policy.TaskModels[route.Profile])
@@ -584,7 +572,7 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 				if len(decisions) >= s.cfg.TopK {
 					break
 				}
-				if addedModels[m] || !servesBackup(m) {
+				if addedModels[m] || !servable(m) {
 					continue
 				}
 				addedModels[m] = true
@@ -598,15 +586,15 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		}
 	}
 
+	// jev 给出的任务类型照实上报，unknown 也是判断结果；没有判断时报所用的画像。
 	taskType := route.Profile
-	if decision != nil && decision.TaskType != "" && decision.TaskType != autorouter.TaskTypeUnknown {
+	if decision != nil && decision.TaskType != "" {
 		taskType = decision.TaskType
 	}
 
 	memoBytes, _ := jsonx.Marshal(standaloneMemo{
-		Route:          route,
-		EffortOverride: effortOverride,
-		Classified:     classified,
+		Route:      route,
+		Classified: classified,
 	})
 	if len(memoBytes) > autorouter.MaxSessionMemoBytes {
 		memoBytes = nil
@@ -695,8 +683,7 @@ func (s *Service) buildRoutingCandidates(
 	req *autorouter.RouteRequest,
 	snap *autorouter.CatalogSnapshot,
 	byModel map[string]autorouter.CandidateRouteInfo,
-	available func(string) bool,
-	overridable func(string) bool,
+	servable func(string) bool,
 ) autorouter.Candidates {
 	quoteBase := func(modelName string) (float64, bool) {
 		if snap == nil {
@@ -788,15 +775,15 @@ func (s *Service) buildRoutingCandidates(
 
 	// 网关只下发过了白名单、分组、定价与能力门控的候选，榜单里不在其中的模型没有更细的原因可说。
 	why := func(name string) string {
-		if autorouter.ModelAvailable(name, overridable) {
+		if autorouter.ModelAvailable(name, servable) {
 			return ""
 		}
 		return autorouter.ReasonNotCandidate
 	}
 
 	return autorouter.Candidates{
-		Available:   available,
-		Overridable: overridable,
+		Available:   servable,
+		Overridable: servable,
 		Price:       quoteBase,
 		Why:         why,
 		Costs:       costsFn,

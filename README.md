@@ -40,7 +40,8 @@ go run ./cmd/autorouterd -config ./config.json
 
 - 有指令文本的请求先查进程内分类缓存（键为令牌、问题版本、截断后的指令与上一条指令，TTL 由 `cache_ttl_seconds` 控制，默认 2 小时；jev 失败记 60 秒，期间不重试），没有命中才调用 jev，再按判断选榜单比价。分类缓存不跨副本共享，重启后清空。
 - 拿到判断（jev 回答或分类缓存命中）并选出路由时，响应带 `reusable: true`，网关在同一条指令的后续请求里直接沿用这组 Top-K，不再调用本服务；jev 失败后的兜底路由不声明，下一轮会再来问。
-- 子 Agent（无指令文本、有会话）和上下文压缩沿用 `session_context.last_turn`；`session_memo` 只记上一轮的路由、档位是否由本服务改写、是否拿到过判断。
+- 子 Agent（无指令文本、有会话）和上下文压缩沿用 `session_context.last_turn`；`session_memo` 只记上一轮的路由和是否拿到过判断。
+- 推理档位都由本服务写进请求（`effort_mode: set`），不沿用客户端自己的推理字段：判出任务类型时按难度定档；沿用上一轮时用上一轮写入的档位；jev 判成 unknown 且没有上一轮、jev 失败或退回第一个候选时用 `default_effort`。响应里的 `task_type` 照实上报 jev 的判断，包括 `unknown`。
 
 ## 选路留痕
 
