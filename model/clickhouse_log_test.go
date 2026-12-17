@@ -411,7 +411,7 @@ func TestClickHouseRWSplitTableRouting(t *testing.T) {
 		{
 			name: "logs quota stats and used token sum",
 			run: func(t *testing.T) {
-				_, err := SumUsedQuota(LogTypeConsume, 100, 200, "gpt-4o", "", 0, false, "", 0, "", true, true, &autoRouted, "req-1")
+				_, err := SumUsedQuota(LogTypeConsume, 100, 200, "gpt-4o", "", 0, false, false, "", 0, "", true, true, &autoRouted, "req-1")
 				require.NoError(t, err)
 				_ = SumUsedToken(LogTypeConsume, 100, 200, "gpt-4o", "alice", "")
 			},

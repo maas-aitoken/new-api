@@ -666,6 +666,78 @@ func TestUpdateTokenAppliesTheOwnersOwnRateLimit(t *testing.T) {
 	assertStored(45, 8000, "a refused request must not touch either stored ceiling")
 }
 
+// The owner sets the daily spend alert on the API keys page and an administrator
+// then adjusts it from the key list, so the value the owner saved has to come back
+// in the admin list response. A column missing from a write's Select or from the
+// list response makes the admin form open blank and silently reset the threshold.
+func TestOwnerDailySpendAlertIsReadableByTheAdminList(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "alerting-token", "dailyalert1234token5")
+
+	// 拥有者在「API 密钥」页保存阈值。
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id": token.Id, "name": "alerting-token", "expired_time": -1, "unlimited_quota": true,
+		"model_limits_enabled": false, "model_limits": "", "group": "default", "cross_group_retry": false,
+		"daily_spend_alert": 2500000,
+	}, 1)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var row model.Token
+	require.NoError(t, db.First(&row, token.Id).Error)
+	require.Equal(t, 2500000, row.DailySpendAlert, "owner's save must reach the column")
+
+	// 管理员页读的是这个列表接口。
+	listCtx, listRecorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/admin?p=1&size=10", nil, 1)
+	AdminListTokens(listCtx)
+	require.Equal(t, http.StatusOK, listRecorder.Code)
+	assert.Contains(t, listRecorder.Body.String(), "\"daily_spend_alert\":2500000",
+		"the admin list must carry the threshold, or the admin form opens blank")
+}
+
+// An administrator provisioning a key edits the owner's own ceilings and the
+// daily spend alert in the same form, so the admin config request has to carry
+// all three. Leaving one out of the request struct or out of AdminUpdateConfig's
+// Select makes the console accept the edit, report success and silently drop the
+// value, which is why each one is asserted as stored here rather than returned.
+func TestAdminUpdateTokenConfigStoresOwnerCeilingsAndDailyAlert(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "admin-configured-token", "adminconfig1234token")
+
+	update := func(body map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/admin/1", body, 1)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+		AdminUpdateTokenConfig(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	assertStored := func(wantRPM, wantTPM, wantAlert int, msg string) {
+		t.Helper()
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		assert.Equal(t, wantRPM, row.UserRPM, "user_rpm: "+msg)
+		assert.Equal(t, wantTPM, row.UserTPM, "user_tpm: "+msg)
+		assert.Equal(t, wantAlert, row.DailySpendAlert, "daily_spend_alert: "+msg)
+	}
+
+	require.True(t, update(map[string]any{"user_rpm": 30, "user_tpm": 50000, "daily_spend_alert": 2500000}).Success)
+	assertStored(30, 50000, 2500000, "an administrator may set all three for the owner")
+
+	require.True(t, update(map[string]any{"name": "renamed"}).Success)
+	assertStored(30, 50000, 2500000, "a request without the fields must keep them")
+
+	// 0 清除/跟默认、-1 关闭提醒，都是零值或负值，只有显式 Select 才落得了库。
+	require.True(t, update(map[string]any{"user_rpm": 0, "user_tpm": 0, "daily_spend_alert": -1}).Success)
+	assertStored(0, 0, -1, "clearing the ceilings and turning the alert off must persist")
+
+	require.True(t, update(map[string]any{"user_rpm": 45, "user_tpm": 8000, "daily_spend_alert": 700}).Success)
+	for _, field := range []string{"user_rpm", "user_tpm"} {
+		rejected := update(map[string]any{field: -1})
+		assert.False(t, rejected.Success, "%s: negative is not a ceiling the owner can have", field)
+	}
+	assert.False(t, update(map[string]any{"daily_spend_alert": -2}).Success, "-2 is not a valid alert state")
+	assertStored(45, 8000, 700, "a refused request must not touch any of the three")
+}
+
 // The three quota modes are mutually exclusive and share three columns, so every
 // switch has to clear the two columns it no longer owns. A leftover remain_quota
 // would keep charging a monthly key against a stale one-time balance, and a

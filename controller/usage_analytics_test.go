@@ -29,7 +29,8 @@ type usageAnalyticsResponse struct {
 func setupUsageAnalyticsControllerTestDB(t *testing.T) {
 	t.Helper()
 	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.Log{}, &model.UserDataScope{}, &model.UserDataScopeOrg{}))
+	// Tokens: self usage includes the business keys the user takes part in as a member.
+	require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.Log{}, &model.UserDataScope{}, &model.UserDataScopeOrg{}, &model.Token{}))
 	rows := []model.QuotaData{
 		{UserID: 1, Username: "alice", ModelName: "gpt-a", CreatedAt: 3600, Count: 2, Quota: 100, TokenUsed: 40, LastCalledAt: 3601},
 		{UserID: 2, Username: "bob", ModelName: "gpt-b", CreatedAt: 3600, Count: 5, Quota: 300, TokenUsed: 90, LastCalledAt: 3602},

@@ -383,7 +383,6 @@ func (r adminTokenConfigRequest) applyConfig(c *gin.Context, token *model.Token)
 		}
 		token.DailySpendAlert = *r.DailySpendAlert
 	}
-	// 与拥有者自助路径（applyUserRateLimits）同一套规则：0 清除，负数拒绝。
 	if (r.UserRPM != nil && *r.UserRPM < 0) || (r.UserTPM != nil && *r.UserTPM < 0) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return false
