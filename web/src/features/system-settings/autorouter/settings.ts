@@ -26,7 +26,6 @@ import type {
   AutoRouterAllowlistRule,
   AutoRouterBucketingUnit,
   AutoRouterExperimentBucket,
-  AutoRouterMessagesMode,
   AutoRouterStrategyConfig,
   AutoRouterTrafficPolicy,
 } from './types'
@@ -38,7 +37,6 @@ export const BUILTIN_STRATEGY_ID = 'builtin'
 export const DEFAULT_STRATEGY_TIMEOUT_MS = 1500
 export const MIN_STRATEGY_TIMEOUT_MS = 50
 export const MAX_STRATEGY_TIMEOUT_MS = 30000
-export const MAX_MESSAGE_WINDOW = 200
 export const MAX_SHADOW_STRATEGIES = 4
 
 export type AutoPreference = (typeof AUTO_PREFERENCES)[number]
@@ -47,12 +45,6 @@ export const BUCKETING_UNITS: readonly AutoRouterBucketingUnit[] = [
   'token',
   'user',
   'token_session',
-]
-
-export const MESSAGES_MODES: readonly AutoRouterMessagesMode[] = [
-  'none',
-  'window',
-  'full_sanitized',
 ]
 
 export function integerBetween(t: TFunction, min: number, max: number) {
@@ -91,10 +83,6 @@ export function normalizeStrategyConfig(
   if (!id || !endpoint) {
     return null
   }
-  const modeRaw = typeof raw.messages_mode === 'string' ? raw.messages_mode : ''
-  const messagesMode: AutoRouterMessagesMode =
-    modeRaw === 'window' || modeRaw === 'full_sanitized' ? modeRaw : 'none'
-
   const cfg: AutoRouterStrategyConfig = {
     id,
     type: 'remote_http',
@@ -125,23 +113,6 @@ export function normalizeStrategyConfig(
   }
   if (raw.reroute_on_retry === true) {
     cfg.reroute_on_retry = true
-  }
-  if (messagesMode !== 'none') {
-    cfg.messages_mode = messagesMode
-  }
-  if (messagesMode === 'window') {
-    const head =
-      typeof raw.head_messages === 'number' &&
-      Number.isFinite(raw.head_messages)
-        ? Math.max(0, Math.min(MAX_MESSAGE_WINDOW, Math.trunc(raw.head_messages)))
-        : 0
-    const tail =
-      typeof raw.tail_messages === 'number' &&
-      Number.isFinite(raw.tail_messages)
-        ? Math.max(0, Math.min(MAX_MESSAGE_WINDOW, Math.trunc(raw.tail_messages)))
-        : 0
-    cfg.head_messages = head
-    cfg.tail_messages = tail
   }
   return cfg
 }

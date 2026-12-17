@@ -552,26 +552,15 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
-	// 先把内存用量记入 attempt 与 Auto 会话账本，避免客户端收到响应立刻发起下一跳时卡在后续数据库写入之后。
+	// 先把内存用量记入 attempt，避免客户端收到响应立刻发起下一跳时卡在后续数据库写入之后。
 	usageNote := attemptlog.UsageNote{
-		InputTokens:         summary.NormalizedInputTokens,
-		OutputTokens:        summary.CompletionTokens,
-		CachedTokens:        summary.CacheTokens,
-		CacheCreationTokens: summary.CacheCreationTokens,
-		ReasoningTokens:     reasoningTokensOf(billingUsage),
-		CostActual:          summary.Quota,
+		InputTokens:     summary.NormalizedInputTokens,
+		OutputTokens:    summary.CompletionTokens,
+		CachedTokens:    summary.CacheTokens,
+		ReasoningTokens: reasoningTokensOf(billingUsage),
+		CostActual:      summary.Quota,
 	}
 	attemptlog.NoteUsage(ctx, usageNote)
-	RecordAutoSessionSuccess(ctx, attemptlog.AttemptSummary{
-		ChannelID:           relayInfo.ChannelId,
-		UsageKnown:          true,
-		InputTokens:         usageNote.InputTokens,
-		OutputTokens:        usageNote.OutputTokens,
-		CachedTokens:        usageNote.CachedTokens,
-		CacheCreationTokens: usageNote.CacheCreationTokens,
-		ReasoningTokens:     usageNote.ReasoningTokens,
-		CostActualQuota:     usageNote.CostActual,
-	}, relayInfo.RetryIndex)
 
 	if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))

@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { autorouterdRecord } from './strategy-record'
 import type { RouteLogDetail, RouteLogScope, RouteShadowSummary } from './types'
 
 export function detailShadows(
@@ -56,7 +57,12 @@ export function routeProcessSteps(
   const r = detail?.result
   const hasStrategyMeta =
     scope === 'all' &&
-    Boolean(r?.strategy_id || r?.experiment_id || r?.fallback_from)
+    Boolean(
+      r?.strategy_id ||
+      r?.experiment_id ||
+      r?.fallback_from ||
+      autorouterdRecord(detail?.strategy_trace)
+    )
 
   if (!trace) {
     const minimal: RouteProcessStepId[] = []
@@ -99,7 +105,8 @@ export function routeProcessSteps(
     Boolean(trace.failed_models?.length) ||
     (Boolean(trace.ladder?.length) &&
       (trace.judgment !== 'remote' || Boolean(r?.pick)))
-  if (hasLegacyLadderOrRetry) {
+  // 会话里失败过、被这次选路跳过的模型列在模型选择里。
+  if (hasLegacyLadderOrRetry || Boolean(trace.failed_models?.length)) {
     steps.push('selection')
   }
   if (trace.effort) steps.push('effort')

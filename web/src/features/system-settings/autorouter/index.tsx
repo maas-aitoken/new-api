@@ -30,7 +30,7 @@ const defaultAutoRouterSettings: AutoRouterSettings = {
   'autorouter_setting.default_preference': 'balanced',
   'autorouter_setting.strategies': '[]',
   'autorouter_setting.traffic_policy': '{}',
-  'autorouter_setting.route_log_mode': 'decisions',
+  'autorouter_setting.route_log_mode': 'on',
   'autorouter_setting.route_log_retention_days': 7,
 }
 

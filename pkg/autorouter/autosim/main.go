@@ -351,7 +351,7 @@ func (s *mockServer) handleJev(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-// handleRoute implements the pluggable Protocol v2.1 POST /v1/route endpoint so
+// handleRoute implements the pluggable Protocol v2.2 POST /v1/route endpoint so
 // autosim mock can act directly as a remote_http strategy without autorouterd.
 func (s *mockServer) handleRoute(w http.ResponseWriter, r *http.Request) {
 	var req autorouter.RouteRequest
@@ -429,9 +429,12 @@ func (s *mockServer) handleRoute(w http.ResponseWriter, r *http.Request) {
 			Reason:     reason,
 		})
 	}
+	// Every answer is a classification, so the gateway may reuse it for the
+	// rest of the instruction's turns.
 	resp := autorouter.RouteResponse{
 		Decisions: decisions,
 		TaskType:  taskType,
+		Reusable:  true,
 	}
 	body, _ := common.Marshal(resp)
 	w.Header().Set("Content-Type", "application/json")
@@ -710,7 +713,7 @@ func runSeed(args []string) {
 		"autorouter_setting.strategies":      string(strategiesJSON),
 		"autorouter_setting.traffic_policy":  string(trafficPolicyJSON),
 		"autorouter_setting.catalog_api_key": "autosim-catalog-token",
-		"autorouter_setting.route_log_mode":  "all",
+		"autorouter_setting.route_log_mode":  "on",
 		"RetryTimes":                         strconv.Itoa(*retryTimes),
 		"ModelRatio":                         string(ratioJSON),
 		"CompletionRatio":                    string(completionJSON),

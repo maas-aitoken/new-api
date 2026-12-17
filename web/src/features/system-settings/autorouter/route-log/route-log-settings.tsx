@@ -24,15 +24,18 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
 
-import { Form } from '@/components/ui/form'
+import { Form, FormControl, FormField, FormLabel } from '@/components/ui/form'
+import { Switch } from '@/components/ui/switch'
 
 import {
   SettingsForm,
   SettingsFormGrid,
+  SettingsSwitchContent,
+  SettingsSwitchItem,
 } from '../../components/settings-form-layout'
 import { SettingsPageFormActions } from '../../components/settings-page-context'
 import { useResetForm } from '../../hooks/use-reset-form'
-import { NumberSettingField, SelectSettingField } from '../fields'
+import { NumberSettingField } from '../fields'
 import { useSaveAutoRouterOptions } from '../hooks'
 import { changedOptions, integerBetween } from '../settings'
 import type { AutoRouterSettings } from '../types'
@@ -42,21 +45,24 @@ const MAX_RETENTION_DAYS = 365
 
 function createSchema(t: TFunction) {
   return z.object({
-    route_log_mode: z.enum(['off', 'decisions', 'all']),
+    route_log_mode: z.enum(['off', 'on']),
     route_log_retention_days: integerBetween(t, 1, MAX_RETENTION_DAYS),
   })
 }
 
 type RouteLogSettingsValues = z.infer<ReturnType<typeof createSchema>>
 
-/** Which requests leave a routing log, and for how long the logs are kept. */
+/** Whether routing logs are kept, and for how long. */
 export function RouteLogSettings(props: { settings: AutoRouterSettings }) {
   const { t } = useTranslation()
   const { save, saving } = useSaveAutoRouterOptions()
   const schema = useMemo(() => createSchema(t), [t])
   const defaults = useMemo<RouteLogSettingsValues>(
     () => ({
-      route_log_mode: props.settings['autorouter_setting.route_log_mode'],
+      route_log_mode:
+        props.settings['autorouter_setting.route_log_mode'] === 'off'
+          ? 'off'
+          : 'on',
       route_log_retention_days:
         props.settings['autorouter_setting.route_log_retention_days'],
     }),
@@ -85,18 +91,24 @@ export function RouteLogSettings(props: { settings: AutoRouterSettings }) {
           isSaving={saving}
         />
         <SettingsFormGrid>
-          <SelectSettingField
+          <FormField
             control={form.control}
             name='route_log_mode'
-            label={t('Requests to log')}
-            description={t(
-              'Decisions only logs requests that called the classifier or found no model. Cached, background and sub-agent requests repeat earlier decisions and are logged only with All requests.'
+            render={({ field }) => (
+              <SettingsSwitchItem>
+                <SettingsSwitchContent>
+                  <FormLabel>{t('Record routing logs')}</FormLabel>
+                </SettingsSwitchContent>
+                <FormControl>
+                  <Switch
+                    checked={field.value === 'on'}
+                    onCheckedChange={(checked) =>
+                      field.onChange(checked ? 'on' : 'off')
+                    }
+                  />
+                </FormControl>
+              </SettingsSwitchItem>
             )}
-            options={[
-              { value: 'off', label: t('Off') },
-              { value: 'decisions', label: t('Decisions only') },
-              { value: 'all', label: t('All requests') },
-            ]}
           />
           <NumberSettingField
             control={form.control}

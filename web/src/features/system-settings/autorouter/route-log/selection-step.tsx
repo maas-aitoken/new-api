@@ -22,14 +22,13 @@ import { useTranslation } from 'react-i18next'
 
 import { cn } from '@/lib/utils'
 
-import { formatScore, ladderOutcomeLabel, skipReasonLabel } from './labels'
+import { formatScore, ladderOutcomeLabel } from './labels'
 import { PickTable } from './pick-table'
 import { routePickSchema, type RoutePresentationSchema } from './presentation'
 import { ErrorEntry, StepFrame } from './route-process-parts'
 import type {
   RouteAttempt,
   RouteAttemptStatus,
-  RouteLogTruncation,
   RoutePick,
   RoutePreviousPressure,
   RouteTraceStep,
@@ -99,20 +98,6 @@ function StepSummary(props: {
           />
         )}
       </div>
-      {((step.skipped?.length ?? 0) > 0 || (step.skipped_more ?? 0) > 0) && (
-        <ul className='text-muted-foreground space-y-0.5 ps-3 text-xs'>
-          {step.skipped?.map((skipped) => (
-            <li key={skipped.model}>
-              <span className='font-mono'>{skipped.model}</span> (
-              {formatScore(skipped.score)}):{' '}
-              {skipReasonLabel(t, skipped.reason)}
-            </li>
-          ))}
-          {step.skipped_more ? (
-            <li>{t('and {{count}} more', { count: step.skipped_more })}</li>
-          ) : null}
-        </ul>
-      )}
     </div>
   )
 }
@@ -122,7 +107,6 @@ function LadderBlock(props: {
   pick?: RoutePick
   outcomes?: ReadonlyMap<string, RouteAttemptStatus>
   status?: RouteAttemptStatus
-  truncated?: RouteLogTruncation
   onOpenErrorLog?: () => void
 }) {
   const compared = props.ladder.find(
@@ -156,7 +140,6 @@ function LadderBlock(props: {
             {showTable && props.pick && (
               <PickTable
                 pick={props.pick}
-                truncated={props.truncated}
                 outcomes={props.outcomes}
                 onOpenErrorLog={props.onOpenErrorLog}
               />
@@ -168,14 +151,50 @@ function LadderBlock(props: {
   )
 }
 
-/** Every ranking tried in order, and why a better-ranked model was passed over. */
+/** Every failed upstream request in order, the native retries of one model included. */
+function FailedTries(props: { attempts: RouteAttempt[] }) {
+  const { t } = useTranslation()
+  const rows = props.attempts.flatMap((attempt) => {
+    const model = attemptModel(attempt)
+    const lines = (attempt.failures ?? []).map((failure, index) => ({
+      key: `${attempt.retry_index}-${index}`,
+      text: [
+        model,
+        failure.channel_id
+          ? t('Channel #{{id}}', { id: failure.channel_id })
+          : '',
+        failure.status_code ? String(failure.status_code) : '',
+        failure.code ?? '',
+        failure.error,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    }))
+    if (attempt.failures_more) {
+      lines.push({
+        key: `${attempt.retry_index}-more`,
+        text: `${model} · ${t('{{count}} more failed tries', { count: attempt.failures_more })}`,
+      })
+    }
+    return lines
+  })
+  if (rows.length === 0) return null
+  return (
+    <ul className='text-destructive space-y-0.5 font-mono text-xs break-words'>
+      {rows.map((row) => (
+        <li key={row.key}>{row.text}</li>
+      ))}
+    </ul>
+  )
+}
+
+/** Every ranking tried in order, the comparison, and every failed upstream request. */
 export function SelectionStep(props: {
   ladder?: RouteTraceStep[]
   attempts?: RouteAttempt[]
   pick?: RoutePick
   pressure?: RoutePreviousPressure
   failedModels?: string[]
-  truncated?: RouteLogTruncation
   onOpenErrorLog?: () => void
 }) {
   const { t } = useTranslation()
@@ -251,7 +270,6 @@ export function SelectionStep(props: {
                   pick={index === baseIndex ? props.pick : undefined}
                   outcomes={outcomes.size > 0 ? outcomes : undefined}
                   status={attempt.status}
-                  truncated={props.truncated}
                   onOpenErrorLog={props.onOpenErrorLog}
                 />
               ) : (
@@ -278,21 +296,20 @@ export function SelectionStep(props: {
             </div>
           )
         })}
-      {attempts.length > 0 && baseIndex < 0 && props.pick && band.length > 0 && (
-        <PickTable
-          pick={props.pick}
-          truncated={props.truncated}
-          outcomes={outcomes.size > 0 ? outcomes : undefined}
-          onOpenErrorLog={props.onOpenErrorLog}
-        />
-      )}
+      {attempts.length > 0 &&
+        baseIndex < 0 &&
+        props.pick &&
+        band.length > 0 && (
+          <PickTable
+            pick={props.pick}
+            outcomes={outcomes.size > 0 ? outcomes : undefined}
+            onOpenErrorLog={props.onOpenErrorLog}
+          />
+        )}
       {attempts.length === 0 && props.ladder && props.ladder.length > 0 && (
-        <LadderBlock
-          ladder={props.ladder}
-          pick={props.pick}
-          truncated={props.truncated}
-        />
+        <LadderBlock ladder={props.ladder} pick={props.pick} />
       )}
+      <FailedTries attempts={attempts} />
     </StepFrame>
   )
 }

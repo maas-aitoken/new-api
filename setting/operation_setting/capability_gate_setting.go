@@ -19,7 +19,8 @@ type CapabilityGateSetting struct {
 	MaxBodyBytes       int64 `json:"max_body_bytes"`
 	EventRetentionDays int   `json:"event_retention_days"`
 	// RecordOnlyDimensions 是"只记录不拦截"的维度：可以写维度组（params）
-	// 或单个维度（tools.parallel），命中规则同 name_rule 的前缀语义。
+	// 或单个维度（tools.parallel）。每个维度归属 CapabilityGateDimensionGroups
+	// 里最具体的那一项，只看那一项是否在清单里。
 	RecordOnlyDimensions string `json:"record_only_dimensions"`
 	// RecordPassed 控制是否也记录通过的判定。开启后每个请求都会产生一条事件，
 	// 只适合短期排查；默认关闭，只留违规留痕。
@@ -41,7 +42,8 @@ const (
 )
 
 // CapabilityGateDimensionGroups 是可以在设置页切换"拦截/仅记录"的维度。
-// 前七项是维度组，最后一项是单个维度。
+// 前八项是维度组，后两项是 tools 组里单独切换的维度：它们只看自己的开关，
+// 不跟着 tools 组切换。
 var CapabilityGateDimensionGroups = []string{
 	"context",
 	"modalities",
@@ -52,6 +54,7 @@ var CapabilityGateDimensionGroups = []string{
 	"streaming",
 	"params",
 	"tools.parallel",
+	"tools.types",
 }
 
 var capabilityGateSetting = CapabilityGateSetting{

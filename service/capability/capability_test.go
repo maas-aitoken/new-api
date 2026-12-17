@@ -231,6 +231,69 @@ func TestParametersOnlyIncludesDeclaredDimensions(t *testing.T) {
 	assert.NotContains(t, byName, "tools")
 }
 
+// Codex 把工具声明放在 input 的 additional_tools 条目里；namespace 是一组函数，不是内置工具。
+func TestExtractResponsesNeedsReadsAdditionalToolsAndNamespaces(t *testing.T) {
+	body := []byte(`{
+		"model":"m",
+		"tools":[{"type":"web_search"},{"type":"namespace","name":"clock","tools":[{"type":"function","name":"now"}]}],
+		"input":[
+			{"type":"additional_tools","tools":[{"type":"function","name":"update_plan"},{"type":"custom","name":"exec"}]},
+			{"type":"message","role":"user","content":"hi"}
+		]
+	}`)
+	needs, err := Extract(FormatOpenAIResponses, body)
+	require.NoError(t, err)
+	assert.Equal(t, 3, needs.ToolsCount)
+	assert.Equal(t, []string{"web_search"}, needs.BuiltinTools)
+	assert.Equal(t, []string{"custom", "function", "namespace", "web_search"}, needs.ToolTypes)
+}
+
+// OpenAI 的 custom 是自由格式工具，Anthropic 的 custom 是普通函数，都不是供应商内置工具。
+func TestExtractCustomToolsAreNotBuiltin(t *testing.T) {
+	chat, err := Extract(FormatOpenAIChat, []byte(`{"model":"m","tools":[{"type":"custom","custom":{"name":"exec"}}],"messages":[{"role":"user","content":"hi"}]}`))
+	require.NoError(t, err)
+	assert.Equal(t, 1, chat.ToolsCount)
+	assert.Empty(t, chat.BuiltinTools)
+	assert.Equal(t, []string{"custom"}, chat.ToolTypes)
+
+	claude, err := Extract(FormatAnthropic, []byte(`{"model":"m","max_tokens":10,"messages":[{"role":"user","content":"hi"}],
+		"tools":[{"type":"custom","name":"write","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}]}`))
+	require.NoError(t, err)
+	assert.Equal(t, 1, claude.ToolsCount)
+	assert.Equal(t, []string{"web_search"}, claude.BuiltinTools)
+	assert.Equal(t, []string{"function", "web_search"}, claude.ToolTypes)
+}
+
+// tools.types 列出渠道接受的工具定义类型，请求里没列出的类型（含内置工具）都违规；不写不校验。
+func TestEvaluateToolTypes(t *testing.T) {
+	spec := Spec{Tools: ToolSpec{Types: []string{"function", "namespace"}}}
+	violations := Evaluate(spec, &Needs{ToolsCount: 2, ToolTypes: []string{"custom", "function", "web_search"}})
+	require.Len(t, violations, 2)
+	assert.Equal(t, "tools.types", violations[0].Dimension)
+	assert.Equal(t, "custom", violations[0].Required)
+	assert.Equal(t, "web_search", violations[1].Required)
+	assert.False(t, Satisfied(violations))
+
+	assert.Empty(t, Evaluate(spec, &Needs{ToolsCount: 2, ToolTypes: []string{"function", "namespace"}}))
+	assert.Empty(t, Evaluate(Spec{}, &Needs{ToolsCount: 1, ToolTypes: []string{"custom"}}))
+}
+
+func TestToolTypesNarrowToSubset(t *testing.T) {
+	base, problems := Parse(`{"tools":{"types":["function","custom","namespace"]}}`)
+	require.Empty(t, problems)
+
+	narrowed, problems := Parse(`{"tools":{"types":["function"]}}`)
+	require.Empty(t, problems)
+	require.Empty(t, CheckSubset(base, narrowed))
+	assert.Equal(t, []string{"function"}, Merge(base, narrowed).Tools.Types)
+
+	widened, problems := Parse(`{"tools":{"types":["function","web_search"]}}`)
+	require.Empty(t, problems)
+	widening := CheckSubset(base, widened)
+	require.Len(t, widening, 1)
+	assert.Contains(t, widening[0], "tools.types")
+}
+
 func ptrBool(value bool) *bool        { return &value }
 func ptrInt(value int) *int           { return &value }
 func ptrInt64(value int64) *int64     { return &value }

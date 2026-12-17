@@ -5,7 +5,10 @@ import (
 	"time"
 )
 
-// MetricSample is a model's recent outcomes, aggregated across the gateway's
+// MetricsWindow is how far back a MetricSample reaches.
+const MetricsWindow = 15 * time.Minute
+
+// MetricSample is a model's outcomes over MetricsWindow, aggregated across the gateway's
 // instances. Successes and Failures count only outcomes attributable to the model.
 // TtftSumMs and TtftCount add up the measured times to first content.
 type MetricSample struct {
@@ -72,7 +75,7 @@ type memoryBucket struct {
 }
 
 func NewMemoryMetrics() *MemoryMetrics {
-	return NewMemoryMetricsClock(5*time.Minute, time.Now)
+	return NewMemoryMetricsClock(MetricsWindow, time.Now)
 }
 
 func NewMemoryMetricsClock(window time.Duration, now func() time.Time) *MemoryMetrics {

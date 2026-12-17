@@ -45,7 +45,7 @@ const baseSettings: AutoRouterSettings = {
     },
   ]),
   'autorouter_setting.traffic_policy': '{"active_strategy":"autorouter-v1"}',
-  'autorouter_setting.route_log_mode': 'decisions',
+  'autorouter_setting.route_log_mode': 'on',
   'autorouter_setting.route_log_retention_days': 7,
 }
 

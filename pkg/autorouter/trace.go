@@ -21,10 +21,10 @@ const (
 const (
 	JudgmentLive          = "live"           // jev was called
 	JudgmentLiveFailed    = "live_failed"    // jev was called and failed
-	JudgmentCache         = "cache"          // the decision was cached
+	JudgmentCache         = "cache"          // the route chosen earlier for this instruction was reused
 	JudgmentRecentFailure = "recent_failure" // jev failed moments ago and is not retried yet
-	JudgmentSession       = "session"        // a sub-agent task without text, routed by its session
-	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session
+	JudgmentSession       = "session"        // routed by its session's route: a continued task, or a sub-agent task without text
+	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session's route
 	JudgmentNoInstruction = "no_instruction" // nothing readable to classify
 	JudgmentUnroutable    = "unroutable"     // no model could serve it, so jev was not called
 	JudgmentRemote        = "remote"         // decided by an external pluggable strategy

@@ -83,7 +83,7 @@ export function judgmentNote(t: TFunction, judgment: string): string {
       )
     case 'session':
       return t(
-        'A sub-agent task without readable text follows the route of its session.'
+        'The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.'
       )
     case 'compaction':
       return t(
@@ -148,6 +148,8 @@ export function skipReasonLabel(t: TFunction, reason: string): string {
       return t("Ruled out by the client's own reasoning settings")
     case 'unavailable':
       return t('Unavailable')
+    case 'not_candidate':
+      return t('Not among the gateway candidates')
     case 'scheduler_no_candidate':
       return t('The scheduler has no channel that can take it right now')
     default:

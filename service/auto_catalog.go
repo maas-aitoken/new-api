@@ -65,7 +65,7 @@ func collectTierCheckpoints(expr string) []int64 {
 
 // BuildAutoRouterCatalog 导出无敏感凭证的 Auto 选路聚合目录：
 // 拆解后的模型基础价格、分组倍率、渠道费用倍率与优先级/权重、能力声明、实时容量余量、
-// 近 1 小时性能统计与 5 分钟成败计数。
+// 近 1 小时性能统计与 15 分钟成败计数。
 func BuildAutoRouterCatalog() (*autorouter.CatalogSnapshot, error) {
 	channels, err := model.GetAllChannels(0, 0, true, true)
 	if err != nil {
@@ -164,7 +164,7 @@ func buildAutoRouterCatalogSnapshot(
 
 	modelNames := slices.Sorted(maps.Keys(modelSet))
 	capacityLookup := buildCatalogCapacityLookup(enabledChannels, allPools)
-	metrics5m := autoModelMetricsStore.Snapshot(modelNames)
+	metrics15m := autoModelMetricsStore.Snapshot(modelNames)
 
 	modelsMap := make(map[string]autorouter.CatalogModel, len(modelNames))
 	for _, modelName := range modelNames {
@@ -199,11 +199,11 @@ func buildAutoRouterCatalogSnapshot(
 			Pricing:         pricing,
 			Channels:        servingChannels,
 			Perf1h:          perfByModel[modelName],
-			Metrics5m:       metrics5m[modelName],
+			Metrics15m:      metrics15m[modelName],
 		}
 	}
 
-	// 版本哈希只针对结构化配置（价格、分组倍率、渠道拓扑与倍率），排除每秒变化的 5m 计数器，
+	// 版本哈希只针对结构化配置（价格、分组倍率、渠道拓扑与倍率），排除每秒变化的 15m 计数器，
 	// 方便调用方对比静态配置是否变更。
 	versionDigest := computeCatalogVersion(groupRatios, modelsMap)
 
