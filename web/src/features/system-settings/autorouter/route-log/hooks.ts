@@ -28,6 +28,8 @@ export const ROUTE_LOG_PAGE_SIZE = 20
 export const EMPTY_ROUTE_LOG_FILTERS: RouteLogFilters = {
   request_id: '',
   request_params: '',
+  strategy: '',
+  experiment: '',
   user_id: '',
   model: '',
   task_type: '',
@@ -38,9 +40,18 @@ export const EMPTY_ROUTE_LOG_FILTERS: RouteLogFilters = {
 }
 
 /** Empty filters are left out of the request instead of being sent as blanks. */
-function activeFilters(filters: RouteLogFilters) {
+function activeFilters(filters: RouteLogFilters, scope: RouteLogScope) {
   return Object.fromEntries(
-    Object.entries(filters).filter(([, value]) => value !== '')
+    Object.entries(filters).filter(([key, value]) => {
+      if (value === '') return false
+      if (
+        scope === 'self' &&
+        (key === 'user_id' || key === 'strategy' || key === 'experiment')
+      ) {
+        return false
+      }
+      return true
+    })
   ) as Partial<RouteLogFilters>
 }
 
@@ -55,7 +66,7 @@ export function useRouteLogs(
       requireServerSuccess(
         await getRouteLogs(
           {
-            ...activeFilters(filters),
+            ...activeFilters(filters, scope),
             p: pageIndex + 1,
             page_size: ROUTE_LOG_PAGE_SIZE,
           },

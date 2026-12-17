@@ -107,8 +107,9 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				mainType = common.DatabaseTypeSQLite
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
-			// User logs read users to find their iSelf logs.
-			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}, &model.User{}))
+			// User logs read users to find their iSelf logs, and tokens to find the
+			// business keys the user takes part in as a member.
+			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}, &model.User{}, &model.Token{}))
 			if tc.kind == "clickhouse" {
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
 				require.NoError(t, model.InitLogDB())
@@ -155,7 +156,8 @@ func TestLogExportRules(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db, _ := newAuditTestDatabase(t, "sqlite", "")
 	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Log{}, &model.QuotaData{}))
+	// Tokens: a user's logs include the business keys they take part in as a member.
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Log{}, &model.QuotaData{}, &model.Token{}))
 	now := time.Now().Unix()
 	seedExportLogs(t, db, db, now)
 	logSetting := operation_setting.GetLogSetting()

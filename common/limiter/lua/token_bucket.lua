@@ -12,14 +12,17 @@
 -- ARGV[1]     本次请求要扣的令牌数
 -- ARGV[2]     桶数量 n
 -- ARGV[3..]   每个桶两个参数：rate_per_min, capacity（按 KEYS 顺序排列）
+-- ARGV[3+2n]  force：'1' 表示不检查余额、照扣，余额可以扣成负数（事后记账用，
+--             比如 TPM 在请求结束后按实际 token 数扣）；其他值为普通的检查并扣减
 --
 -- 返回 {allowed, blocked_index, retry_after_ms}
---   allowed        1 允许，0 拒绝
+--   allowed        1 允许，0 拒绝（force 时恒为 1）
 --   blocked_index  被哪个桶拦住（1-based，allowed=1 时为 0）
 --   retry_after_ms 建议重试毫秒数（allowed=1 时为 0）
 
 local requested = tonumber(ARGV[1])
 local bucket_count = tonumber(ARGV[2])
+local force = ARGV[3 + bucket_count * 2] == '1'
 
 -- 用毫秒而不是整秒：last_time 每次都会被重写成当前时刻，取整秒会把
 -- 不到一秒的零头永久丢掉，导致实际额度低于配置值。
@@ -52,8 +55,9 @@ for i = 1, bucket_count do
             tokens = math.min(capacity, tokens + elapsed * rate_per_ms)
         end
 
-        if tokens < requested then
+        if tokens < requested and not force then
             -- 还差多少令牌，换算成毫秒。至少返回 1ms，避免客户端拿到 0 立刻重试。
+            -- 被 force 扣成负数的桶也走这里：deficit 包含欠账，等它补回正数。
             local deficit = requested - tokens
             local retry_after_ms = math.ceil(deficit / rate_per_ms)
             if retry_after_ms < 1 then
@@ -62,10 +66,14 @@ for i = 1, bucket_count do
             return {0, i, retry_after_ms}
         end
 
+        local remaining = tokens - requested
         pending[#pending + 1] = {
             key = key,
-            tokens = tokens - requested,
-            ttl = math.ceil(capacity / rate_per_min * 60) + 60,
+            tokens = remaining,
+            -- 桶补满之后，key 不存在和满桶等价，所以 TTL 只需覆盖「从现在到补满」。
+            -- 按差额而不是 capacity 算：欠账可能超过 capacity，按 capacity 算会让
+            -- key 在债还清前过期，等于把欠账一笔勾销。
+            ttl = math.ceil((capacity - remaining) / rate_per_min * 60) + 60,
         }
     end
 end

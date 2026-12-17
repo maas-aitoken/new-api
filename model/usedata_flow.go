@@ -24,14 +24,16 @@ type FlowQuotaData struct {
 	ListQuotaDelta int `json:"list_quota_delta" gorm:"column:list_quota_delta"`
 }
 
-func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int) ([]*FlowQuotaData, error) {
+// includeMemberKeys only reaches the self branch; it adds the business keys the
+// user takes part in as a member, which the wider roles already see.
+func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int, includeMemberKeys bool) ([]*FlowQuotaData, error) {
 	switch {
 	case role >= common.RoleRootUser:
 		return getRootFlowQuotaData(startTime, endTime, username)
 	case role >= common.RoleAdminUser:
 		return getAdminFlowQuotaData(startTime, endTime, username)
 	default:
-		return getSelfFlowQuotaData(startTime, endTime, userID)
+		return getSelfFlowQuotaData(startTime, endTime, userID, includeMemberKeys)
 	}
 }
 
@@ -44,11 +46,19 @@ func flowQuotaBaseQuery(startTime int64, endTime int64) *gorm.DB {
 	return query
 }
 
-func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQuotaData, error) {
+func getSelfFlowQuotaData(startTime int64, endTime int64, userID int, includeMemberKeys bool) ([]*FlowQuotaData, error) {
+	scope, err := usageScope{UserID: userID}.withMemberKeys(includeMemberKeys)
+	if err != nil {
+		return nil, err
+	}
+	term, args := scope.ownUsageTerm("quota_data")
+	if term == "" {
+		return []*FlowQuotaData{}, nil
+	}
 	rows := make([]*FlowQuotaData, 0)
-	err := flowQuotaBaseQuery(startTime, endTime).
+	err = flowQuotaBaseQuery(startTime, endTime).
 		Select("token_id, use_group, model_name, sum(count) as count, sum(quota) as quota, sum(list_quota_delta) as list_quota_delta, sum(token_used) as token_used").
-		Where("user_id = ?", userID).
+		Where(term, args...).
 		Group("token_id, use_group, model_name").
 		Order("quota DESC").
 		Find(&rows).Error

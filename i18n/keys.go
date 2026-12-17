@@ -22,6 +22,7 @@ const (
 	MsgRateLimitReached         = "rate_limit.reached"
 	MsgRateLimitTotalReached    = "rate_limit.total_reached"
 	MsgRateLimitTokenRPMReached = "rate_limit.token_rpm_reached"
+	MsgRateLimitTokenTPMReached = "rate_limit.token_tpm_reached"
 
 	MsgDistributorInvalidRequest                 = "distributor.invalid_request"
 	MsgDistributorInvalidChannelId               = "distributor.invalid_channel_id"
@@ -158,6 +159,8 @@ const (
 	MsgNotifyQuotaContactAdmin            = "notify.quota_contact_admin"
 	// MsgQuotaTierLocked is the error a locked user's API client gets, in the client's language.
 	MsgQuotaTierLocked = "quota.tier_locked"
+
+	MsgNotifyTokenDailySpend = "notify.token_daily_spend"
 )
 
 // Resource pool water level notices sent to the WeCom group bot, in

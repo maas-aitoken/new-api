@@ -38,6 +38,35 @@ func newRequestAutoGroupsContext() *gin.Context {
 	return ctx
 }
 
+// 管理员授权给某把 Key 的分组，要在跨组路由的过滤里活下来：这是「给 default 用户单开
+// 一把能用隐藏分组模型的 Key」的第二道关口。只放行可用分组的话，Key 的分组校验过了，
+// 到 auto 跳组这一步候选分组又被滤空，模型照样调不到。
+// 反过来，授权只对这把 Key 生效：没有授权上下文的请求必须照旧被滤掉，否则拥有者自建
+// 的 Key 也能用隐藏分组，就谈不上"复刻不了"了。
+func TestRequestAutoGroupsKeepsAdminGrantedGroupsOnly(t *testing.T) {
+	configureRequestAutoGroupsTest(t)
+	// hidden 不在 UserUsableGroups 里，default 用户本来选不了它。
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1,"hidden":1}`))
+
+	for _, tc := range []struct {
+		name    string
+		granted []string
+		want    []string
+	}{
+		{name: "no grant filters the hidden group out", want: []string{"default"}},
+		{name: "granted hidden group survives", granted: []string{"hidden"}, want: []string{"default", "hidden"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newRequestAutoGroupsContext()
+			common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"default", "hidden"})
+			if tc.granted != nil {
+				common.SetContextKey(ctx, constant.ContextKeyTokenGrantedGroups, tc.granted)
+			}
+			assert.Equal(t, tc.want, GetRequestAutoGroups(ctx, "default"))
+		})
+	}
+}
+
 func TestGetRequestAutoGroupsInheritedListIsNotLimited(t *testing.T) {
 	configureRequestAutoGroupsTest(t)
 	ctx := newRequestAutoGroupsContext()

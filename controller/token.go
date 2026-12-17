@@ -53,6 +53,12 @@ type tokenRequest struct {
 	Scene       *string `json:"scene"`
 	RoutingMode *string `json:"routing_mode"`
 	Description *string `json:"description"`
+	// 用户自设 RPM 上限，未传保留原值，0 清除
+	UserRPM *int `json:"user_rpm"`
+	// 用户自设 TPM 上限，未传保留原值，0 清除。
+	UserTPM *int `json:"user_tpm"`
+	// 用户自设单日消费提醒阈值，未传保留原值，0 跟默认，-1 关闭提醒。
+	DailySpendAlert *int `json:"daily_spend_alert"`
 	// 模型渠道映射（指针区分未传与显式空对象，避免 status_only 或旧控制台更新清空绑定）
 	ModelChannels *map[string][]int `json:"model_channels"`
 }
@@ -68,6 +74,26 @@ func smartRoutingPoolUsable(token *model.Token) bool {
 	return service.AutoRouterListed(pool)
 }
 
+// applyUserRateLimits 用户自设的 RPM / TPM 上限写进 token
+func (r tokenRequest) applyUserRateLimits(token *model.Token) bool {
+	if (r.UserRPM != nil && *r.UserRPM < 0) || (r.UserTPM != nil && *r.UserTPM < 0) {
+		return false
+	}
+	if r.DailySpendAlert != nil && *r.DailySpendAlert < -1 {
+		return false
+	}
+	if r.UserRPM != nil {
+		token.UserRPM = *r.UserRPM
+	}
+	if r.UserTPM != nil {
+		token.UserTPM = *r.UserTPM
+	}
+	if r.DailySpendAlert != nil {
+		token.DailySpendAlert = *r.DailySpendAlert
+	}
+	return true
+}
+
 // validAutoPreference 判断请求里的 auto_preference 是否可以写入：未传或空串（平台默认）都可以。
 func (r tokenRequest) validAutoPreference() bool {
 	return r.AutoPreference == nil || *r.AutoPreference == "" || slices.Contains(autorouter.Preferences, *r.AutoPreference)
@@ -76,6 +102,8 @@ func (r tokenRequest) validAutoPreference() bool {
 type tokenResponse struct {
 	*model.Token
 	AutoGroups []string `json:"auto_groups"`
+	// GrantedGroups 管理员授权给这把 Key 的分组
+	GrantedGroups []string `json:"granted_groups,omitempty"`
 	// ModelChannels: 模型公开名 -> 锁定的 channel id 列表
 	ModelChannels map[string][]int `json:"model_channels,omitempty"`
 	// ModelChannelNames: channel id -> 渠道名
@@ -148,6 +176,7 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	return &tokenResponse{
 		Token:             &maskedToken,
 		AutoGroups:        autoGroups,
+		GrantedGroups:     token.GetGrantedGroups(),
 		ModelChannels:     channelMap,
 		ModelChannelNames: channelNames,
 		PreferenceMode:    token.GetRoutingPreferenceMode(),
@@ -624,7 +653,8 @@ func GetSelfModelChannels(c *gin.Context) {
 		return
 	}
 	userGroup, _ := model.GetUserGroup(userId, false)
-	if !operation_setting.ChannelLockAllowedForGroup(userGroup) {
+	isAdmin := c.GetInt("role") >= common.RoleAdminUser
+	if !isAdmin && !operation_setting.ChannelLockAllowedForGroup(userGroup) {
 		common.ApiErrorT(c, "Channel selection is not enabled for your group")
 		return
 	}
@@ -634,13 +664,13 @@ func GetSelfModelChannels(c *gin.Context) {
 	var targetGroups []string
 	if group == "auto" {
 		autoGroups := service.GetUserAutoGroup(userGroup)
-		if _, ok := service.GetUserUsableGroups(userGroup)["auto"]; !ok && len(autoGroups) == 0 {
+		if _, ok := service.GetUserUsableGroups(userGroup)["auto"]; !ok && len(autoGroups) == 0 && !isAdmin {
 			common.ApiErrorT(c, "Channel selection is not enabled for this group")
 			return
 		}
 		targetGroups = autoGroups
 	} else {
-		if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok {
+		if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok && !isAdmin {
 			common.ApiErrorT(c, "Channel selection is not enabled for this group")
 			return
 		}
@@ -770,6 +800,10 @@ func AddToken(c *gin.Context) {
 	if request.AutoPreference != nil {
 		cleanToken.AutoPreference = *request.AutoPreference
 	}
+	if !request.applyUserRateLimits(&cleanToken) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 
 	if request.RoutingPreferenceMode != nil {
 		if err := cleanToken.SetRoutingPreferenceMode(*request.RoutingPreferenceMode); err != nil {
@@ -819,6 +853,11 @@ func DeleteToken(c *gin.Context) {
 	}
 	params := tokenAuditParams(c)
 	params["id"], params["name"] = token.Id, token.Name
+	if token.ConfigLocked {
+		params["failure_reason"] = "config_locked"
+		common.ApiErrorT(c, "This key is locked by an administrator and cannot be deleted")
+		return
+	}
 	err = token.Delete()
 	if err != nil {
 		common.ApiError(c, err)
@@ -874,6 +913,11 @@ func UpdateToken(c *gin.Context) {
 		params["target_user_id"] = cleanToken.UserId
 		params["acted_as"] = model.TokenRoleFor(cleanToken, userId)
 	}
+	if cleanToken.ConfigLocked && statusOnly == "" {
+		params["failure_reason"] = "config_locked"
+		common.ApiErrorT(c, "This key is locked by an administrator and its configuration cannot be changed")
+		return
+	}
 	params["name"] = cleanToken.Name
 	previous := *cleanToken
 	if token.Status == common.TokenStatusEnabled {
@@ -916,6 +960,10 @@ func UpdateToken(c *gin.Context) {
 		}
 		if request.Description != nil {
 			cleanToken.Description = *request.Description
+		}
+		if !request.applyUserRateLimits(cleanToken) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
 		}
 
 		if !applyTokenProjectMembers(c, cleanToken, request.ProjectMembers) {
@@ -976,6 +1024,12 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
+	if statusOnly == "" && (request.UserRPM != nil || request.UserTPM != nil || request.DailySpendAlert != nil) {
+		if err := cleanToken.UpdateUserRateLimit(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	params["name"] = cleanToken.Name
 	if statusOnly != "" {
 		params["from"], params["to"] = previous.Status, cleanToken.Status
@@ -1003,8 +1057,11 @@ func UpdateToken(c *gin.Context) {
 			{"routing_mode", previous.RoutingMode != cleanToken.RoutingMode},
 			{"description", previous.Description != cleanToken.Description},
 			{"routing_preference", previous.RoutingPreference != cleanToken.RoutingPreference},
+			{"user_rpm", previous.UserRPM != cleanToken.UserRPM},
+			{"user_tpm", previous.UserTPM != cleanToken.UserTPM},
 			{"owner", previous.UserId != cleanToken.UserId},
 			{"project_members", previous.ProjectMembers != cleanToken.ProjectMembers},
+			{"daily_spend_alert", previous.DailySpendAlert != cleanToken.DailySpendAlert},
 		} {
 			if field.changed {
 				changedFields = append(changedFields, field.name)
@@ -1192,12 +1249,18 @@ func attachTokenMonthlyUsage(responses []*tokenResponse) {
 		common.SysError(common.LogText("failed to load token monthly usage: %s", err.Error()))
 		return
 	}
+	periodStart := model.MonthlyQuotaPeriodStart()
 	for _, response := range responses {
 		if response == nil || response.Token == nil {
 			continue
 		}
 		row := usage[response.Id]
-		response.MonthlyCalls, response.MonthlyQuota = &row.Calls, &row.Quota
+		response.MonthlyCalls = &row.Calls
+		monthlyQuota := int64(0)
+		if response.Token.MonthlyResetAt >= periodStart {
+			monthlyQuota = int64(response.Token.MonthlyQuotaUsed)
+		}
+		response.MonthlyQuota = &monthlyQuota
 	}
 }
 

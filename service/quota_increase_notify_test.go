@@ -613,5 +613,5 @@ func TestQuotaTierLockStopsRequestsAndTellsManagers(t *testing.T) {
 			return nil, nil
 		})}
 	}
-	require.NoError(t, postQuotaNotice(context.Background(), locked))
+	require.NoError(t, postQuotaNotice(context.Background(), common.QuotaIncreaseNotifyUrl, locked))
 }

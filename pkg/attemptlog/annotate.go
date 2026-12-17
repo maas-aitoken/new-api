@@ -65,11 +65,12 @@ func parseRetryAfter(raw string) *int {
 // plus cache write, regardless of provider dialect. CachedTokens is the cache
 // read subset of that total.
 type UsageNote struct {
-	InputTokens     int
-	OutputTokens    int
-	CachedTokens    int
-	ReasoningTokens int
-	CostActual      int
+	InputTokens         int
+	OutputTokens        int
+	CachedTokens        int
+	CacheCreationTokens int
+	ReasoningTokens     int
+	CostActual          int
 }
 
 // NoteUsage records settled usage and cost against the attempt on the context.
@@ -88,6 +89,7 @@ func NoteUsage(c *gin.Context, note UsageNote) {
 	attempt.inputTokens = note.InputTokens
 	attempt.outputTokens = note.OutputTokens
 	attempt.cachedTokens = note.CachedTokens
+	attempt.cacheCreationTokens = note.CacheCreationTokens
 	attempt.reasoningTokens = note.ReasoningTokens
 	attempt.costActual = note.CostActual
 }

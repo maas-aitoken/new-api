@@ -101,7 +101,10 @@ export function SelectSettingField<TFieldValues extends FieldValues>(
       name={props.name}
       render={({ field }) => (
         <FormItem>
-          <FormLabel>{props.label}</FormLabel>
+          <div className='flex items-center gap-2'>
+            <FormLabel>{props.label}</FormLabel>
+            {props.helpText ? <LearnMore>{props.helpText}</LearnMore> : null}
+          </div>
           <Select
             items={props.options}
             value={field.value}

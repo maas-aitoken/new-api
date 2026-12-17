@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -95,8 +96,11 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 // strict session pins it to the failed channel, or the upstream answered with a
 // status outside the retry rules (often a request the model cannot handle, such
 // as an unsupported tool parameter). A refusal moves on at once, because the same
-// model refuses the same request again. Local rejections, cancellations, a
-// started response and pinned channels stop the request as native does.
+// model refuses the same request again. So does a request the chosen model's
+// channel cannot carry: its adaptor cannot convert the request, which another
+// model's channel may; invalid reasoning settings are the client's and stay
+// rejected. Local rejections, cancellations, a started response and pinned
+// channels stop the request as native does.
 func AutoNextModelDecision(err *types.NewAPIError, native PolicyDecision) (PolicyDecision, bool) {
 	next := PolicyDecision{Action: "retry", Reason: "auto_next_model", Source: "auto"}
 	if err == nil {
@@ -108,6 +112,13 @@ func AutoNextModelDecision(err *types.NewAPIError, native PolicyDecision) (Polic
 	case "status_not_retryable":
 		if err.GetErrorType() != types.ErrorTypeNewAPIError {
 			return next, true
+		}
+	case "non_retryable_error":
+		switch err.GetErrorCode() {
+		case types.ErrorCodeConvertRequestFailed, types.ErrorCodeInvalidApiType:
+			if !kitreasoning.IsClientError(err) {
+				return next, true
+			}
 		}
 	}
 	return native, false

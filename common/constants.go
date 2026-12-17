@@ -143,6 +143,7 @@ var SsoUserListSecret = ""
 
 var QuotaIncreaseNotifyUrl = ""
 var QuotaIncreaseNotifyPlatId = ""
+var TokenSpendNotifyUrl = ""
 
 // QuotaIncreaseNotifyDryRun logs quota notices instead of sending them (local testing).
 var QuotaIncreaseNotifyDryRun = false

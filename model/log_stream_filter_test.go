@@ -34,8 +34,9 @@ func useSQLiteLogTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	// User logs read users to find their iSelf logs.
-	require.NoError(t, db.AutoMigrate(&Log{}, &User{}))
+	// User logs read users to find their iSelf logs, and tokens to find the
+	// business keys the user takes part in as a member.
+	require.NoError(t, db.AutoMigrate(&Log{}, &User{}, &Token{}))
 
 	previousDB, previousLogDB := DB, LOG_DB
 	previousLogDatabaseType := common.LogDatabaseType()
@@ -138,7 +139,7 @@ func TestAutoRoutedFilterKeepsRowsFromBeforeTheColumn(t *testing.T) {
 			assert.EqualValues(t, len(tt.models), userTotal)
 			assert.Len(t, userLogs, len(tt.models))
 
-			stat, err := SumUsedQuota(0, now-1, now+1, "", "", 0, false, "", 0, "", false, false, tt.filter, "")
+			stat, err := SumUsedQuota(0, now-1, now+1, "", "", 0, false, false, "", 0, "", false, false, tt.filter, "")
 			require.NoError(t, err)
 			assert.Equal(t, tt.quota, stat.Quota)
 			assert.EqualValues(t, len(tt.models), stat.Total)

@@ -142,6 +142,34 @@ func TestAllowBucketsRecoversFromFlushedScriptCache(t *testing.T) {
 	assert.True(t, decision.Allowed)
 }
 
+// ChargeBuckets records usage after the fact: it never refuses, may drive the
+// balance negative, and the debt then holds off AllowBuckets until it is paid
+// back. The debt must also outlive a capacity-sized TTL, or a large overrun
+// would be forgiven the moment the key expired.
+func TestChargeBucketsRecordsDebtThatHoldsOffAdmission(t *testing.T) {
+	server, client := useTokenBucketMiniRedis(t)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	server.SetTime(base)
+	ctx := context.Background()
+
+	// 60000 per minute is exactly one per millisecond, which keeps the arithmetic
+	// exact. One request worth 300000 is five minutes of budget.
+	buckets := []Bucket{{Key: "tpm", RatePerMin: 60000, Capacity: 60000}}
+	require.NoError(t, ChargeBuckets(ctx, client, 300000, buckets), "an overrun is recorded, not refused")
+	assert.Equal(t, "-240000", server.HGet("tpm", "tokens"))
+	assert.Greater(t, server.TTL("tpm"), 4*time.Minute, "the key must live until the debt is paid back")
+
+	decision, err := AllowBuckets(ctx, client, 1, buckets)
+	require.NoError(t, err)
+	require.False(t, decision.Allowed, "a bucket in debt admits nothing")
+	assert.Equal(t, int64(240001), decision.RetryAfterMs, "the hint covers the debt plus the one token admission needs")
+
+	server.SetTime(base.Add(240001 * time.Millisecond))
+	decision, err = AllowBuckets(ctx, client, 1, buckets)
+	require.NoError(t, err)
+	assert.True(t, decision.Allowed, "admission resumes once the debt is paid back")
+}
+
 func TestAllowBucketsRejectsInvalidInput(t *testing.T) {
 	_, client := useTokenBucketMiniRedis(t)
 	ctx := context.Background()

@@ -68,6 +68,7 @@ const (
 	ErrorCodeConvertRequestFailed  ErrorCode = "convert_request_failed"
 	ErrorCodeAccessDenied          ErrorCode = "access_denied"
 	ErrorCodeRateLimitTokenRPM     ErrorCode = "rate_limit:token_rpm"
+	ErrorCodeRateLimitTokenTPM     ErrorCode = "rate_limit:token_tpm"
 	ErrorCodeClientCancelled       ErrorCode = "client_cancelled"
 
 	// request error

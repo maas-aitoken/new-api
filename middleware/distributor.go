@@ -26,6 +26,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -265,6 +266,9 @@ func Distribute() func(c *gin.Context) {
 							reason = autorouter.ReasonNoChannel
 						case quoteOf(candidate).Kind == helper.RoutingUnpriced:
 							reason = autorouter.ReasonUnpriced
+						case service.IsNonChatModel(candidate):
+							// 空能力声明标记的 embedding、TTS、图片模型，门控关着也不能选。
+							reason = autorouter.ReasonCapability
 						case capabilityGate != nil && !capabilityGate.AllowsAnyChannel(candidate, channelsOf(candidate), ignoreClientReasoning):
 							reason = autorouter.ReasonCapability
 						}
@@ -279,10 +283,58 @@ func Distribute() func(c *gin.Context) {
 							// 两种口径的备忘都记上，后面的兜底和最终解析都不会再选它。
 							refusals[candidate], refusals[candidate+"|auto-reasoning"] = reason, reason
 						}}
+					groupRatioOf := func(candidate string) float64 {
+						billingGroup := usingGroup
+						if usingGroup == "auto" {
+							userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+							for _, group := range service.GetRequestAutoGroups(c, userGroup) {
+								if len(model.GetEnabledChannelIDsForGroupModel(group, candidate)) > 0 {
+									billingGroup = group
+									break
+								}
+							}
+						}
+						userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						if r, special := ratio_setting.GetGroupGroupRatio(userGroup, billingGroup); special {
+							return r
+						}
+						return ratio_setting.GetGroupRatio(billingGroup)
+					}
+					allModelsOf := func() []string {
+						groups := []string{usingGroup}
+						if usingGroup == "auto" {
+							groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+						}
+						seen := map[string]bool{}
+						var out []string
+						add := func(name string) {
+							name = strings.TrimSpace(name)
+							if name == "" || name == autorouter.AutoModel || seen[name] {
+								return
+							}
+							seen[name] = true
+							out = append(out, name)
+						}
+						for _, group := range groups {
+							for _, name := range model.GetEnabledModelsForGroup(group) {
+								add(name)
+								if base := reasoning.BaseModelName(name); base != "" && base != name {
+									add(base)
+								}
+								if idx := strings.LastIndex(name, "-"); idx > 0 && slices.Contains(autorouter.Efforts(), name[idx+1:]) {
+									add(name[:idx])
+								}
+							}
+						}
+						slices.Sort(out)
+						return out
+					}
 					candidates := service.AutoCandidates{
-						Serves:   serves,
-						Why:      func(candidate string) string { return refusal(candidate, true) },
-						Channels: func(candidate string) []int { return channels[candidate] },
+						Serves:     serves,
+						Why:        func(candidate string) string { return refusal(candidate, true) },
+						Channels:   channelsOf,
+						AllModels:  allModelsOf,
+						GroupRatio: groupRatioOf,
 						Price: func(candidate string) (float64, bool) {
 							quote := quoteOf(candidate)
 							return quote.PricePerMillion, quote.Kind == helper.RoutingPerToken
@@ -294,6 +346,10 @@ func Distribute() func(c *gin.Context) {
 						capabilityGate.LogSummary(c)
 					}
 					if err != nil {
+						if c.Request.Context().Err() != nil {
+							abortWithOpenAiMessage(c, 499, "client cancelled request", types.ErrorCodeClientCancelled)
+							return
+						}
 						if capabilityGate != nil && capabilityGate.AllEvaluatedRejected() {
 							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, capabilityGate.ExplainModelRejection(), types.ErrorCodeModelNotFound)
 							return

@@ -16,20 +16,31 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { RouteLogDetail } from './types'
+import type { RouteLogDetail, RouteLogScope, RouteShadowSummary } from './types'
+
+export function detailShadows(
+  detail: RouteLogDetail | null | undefined
+): RouteShadowSummary[] {
+  if (detail?.shadows && detail.shadows.length > 0) {
+    return detail.shadows
+  }
+  return detail?.shadow ? [detail.shadow] : []
+}
 
 export type RouteProcessStepId =
   | 'request'
+  | 'strategy'
   | 'judgment'
   | 'validity'
   | 'continuation'
   | 'mode'
+  | 'decisions'
   | 'selection'
   | 'effort'
   | 'result'
+  | 'shadow'
+  | 'strategy_trace'
 
-// A validity check only means something when the classifier answered, or when its
-// failure decided the route. The other judgments never reach one.
 const JUDGMENTS_WITH_VALIDITY = new Set([
   'live',
   'live_failed',
@@ -37,25 +48,40 @@ const JUDGMENTS_WITH_VALIDITY = new Set([
   'recent_failure',
 ])
 
-/**
- * The steps a request actually went through, in order. A log without a trace
- * (only the summary the usage log keeps) has nothing but its result.
- */
 export function routeProcessSteps(
-  detail: RouteLogDetail | null
+  detail: RouteLogDetail | null,
+  scope: RouteLogScope = 'all'
 ): RouteProcessStepId[] {
   const trace = detail?.trace
+  const r = detail?.result
+  const hasStrategyMeta =
+    scope === 'all' &&
+    Boolean(r?.strategy_id || r?.experiment_id || r?.fallback_from)
+
   if (!trace) {
-    return detail?.attempts?.length ? ['selection', 'result'] : ['result']
+    const minimal: RouteProcessStepId[] = []
+    if (hasStrategyMeta) minimal.push('strategy')
+    if (scope === 'all' && detail?.decisions?.length) minimal.push('decisions')
+    if (detail?.attempts?.length) minimal.push('selection')
+    minimal.push('result')
+    if (scope === 'all' && detailShadows(detail).length > 0) {
+      minimal.push('shadow')
+    }
+    if (scope === 'all' && detail?.strategy_trace !== undefined) {
+      minimal.push('strategy_trace')
+    }
+    return minimal
   }
 
-  const steps: RouteProcessStepId[] = ['request', 'judgment']
+  const steps: RouteProcessStepId[] = ['request']
+  if (hasStrategyMeta) {
+    steps.push('strategy')
+  }
+  steps.push('judgment')
   if (trace.validity && JUDGMENTS_WITH_VALIDITY.has(trace.judgment)) {
     steps.push('validity')
   }
   if (trace.continuation) steps.push('continuation')
-  // The adaptive policy only matters to a request that compared model dimensions. One
-  // that kept the previous model or took the first servable model never used it.
   const compared =
     trace.ladder?.some((step) => step.outcome === 'compared') ||
     detail?.attempts?.some((attempt) =>
@@ -64,10 +90,25 @@ export function routeProcessSteps(
   if (trace.mode && compared) {
     steps.push('mode')
   }
-  const hasSelection =
-    Boolean(trace.ladder?.length) || Boolean(detail?.attempts?.length)
-  if (hasSelection) steps.push('selection')
+  if (scope === 'all' && detail?.decisions?.length) {
+    steps.push('decisions')
+  }
+  // 会话失败名单写在选模型这一步里，策略只回一个决策、没有比价表时也要显示。
+  const hasLegacyLadderOrRetry =
+    Boolean(detail?.attempts?.length) ||
+    Boolean(trace.failed_models?.length) ||
+    (Boolean(trace.ladder?.length) &&
+      (trace.judgment !== 'remote' || Boolean(r?.pick)))
+  if (hasLegacyLadderOrRetry) {
+    steps.push('selection')
+  }
   if (trace.effort) steps.push('effort')
   steps.push('result')
+  if (scope === 'all' && detailShadows(detail).length > 0) {
+    steps.push('shadow')
+  }
+  if (scope === 'all' && detail?.strategy_trace !== undefined) {
+    steps.push('strategy_trace')
+  }
   return steps
 }

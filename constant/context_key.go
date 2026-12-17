@@ -44,6 +44,19 @@ const (
 	// ContextKeyTokenRPM holds the token's per-minute request limit; 0 means unlimited.
 	// TokenRateLimit reads it from the context so it does not repeat the token lookup.
 	ContextKeyTokenRPM ContextKey = "token_rpm"
+	// ContextKeyTokenUserRPM holds the ceiling the key's owner set for themselves;
+	// 0 means they set none. TokenRateLimit applies it on top of ContextKeyTokenRPM,
+	// never above it.
+	ContextKeyTokenUserRPM ContextKey = "token_user_rpm"
+	// ContextKeyTokenUserTPM holds the per-minute token ceiling the key's owner set;
+	// 0 means none. TokenRateLimit admits a request while the TPM bucket is not in
+	// debt, and settlement charges the request's actual usage afterwards.
+	ContextKeyTokenUserTPM ContextKey = "token_user_tpm"
+	// ContextKeyTokenMonthlyQuotaLimit holds the monthly spend cap an administrator set
+	// for the key, in quota units; 0 means none. PreConsumeTokenQuota compares it with
+	// the quota already billed to the key this month.
+	ContextKeyTokenMonthlyQuotaLimit ContextKey = "token_monthly_quota_limit"
+	ContextKeyTokenGrantedGroups     ContextKey = "token_granted_groups"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"

@@ -100,7 +100,7 @@ func notifyQuotaTierLock(ctx context.Context, lock model.QuotaTierLock) error {
 			notice.LeaderMessage = i18n.Translate("", i18n.MsgNotifyQuotaTierLockedLeader, params)
 			notice.LeaderEmails = emails
 		}
-		if err := postQuotaNotice(ctx, notice); err != nil {
+		if err := postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, notice); err != nil {
 			return errors.Join(err, model.ReleaseQuotaTierLockAlert(lock.SubscriptionId))
 		}
 	}
@@ -159,7 +159,7 @@ func NotifyQuotaPolicyChanged(ctx context.Context, actor *model.User, member *mo
 		notice.LeaderMessage = i18n.Translate("", i18n.MsgNotifyQuotaPolicyChangedLeader, params)
 		notice.LeaderEmails = emails
 	}
-	return postQuotaNotice(ctx, notice)
+	return postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, notice)
 }
 
 // quotaTierDropBatch bounds one run; the rest waits for the next.
@@ -194,7 +194,7 @@ func NotifyQuotaTierDrops(ctx context.Context) (map[string]any, error) {
 			message := i18n.Translate("", i18n.MsgNotifyQuotaTierDropped, map[string]any{
 				"Used": quotaAmountText(drop.LastUsed), "Total": quotaTierText(drop.ToAmount), "From": quotaTierText(drop.FromAmount), "Contact": contact,
 			})
-			if err := postQuotaNotice(ctx, quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
+			if err := postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
 				failed++
 				if firstErr == nil {
 					firstErr = fmt.Errorf("user %d: %w", drop.UserId, err)
@@ -235,5 +235,5 @@ func RequestQuotaIncreaseFromManagers(ctx context.Context, user *model.User, use
 		return resolution.Managers, nil
 	}
 	notice := quotaIncreaseNotice{Email: user.Email, LeaderMessage: i18n.Translate("", i18n.MsgNotifyQuotaIncreaseRequestedLeader, params), LeaderEmails: emails}
-	return resolution.Managers, postQuotaNotice(ctx, notice)
+	return resolution.Managers, postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, notice)
 }

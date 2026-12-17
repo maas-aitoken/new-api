@@ -18,39 +18,23 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createSectionRegistry } from '../utils/section-registry'
 import { ConnectionSection } from './connection-section'
-import { JudgmentSection } from './judgment-section'
-import { PreferenceSection } from './preference-section'
-import { RankingSection } from './ranking-section'
 import { RouteLogSection } from './route-log/route-log-section'
+import { TrafficSection } from './traffic-section'
 import type { AutoRouterSettings } from './types'
 
 const AUTOROUTER_SECTIONS = [
   {
     id: 'basics',
-    titleKey: 'Basics',
+    titleKey: 'Basics and strategies',
     build: (settings: AutoRouterSettings) => (
       <ConnectionSection settings={settings} />
     ),
   },
   {
-    id: 'preference',
-    titleKey: 'Preference and cost',
+    id: 'traffic',
+    titleKey: 'Canary and experiments',
     build: (settings: AutoRouterSettings) => (
-      <PreferenceSection settings={settings} />
-    ),
-  },
-  {
-    id: 'judgment',
-    titleKey: 'Judgment and effort',
-    build: (settings: AutoRouterSettings) => (
-      <JudgmentSection settings={settings} />
-    ),
-  },
-  {
-    id: 'ranking',
-    titleKey: 'Leaderboard',
-    build: (settings: AutoRouterSettings) => (
-      <RankingSection settings={settings} />
+      <TrafficSection settings={settings} />
     ),
   },
   {

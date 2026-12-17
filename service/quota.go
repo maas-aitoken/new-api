@@ -294,6 +294,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 	recordQuotaUsageObservability(ctx, relayInfo, usage.InputTokens, usage.OutputTokens, totalTokens, quota)
+	ChargeTokenTPM(ctx, relayInfo.TokenId, totalTokens)
 
 	logModel := modelName
 	logContent = append(logContent, extraContent...)
@@ -449,6 +450,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 	recordQuotaUsageObservability(ctx, relayInfo, usage.PromptTokens, usage.CompletionTokens, totalTokens, quota)
+	ChargeTokenTPM(ctx, relayInfo.TokenId, totalTokens)
 
 	logModel := billingModelName
 	logContent = append(logContent, extraContent...)
@@ -478,12 +480,23 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	relayInfo.PerformanceOutputTokens = int64(usage.CompletionTokens)
 }
 
+var ErrTokenMonthlyQuotaExhausted = common.NewMessage("Key monthly quota limit reached")
+
 func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
 	if relayInfo.IsPlayground {
 		return nil
+	}
+	if relayInfo.TokenMonthlyQuotaLimit > 0 {
+		used, err := model.TokenMonthlyUsedQuota(relayInfo.TokenId)
+		if err != nil {
+			return err
+		}
+		if used >= int64(relayInfo.TokenMonthlyQuotaLimit) {
+			return ErrTokenMonthlyQuotaExhausted
+		}
 	}
 	// 原子预扣：检查与扣减在同一操作中完成，并发请求不可能同时通过检查后超扣。
 	reserved, err := model.TryReserveTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota, relayInfo.TokenUnlimited)
