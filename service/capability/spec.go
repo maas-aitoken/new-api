@@ -75,6 +75,9 @@ type ToolSpec struct {
 	// 非空 = 只支持列出的。必须用 omitzero：omitempty 会把 [] 当成没写而丢掉。
 	Builtin  []string `json:"builtin,omitzero"` // web_search | code_execution | file_search | computer_use
 	MaxTools *int     `json:"max_tools,omitempty"`
+	// Types 是接受的工具定义类型：function、custom（自由格式工具）、namespace 和内置工具名。
+	// 不写或写 [] 都不校验；非空时只接受列出的，用于原样转发、上游不认识其它类型的渠道。
+	Types []string `json:"types,omitempty"`
 }
 
 // StructuredSpec 结构化输出。json_mode 只保证是合法 JSON，json_schema 按 schema 校验。
@@ -271,6 +274,9 @@ func Merge(base, over Spec) Spec {
 	if over.Tools.MaxTools != nil {
 		out.Tools.MaxTools = over.Tools.MaxTools
 	}
+	if len(over.Tools.Types) > 0 {
+		out.Tools.Types = over.Tools.Types
+	}
 
 	if over.Structured.JSONMode != nil {
 		out.Structured.JSONMode = over.Structured.JSONMode
@@ -403,6 +409,7 @@ func CheckSubset(base, over Spec) []string {
 	checkBoolSubset(&out, "tools.parallel", base.Tools.Parallel, over.Tools.Parallel)
 	checkEnumeratedSubset(&out, "tools.tool_choice", base.Tools.ToolChoice, over.Tools.ToolChoice)
 	checkEnumeratedSubset(&out, "tools.builtin", base.Tools.Builtin, over.Tools.Builtin)
+	checkEnumeratedSubset(&out, "tools.types", base.Tools.Types, over.Tools.Types)
 	if over.Tools.MaxTools != nil {
 		if requireDeclared(&out, "tools.max_tools", base.Tools.MaxTools != nil) &&
 			*over.Tools.MaxTools > *base.Tools.MaxTools {

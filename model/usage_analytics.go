@@ -86,16 +86,105 @@ func (f UsageOrgFilter) Matches(businessUnit, department, team string) bool {
 	return true
 }
 
+// UsageKeyScope selects which of a caller's keys a self usage query counts. The
+// split exists because an office key spends the caller's quota while a business
+// key spends nobody's, and a member business key's spend is recorded under its
+// owner, not the caller.
+type UsageKeyScope string
+
+const (
+	// UsageKeyScopeAll is office + own business + the business keys the caller is
+	// a member of. The empty string means this, so an unset query reads as "all".
+	UsageKeyScopeAll UsageKeyScope = ""
+	// UsageKeyScopeOffice is the caller's office keys only (quota-consuming).
+	UsageKeyScopeOffice UsageKeyScope = "office"
+	// UsageKeyScopeBusiness is every business key the caller can see: own + member.
+	UsageKeyScopeBusiness UsageKeyScope = "business"
+	// UsageKeyScopeMyBusiness is the business keys the caller created.
+	UsageKeyScopeMyBusiness UsageKeyScope = "my_business"
+)
+
+func ParseUsageKeyScope(value string) (UsageKeyScope, bool) {
+	switch UsageKeyScope(value) {
+	case UsageKeyScopeAll, UsageKeyScopeOffice, UsageKeyScopeBusiness, UsageKeyScopeMyBusiness:
+		return UsageKeyScope(value), true
+	default:
+		return UsageKeyScopeAll, false
+	}
+}
+
 type usageScope struct {
 	UserID   int
 	Username string
 	Org      UsageOrgFilter
 	// UserIDs: nil = all, empty = none.
 	UserIDs []int
+	// KeyScope and the id sets below shape a self query (UserID > 0). The sets are
+	// resolved by withKeyScope; only those a scope needs are filled.
+	KeyScope       UsageKeyScope
+	ownBusinessIDs []int
+	memberIDs      []int
 }
 
 func (s usageScope) IsZero() bool {
 	return s.UserID == 0 && s.Username == "" && s.Org.IsZero() && s.UserIDs == nil
+}
+
+// withKeyScope resolves the token-id sets the scope needs. "all" only needs the
+// member keys; the narrower scopes need the caller's own business keys too.
+func (s usageScope) withKeyScope(scope UsageKeyScope) (usageScope, error) {
+	s.KeyScope = scope
+	if s.UserID <= 0 {
+		return s, nil
+	}
+	if scope == UsageKeyScopeAll || scope == UsageKeyScopeBusiness {
+		ids, err := MemberProjectTokenIDs(s.UserID)
+		if err != nil {
+			return s, err
+		}
+		s.memberIDs = ids
+	}
+	if scope != UsageKeyScopeAll {
+		ids, err := OwnBusinessTokenIDs(s.UserID)
+		if err != nil {
+			return s, err
+		}
+		s.ownBusinessIDs = ids
+	}
+	return s, nil
+}
+
+// keyTerm is the SQL that limits a self query to the scope's keys. prefix is the
+// table (quota_data or logs); both name the columns the same way. Parentheses are
+// written here, not left to GORM, because the term joins AND conditions.
+func (s usageScope) keyTerm(prefix string) (string, []any) {
+	if s.UserID <= 0 {
+		return "", nil
+	}
+	uid, tid := prefix+".user_id", prefix+".token_id"
+	switch s.KeyScope {
+	case UsageKeyScopeOffice:
+		if len(s.ownBusinessIDs) == 0 {
+			return uid + " = ?", []any{s.UserID}
+		}
+		return "(" + uid + " = ? AND " + tid + " NOT IN ?)", []any{s.UserID, s.ownBusinessIDs}
+	case UsageKeyScopeMyBusiness:
+		if len(s.ownBusinessIDs) == 0 {
+			return "1 = 0", nil
+		}
+		return tid + " IN ?", []any{s.ownBusinessIDs}
+	case UsageKeyScopeBusiness:
+		ids := append(append([]int{}, s.ownBusinessIDs...), s.memberIDs...)
+		if len(ids) == 0 {
+			return "1 = 0", nil
+		}
+		return tid + " IN ?", []any{ids}
+	default: // all
+		if len(s.memberIDs) == 0 {
+			return uid + " = ?", []any{s.UserID}
+		}
+		return "(" + uid + " = ? OR " + tid + " IN ?)", []any{s.UserID, s.memberIDs}
+	}
 }
 
 func (s usageScope) covers(owner iselfOwner) bool {
@@ -157,8 +246,8 @@ func loadAttributedUsage(q attributedUsageQuery) ([]attributedUsageRow, error) {
 	query := DB.Table("quota_data").
 		Joins(usageUsersJoin).
 		Where("quota_data.created_at >= ? AND quota_data.created_at <= ?", q.Start, q.End)
-	if q.Scope.UserID > 0 {
-		query = query.Where("quota_data.user_id = ?", q.Scope.UserID)
+	if term, args := q.Scope.keyTerm("quota_data"); term != "" {
+		query = query.Where(term, args...)
 	}
 	if q.Scope.Username != "" {
 		query = query.Where("quota_data.username = ?", q.Scope.Username)
@@ -359,6 +448,8 @@ type UsageAnalyticsParams struct {
 	TokenID int
 	// Iself keeps only the iSelf usage made for UserID (local platform).
 	Iself bool
+	// KeyScope selects which of UserID's keys count (self query).
+	KeyScope UsageKeyScope
 }
 
 // GetUsageAnalytics aggregates hourly quota data in [Start, End].
@@ -366,14 +457,17 @@ func GetUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResult, erro
 	if params.Platform != "" && params.Platform != "local" {
 		return getExternalUsageAnalytics(params)
 	}
-	scope := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}
+	scope, err := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}.withKeyScope(params.KeyScope)
+	if err != nil {
+		return nil, err
+	}
 	result := &UsageAnalyticsResult{Rows: []UsageAnalyticsRow{}}
 	if params.GroupBy == UsageAnalyticsGroupModelChannel {
 		// iSelf moves have no channel, so this grouping keeps the recorded accounts.
 		query := DB.Table("quota_data").
 			Where("quota_data.created_at >= ? AND quota_data.created_at <= ?", params.Start, params.End)
-		if scope.UserID > 0 {
-			query = query.Where("quota_data.user_id = ?", scope.UserID)
+		if term, args := scope.keyTerm("quota_data"); term != "" {
+			query = query.Where(term, args...)
 		}
 		if scope.Username != "" {
 			query = query.Where("quota_data.username = ?", scope.Username)
@@ -588,6 +682,8 @@ type PeakTPMParams struct {
 	TokenID int
 	// Iself keeps only the iSelf traffic made for UserID, whichever account recorded it.
 	Iself bool
+	// KeyScope selects which of UserID's keys count (self query).
+	KeyScope UsageKeyScope
 }
 
 // iselfAttributedLogFilter selects the logs of scoped accounts, minus iSelf
@@ -612,8 +708,8 @@ func iselfAttributedLogFilter(scope usageScope, start, end int64, modelName stri
 	}
 
 	var own []string
-	if scope.UserID > 0 {
-		own, args = append(own, "logs.user_id = ?"), append(args, scope.UserID)
+	if term, termArgs := scope.keyTerm("logs"); term != "" {
+		own, args = append(own, term), append(args, termArgs...)
 	}
 	if scope.Username != "" {
 		recorder := "logs.username"
@@ -727,7 +823,10 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 	if params.TokenID > 0 {
 		perMinute = perMinute.Where("token_id = ?", params.TokenID)
 	}
-	scope := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}
+	scope, err := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}.withKeyScope(params.KeyScope)
+	if err != nil {
+		return nil, err
+	}
 	if params.Iself {
 		condition, args, err := iselfOwnLogFilter(params.UserID)
 		if err != nil {
@@ -743,7 +842,7 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 	}
 	perMinute = perMinute.Group(minuteExpr)
 
-	err := LOG_DB.Table("(?) AS m", perMinute).
+	err = LOG_DB.Table("(?) AS m", perMinute).
 		Select(hourExpr + " AS hour, MAX(m.tokens) AS peak_tpm").
 		Group(hourExpr).
 		Order("hour ASC").

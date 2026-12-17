@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -282,6 +283,17 @@ func TestAutoNextModelDecisionMovesOnOnlyWhenNativeGivesUpOnTheModel(t *testing.
 		{name: "a gateway timeout stops", err: upstream(http.StatusGatewayTimeout),
 			native: PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"},
 			want:   PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}},
+		{name: "a channel that cannot convert the request moves on",
+			err:    types.NewError(errors.New("not available"), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry()),
+			native: PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}, want: next, moves: true},
+		{name: "invalid client reasoning settings stop",
+			err:    types.NewErrorWithStatusCode(kitreasoning.AsClientError(errors.New("conflict")), types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry()),
+			native: PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"},
+			want:   PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}},
+		{name: "an unreadable request body stops",
+			err:    types.NewErrorWithStatusCode(errors.New("bad body"), types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry()),
+			native: PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"},
+			want:   PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			decision, moves := AutoNextModelDecision(tc.err, tc.native)

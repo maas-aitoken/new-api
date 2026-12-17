@@ -29,6 +29,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/uptime/status", controller.GetUptimeKumaStatus)
 		apiRouter.GET("/models", middleware.UserAuth(), controller.DashboardListModels)
 		apiRouter.GET("/scheduler/catalog", middleware.SchedulerCatalogAuth(), controller.GetSchedulerCatalog)
+		apiRouter.GET("/autorouter/catalog", middleware.AutoRouterCatalogAuth(), controller.GetAutoRouterCatalog)
 		apiRouter.GET("/status/test", middleware.AdminAuth(), controller.TestStatus)
 		apiRouter.GET("/notice", controller.GetNotice)
 		apiRouter.GET("/user-agreement", controller.GetUserAgreement)
@@ -186,6 +187,11 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.GET("/data-scopes/:manager_id", controller.GetUserDataScope)
 				adminRoute.PUT("/data-scopes/:manager_id", controller.UpdateUserDataScope)
 				adminRoute.DELETE("/data-scopes/:manager_id", controller.DeleteUserDataScope)
+				adminRoute.GET("/quota-managers", controller.ListQuotaManagerGrants)
+				adminRoute.GET("/quota-managers/:manager_id", controller.GetQuotaManagerGrant)
+				adminRoute.PUT("/quota-managers/:manager_id", controller.UpdateQuotaManagerGrant)
+				adminRoute.DELETE("/quota-managers/:manager_id", controller.DeleteQuotaManagerGrant)
+				adminRoute.POST("/quota-managers/:manager_id/preview", controller.PreviewQuotaManagerGrant)
 				adminRoute.GET("/:id/oauth/bindings", controller.GetUserOAuthBindingsByAdmin)
 				adminRoute.GET("/:id/tokens", controller.ListUserTokens)
 				adminRoute.DELETE("/:id/oauth/bindings/:provider_id", controller.UnbindCustomOAuthByAdmin)
@@ -357,6 +363,10 @@ func SetApiRouter(router *gin.Engine) {
 			tokenAdminRoute.GET("", controller.AdminListTokens)
 			tokenAdminRoute.PATCH("/:id/status", controller.AdminUpdateTokenStatus)
 			tokenAdminRoute.PATCH("/:id/rate-limit", controller.AdminUpdateTokenRateLimit)
+			tokenAdminRoute.PATCH("/:id/quota-limit", controller.AdminUpdateTokenQuotaLimit)
+			tokenAdminRoute.GET("/group-models", controller.AdminListGroupModels)
+			tokenAdminRoute.POST("", controller.AdminCreateToken)
+			tokenAdminRoute.PUT("/:id", controller.AdminUpdateTokenConfig)
 			tokenAdminRoute.DELETE("/:id", controller.AdminDeleteToken)
 		}
 
@@ -445,6 +455,13 @@ func SetApiRouter(router *gin.Engine) {
 		overviewRoute.GET("/subscription", controller.GetSubscriptionSelf)
 		overviewRoute.GET("/quota-notices", controller.ListOverviewQuotaNotices)
 		overviewRoute.POST("/quota-increase", middleware.CriticalRateLimit(), controller.RequestSubscriptionQuotaIncrease)
+
+		// Team quota: the handlers allow a member's quota managers and administrators only.
+		quotaRoute := apiRouter.Group("/quota", middleware.UserAuth(), middleware.DisableCache())
+		quotaRoute.GET("/summary", controller.GetQuotaManagerSummary)
+		quotaRoute.GET("/members", controller.ListQuotaMembers)
+		quotaRoute.GET("/plans", controller.ListQuotaPlans)
+		quotaRoute.PUT("/members/:id", middleware.CriticalRateLimit(), controller.UpdateQuotaMember)
 
 		profileRoute := apiRouter.Group("/profile", middleware.UserAuth())
 		profileRoute.GET("/summary", controller.GetOverviewProfile)
@@ -564,10 +581,6 @@ func SetApiRouter(router *gin.Engine) {
 		autoRouterRoute.Use(middleware.RootAuth())
 		{
 			autoRouterRoute.GET("/status", controller.GetAutoRouterStatus)
-			autoRouterRoute.GET("/ranking", controller.GetAutoRouterRanking)
-			autoRouterRoute.PUT("/ranking", controller.UpdateAutoRouterRanking)
-			autoRouterRoute.POST("/ranking/refresh", controller.RefreshAutoRouterRanking)
-			autoRouterRoute.POST("/ranking/restore", controller.RestoreAutoRouterRanking)
 		}
 
 		tvWatchRoute := apiRouter.Group("/tvwatch")

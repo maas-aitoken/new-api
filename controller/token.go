@@ -47,6 +47,7 @@ type tokenRequest struct {
 	AutoPreference        *string                       `json:"auto_preference"`
 	RoutingPreferenceMode *common.RoutingPreferenceMode `json:"routing_preference_mode"`
 	ProjectMembers        *[]int                        `json:"project_members"`
+	ProjectEditors        *[]int                        `json:"project_editors"`
 	ProjectOwnerId        *int                          `json:"project_owner_id"`
 	// 这三个是 MaaS 加的字段，new-api 自带控制台和老脚本不传，用指针区分“未传”。
 	// 更新时没传就保留原值，否则在旧控制台改一次，业务 key 会变成办公 key、项目成员和描述被清空。
@@ -57,6 +58,8 @@ type tokenRequest struct {
 	UserRPM *int `json:"user_rpm"`
 	// 用户自设 TPM 上限，未传保留原值，0 清除。
 	UserTPM *int `json:"user_tpm"`
+	// 用户自设单日消费提醒阈值，未传保留原值，0 跟默认，-1 关闭提醒。
+	DailySpendAlert *int `json:"daily_spend_alert"`
 	// 模型渠道映射（指针区分未传与显式空对象，避免 status_only 或旧控制台更新清空绑定）
 	ModelChannels *map[string][]int `json:"model_channels"`
 }
@@ -77,11 +80,17 @@ func (r tokenRequest) applyUserRateLimits(token *model.Token) bool {
 	if (r.UserRPM != nil && *r.UserRPM < 0) || (r.UserTPM != nil && *r.UserTPM < 0) {
 		return false
 	}
+	if r.DailySpendAlert != nil && *r.DailySpendAlert < -1 {
+		return false
+	}
 	if r.UserRPM != nil {
 		token.UserRPM = *r.UserRPM
 	}
 	if r.UserTPM != nil {
 		token.UserTPM = *r.UserTPM
+	}
+	if r.DailySpendAlert != nil {
+		token.DailySpendAlert = *r.DailySpendAlert
 	}
 	return true
 }
@@ -94,6 +103,8 @@ func (r tokenRequest) validAutoPreference() bool {
 type tokenResponse struct {
 	*model.Token
 	AutoGroups []string `json:"auto_groups"`
+	// GrantedGroups 管理员授权给这把 Key 的分组
+	GrantedGroups []string `json:"granted_groups,omitempty"`
 	// ModelChannels: 模型公开名 -> 锁定的 channel id 列表
 	ModelChannels map[string][]int `json:"model_channels,omitempty"`
 	// ModelChannelNames: channel id -> 渠道名
@@ -101,7 +112,8 @@ type tokenResponse struct {
 	PreferenceMode    common.RoutingPreferenceMode `json:"preference_mode"`
 	Owner             *model.UserBrief             `json:"owner,omitempty"`
 	ProjectMembers    []model.UserBrief            `json:"project_members,omitempty"`
-	// MyRole owner / member / leader。
+	ProjectEditors    []int                        `json:"project_editors,omitempty"`
+	// MyRole owner / editor / member / leader。
 	MyRole       string `json:"my_role,omitempty"`
 	EffectiveRPM int    `json:"effective_rpm"`
 	// 本月（服务器本地时区的自然月）成功调用次数和消耗额度，只在列表接口里有；
@@ -166,6 +178,7 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	return &tokenResponse{
 		Token:             &maskedToken,
 		AutoGroups:        autoGroups,
+		GrantedGroups:     token.GetGrantedGroups(),
 		ModelChannels:     channelMap,
 		ModelChannelNames: channelNames,
 		PreferenceMode:    token.GetRoutingPreferenceMode(),
@@ -191,9 +204,10 @@ func getTokenRequestUserGroup(c *gin.Context) (string, error) {
 	return model.GetUserGroup(c.GetInt("id"), false)
 }
 
-func applyTokenProjectMembers(c *gin.Context, token *model.Token, memberIds *[]int) bool {
+func applyTokenProjectMembers(c *gin.Context, token *model.Token, memberIds *[]int, editorIds *[]int) bool {
 	if token.Scene != common.TokenSceneBusiness {
 		token.ProjectMembers = ""
+		token.ProjectEditors = ""
 		return true
 	}
 	if memberIds != nil {
@@ -201,6 +215,11 @@ func applyTokenProjectMembers(c *gin.Context, token *model.Token, memberIds *[]i
 			common.ApiError(c, err)
 			return false
 		}
+	}
+	if editorIds != nil {
+		token.SetProjectEditors(*editorIds)
+	} else {
+		token.SetProjectEditors(token.GetProjectEditors())
 	}
 	members := token.GetProjectMembers()
 	if len(members) == 0 {
@@ -260,6 +279,7 @@ func transferTokenOwner(c *gin.Context, token *model.Token, newOwnerId int) bool
 		common.ApiError(c, err)
 		return false
 	}
+	token.SetProjectEditors(token.GetProjectEditors())
 	return true
 }
 
@@ -642,7 +662,8 @@ func GetSelfModelChannels(c *gin.Context) {
 		return
 	}
 	userGroup, _ := model.GetUserGroup(userId, false)
-	if !operation_setting.ChannelLockAllowedForGroup(userGroup) {
+	isAdmin := c.GetInt("role") >= common.RoleAdminUser
+	if !isAdmin && !operation_setting.ChannelLockAllowedForGroup(userGroup) {
 		common.ApiErrorT(c, "Channel selection is not enabled for your group")
 		return
 	}
@@ -652,13 +673,13 @@ func GetSelfModelChannels(c *gin.Context) {
 	var targetGroups []string
 	if group == "auto" {
 		autoGroups := service.GetUserAutoGroup(userGroup)
-		if _, ok := service.GetUserUsableGroups(userGroup)["auto"]; !ok && len(autoGroups) == 0 {
+		if _, ok := service.GetUserUsableGroups(userGroup)["auto"]; !ok && len(autoGroups) == 0 && !isAdmin {
 			common.ApiErrorT(c, "Channel selection is not enabled for this group")
 			return
 		}
 		targetGroups = autoGroups
 	} else {
-		if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok {
+		if _, ok := service.GetUserUsableGroups(userGroup)[group]; !ok && !isAdmin {
 			common.ApiErrorT(c, "Channel selection is not enabled for this group")
 			return
 		}
@@ -799,7 +820,7 @@ func AddToken(c *gin.Context) {
 			return
 		}
 	}
-	if !applyTokenProjectMembers(c, &cleanToken, request.ProjectMembers) {
+	if !applyTokenProjectMembers(c, &cleanToken, request.ProjectMembers, request.ProjectEditors) {
 		return
 	}
 	if !smartRoutingPoolUsable(&cleanToken) {
@@ -841,6 +862,11 @@ func DeleteToken(c *gin.Context) {
 	}
 	params := tokenAuditParams(c)
 	params["id"], params["name"] = token.Id, token.Name
+	if token.ConfigLocked {
+		params["failure_reason"] = "config_locked"
+		common.ApiErrorT(c, "This key is locked by an administrator and cannot be deleted")
+		return
+	}
 	err = token.Delete()
 	if err != nil {
 		common.ApiError(c, err)
@@ -896,6 +922,11 @@ func UpdateToken(c *gin.Context) {
 		params["target_user_id"] = cleanToken.UserId
 		params["acted_as"] = model.TokenRoleFor(cleanToken, userId)
 	}
+	if cleanToken.ConfigLocked && statusOnly == "" {
+		params["failure_reason"] = "config_locked"
+		common.ApiErrorT(c, "This key is locked by an administrator and its configuration cannot be changed")
+		return
+	}
 	params["name"] = cleanToken.Name
 	previous := *cleanToken
 	if token.Status == common.TokenStatusEnabled {
@@ -944,7 +975,12 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 
-		if !applyTokenProjectMembers(c, cleanToken, request.ProjectMembers) {
+		// 成员名单（含谁可编辑）只有负责人和其 leader 能改：成员能取明文
+		memberIds, editorIds := request.ProjectMembers, request.ProjectEditors
+		if !actor.IsOwner && !actor.IsLeader {
+			memberIds, editorIds = nil, nil
+		}
+		if !applyTokenProjectMembers(c, cleanToken, memberIds, editorIds) {
 			return
 		}
 
@@ -1002,7 +1038,7 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
-	if statusOnly == "" && (request.UserRPM != nil || request.UserTPM != nil) {
+	if statusOnly == "" && (request.UserRPM != nil || request.UserTPM != nil || request.DailySpendAlert != nil) {
 		if err := cleanToken.UpdateUserRateLimit(); err != nil {
 			common.ApiError(c, err)
 			return
@@ -1039,6 +1075,8 @@ func UpdateToken(c *gin.Context) {
 			{"user_tpm", previous.UserTPM != cleanToken.UserTPM},
 			{"owner", previous.UserId != cleanToken.UserId},
 			{"project_members", previous.ProjectMembers != cleanToken.ProjectMembers},
+			{"project_editors", previous.ProjectEditors != cleanToken.ProjectEditors},
+			{"daily_spend_alert", previous.DailySpendAlert != cleanToken.DailySpendAlert},
 		} {
 			if field.changed {
 				changedFields = append(changedFields, field.name)
@@ -1185,6 +1223,9 @@ func attachTokenPeople(
 			continue
 		}
 		response.MyRole = model.TokenRoleFor(tokens[i], userId)
+		if tokens[i].IsProjectKey() {
+			response.ProjectEditors = tokens[i].GetProjectEditors()
+		}
 		if briefs == nil {
 			continue
 		}
@@ -1226,12 +1267,18 @@ func attachTokenMonthlyUsage(responses []*tokenResponse) {
 		common.SysError(common.LogText("failed to load token monthly usage: %s", err.Error()))
 		return
 	}
+	periodStart := model.MonthlyQuotaPeriodStart()
 	for _, response := range responses {
 		if response == nil || response.Token == nil {
 			continue
 		}
 		row := usage[response.Id]
-		response.MonthlyCalls, response.MonthlyQuota = &row.Calls, &row.Quota
+		response.MonthlyCalls = &row.Calls
+		monthlyQuota := int64(0)
+		if response.Token.MonthlyResetAt >= periodStart {
+			monthlyQuota = int64(response.Token.MonthlyQuotaUsed)
+		}
+		response.MonthlyQuota = &monthlyQuota
 	}
 }
 

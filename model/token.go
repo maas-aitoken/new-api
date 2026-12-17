@@ -6,12 +6,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const projectMemberSeparator = ","
@@ -53,15 +55,65 @@ type Token struct {
 	// RPM 为该令牌每分钟允许的请求数：0 继承平台级配置（TokenRequestRateLimitCount），
 	// -1 表示该令牌不限流，正数为该令牌自己的上限
 	RPM int `json:"rpm" gorm:"default:0"`
-	// UserRPM 是 Key 所属用户自己设的每分钟请求上限：0 表示用户不额外限制，正数为上限。
+	// UserRPM 是这把 Key 自身的每分钟请求上限：0 表示不额外限制，正数为上限。
 	// 实际生效值 = RPM / 平台默认 与 UserRPM 里正数取最小，取 min 在 middleware.TokenRateLimit。
 	UserRPM int `json:"user_rpm" gorm:"default:0"`
-	// UserTPM 是 Key 所属用户自己设的每分钟 token 上限（输入+输出），0 表示不限制。
+	// UserTPM 是这把 Key 自身的每分钟 token 上限（输入+输出），0 表示不限制。拥有者或管理员设。
 	// 事后记账：请求照常放行，结束后按实际 usage 扣，扣成负数后下一个请求才被拦
-	UserTPM        int    `json:"user_tpm" gorm:"default:0"`
+	UserTPM int `json:"user_tpm" gorm:"default:0"`
+	// MonthlyQuotaLimit 是管理员给该 Key 设的每月消费上限
+	MonthlyQuotaLimit int `json:"monthly_quota_limit" gorm:"default:0"`
+	// MonthlyQuotaUsed 是本计费月已消费额度
+	MonthlyQuotaUsed int   `json:"monthly_quota_used" gorm:"default:0"`
+	MonthlyResetAt   int64 `json:"monthly_reset_at" gorm:"bigint;default:0"`
+	// ConfigLocked 由管理员置位：置位后配置只有管理员能改，拥有者既不能改配置也不能
+	ConfigLocked   bool   `json:"config_locked"`
+	GrantedGroups  string `json:"-" gorm:"type:text"`
 	ProjectMembers string `json:"-" gorm:"type:text"`
+	// ProjectEditors 是 ProjectMembers 的子集：在里面的成员能改配置和启停，不在的只读。
+	ProjectEditors string `json:"-" gorm:"type:text"`
 	// 配置的模型渠道
 	ModelChannels string `json:"-" gorm:"type:text"`
+	// 单日用量提醒
+	// 0 用默认 DefaultDailySpendAlert()，-1 关闭提醒，正数为自己的阈值。
+	DailySpendAlert int `json:"daily_spend_alert" gorm:"default:0"`
+	// DailyAlertStep 所属那一天的零点
+	DailyAlertAt int64 `json:"daily_alert_at" gorm:"bigint;default:0"`
+	// 今天已提醒到第几档：阈值 500 时 1 表示已提过 500，3 表示已提过 1500
+	DailyAlertStep int `json:"daily_alert_step" gorm:"default:0"`
+}
+
+func (token *Token) GetGrantedGroups() []string {
+	if token.GrantedGroups == "" {
+		return nil
+	}
+	var groups []string
+	if err := common.UnmarshalJsonStr(token.GrantedGroups, &groups); err != nil {
+		common.SysLog(common.LogText("failed to parse granted groups for token %d: %s", token.Id, err.Error()))
+		return nil
+	}
+	return groups
+}
+
+func (token *Token) SetGrantedGroups(groups []string) error {
+	if len(groups) == 0 {
+		token.GrantedGroups = ""
+		return nil
+	}
+	data, err := common.Marshal(groups)
+	if err != nil {
+		return err
+	}
+	token.GrantedGroups = string(data)
+	return nil
+}
+
+// HasGrantedGroup 表示管理员把这个分组授权给了这把 Key，于是可用分组校验对它放行。
+func (token *Token) HasGrantedGroup(group string) bool {
+	if group == "" {
+		return false
+	}
+	return slices.Contains(token.GetGrantedGroups(), group)
 }
 
 func (token *Token) GetAutoGroups() ([]string, error) {
@@ -147,7 +199,27 @@ func (token *Token) UpdateUserRateLimit() error {
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog("failed to invalidate token cache before user rate limit update: " + cacheErr.Error())
 	}
-	return DB.Model(token).Select("user_rpm", "user_tpm").Updates(token).Error
+	return DB.Model(token).Select("user_rpm", "user_tpm", "daily_spend_alert").Updates(token).Error
+}
+
+func (token *Token) UpdateQuotaLimit() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog("failed to invalidate token cache before quota limit update: " + cacheErr.Error())
+	}
+	return DB.Model(token).Select("monthly_quota_limit", "unlimited_quota", "remain_quota").Updates(token).Error
+}
+
+func (token *Token) AdminUpdateConfig() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog("failed to invalidate token cache before admin config update: " + cacheErr.Error())
+	}
+	return DB.Model(token).Select(
+		"name", "group", "scene", "routing_mode", "description", "expired_time",
+		"model_limits", "model_limits_enabled", "model_channels",
+		"remain_quota", "unlimited_quota", "monthly_quota_limit", "daily_spend_alert",
+		"user_rpm", "user_tpm",
+		"config_locked", "granted_groups", "auto_groups", "cross_group_retry",
+	).Updates(token).Error
 }
 
 func (token *Token) UpdateStatus() error {
@@ -161,12 +233,11 @@ func (token *Token) Clean() {
 	token.Key = ""
 }
 
-// GetProjectMembers 解析 ProjectMembers 字段，返回去重的成员 user id 列表
-func (token *Token) GetProjectMembers() []int {
-	if token.ProjectMembers == "" {
+func parseMemberList(raw string) []int {
+	if raw == "" {
 		return nil
 	}
-	parts := strings.Split(token.ProjectMembers, projectMemberSeparator)
+	parts := strings.Split(raw, projectMemberSeparator)
 	members := make([]int, 0, len(parts))
 	seen := make(map[int]struct{}, len(parts))
 	for _, part := range parts {
@@ -194,6 +265,28 @@ func (token *Token) GetProjectMembers() []int {
 	return members
 }
 
+func formatMemberList(ids []int) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	slices.Sort(ids)
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, strconv.Itoa(id))
+	}
+	return projectMemberSeparator + strings.Join(parts, projectMemberSeparator) + projectMemberSeparator
+}
+
+// GetProjectMembers 返回去重的成员 user id 列表
+func (token *Token) GetProjectMembers() []int {
+	return parseMemberList(token.ProjectMembers)
+}
+
+// GetProjectEditors 返回可编辑成员的 user id 列表
+func (token *Token) GetProjectEditors() []int {
+	return parseMemberList(token.ProjectEditors)
+}
+
 func (token *Token) SetProjectMembers(memberIds []int) error {
 	members := make([]int, 0, len(memberIds))
 	seen := make(map[int]struct{}, len(memberIds))
@@ -210,17 +303,25 @@ func (token *Token) SetProjectMembers(memberIds []int) error {
 		seen[id] = struct{}{}
 		members = append(members, id)
 	}
-	if len(members) == 0 {
-		token.ProjectMembers = ""
-		return nil
-	}
-	slices.Sort(members)
-	parts := make([]string, 0, len(members))
-	for _, id := range members {
-		parts = append(parts, strconv.Itoa(id))
-	}
-	token.ProjectMembers = projectMemberSeparator + strings.Join(parts, projectMemberSeparator) + projectMemberSeparator
+	token.ProjectMembers = formatMemberList(members)
 	return nil
+}
+
+func (token *Token) SetProjectEditors(editorIds []int) {
+	members := token.GetProjectMembers()
+	editors := make([]int, 0, len(editorIds))
+	seen := make(map[int]struct{}, len(editorIds))
+	for _, id := range editorIds {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if !slices.Contains(members, id) {
+			continue
+		}
+		seen[id] = struct{}{}
+		editors = append(editors, id)
+	}
+	token.ProjectEditors = formatMemberList(editors)
 }
 
 func projectMemberLikePattern(userId int) string {
@@ -244,6 +345,13 @@ func (token *Token) IsProjectMember(userId int) bool {
 		return false
 	}
 	return slices.Contains(token.GetProjectMembers(), userId)
+}
+
+func (token *Token) IsProjectEditor(userId int) bool {
+	if userId <= 0 || !token.IsProjectKey() {
+		return false
+	}
+	return slices.Contains(token.GetProjectEditors(), userId)
 }
 
 func MaskTokenKey(key string) string {
@@ -563,7 +671,7 @@ func (token *Token) Update() (err error) {
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
 		"allow_user_quota_query", "auto_preference", "scene", "description",
-		"routing_mode", "project_members", "model_channels",
+		"routing_mode", "project_members", "project_editors", "model_channels",
 		"user_id").Updates(token).Error
 }
 
@@ -640,17 +748,37 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 	}
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
-		return nil
+		return chargeTokenMonthlyQuota(tokenId, -quota)
 	}
 	return increaseTokenQuota(tokenId, quota)
 }
 
+func MonthlyQuotaPeriodStart() int64 {
+	now := time.Now()
+	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).Unix()
+}
+
+func monthlyQuotaUsedExpr(delta int, periodStart int64) clause.Expr {
+	return gorm.Expr(
+		"CASE WHEN monthly_reset_at < ? THEN ? ELSE monthly_quota_used + ? END",
+		periodStart, delta, delta)
+}
+
+func monthlyResetAtExpr(periodStart int64) clause.Expr {
+	return gorm.Expr(
+		"CASE WHEN monthly_reset_at < ? THEN ? ELSE monthly_reset_at END",
+		periodStart, periodStart)
+}
+
 func increaseTokenQuota(id int, quota int) (err error) {
+	periodStart := MonthlyQuotaPeriodStart()
 	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota - ?", quota),
-			"accessed_time": common.GetTimestamp(),
+			"remain_quota":       gorm.Expr("remain_quota + ?", quota),
+			"used_quota":         gorm.Expr("used_quota - ?", quota),
+			"accessed_time":      common.GetTimestamp(),
+			"monthly_quota_used": monthlyQuotaUsedExpr(-quota, periodStart),
+			"monthly_reset_at":   monthlyResetAtExpr(periodStart),
 		},
 	).Error
 	return err
@@ -669,20 +797,82 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 	}
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
-		return nil
+		return chargeTokenMonthlyQuota(id, quota)
 	}
 	return decreaseTokenQuota(id, quota)
 }
 
 func decreaseTokenQuota(id int, quota int) (err error) {
+	periodStart := MonthlyQuotaPeriodStart()
 	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
+			"remain_quota":       gorm.Expr("remain_quota - ?", quota),
+			"used_quota":         gorm.Expr("used_quota + ?", quota),
+			"accessed_time":      common.GetTimestamp(),
+			"monthly_quota_used": monthlyQuotaUsedExpr(quota, periodStart),
+			"monthly_reset_at":   monthlyResetAtExpr(periodStart),
 		},
 	).Error
 	return err
+}
+
+func chargeTokenMonthlyQuota(id int, delta int) error {
+	periodStart := MonthlyQuotaPeriodStart()
+	return DB.Model(&Token{}).Where("id = ? AND monthly_quota_limit > 0", id).Updates(
+		map[string]any{
+			"monthly_quota_used": monthlyQuotaUsedExpr(delta, periodStart),
+			"monthly_reset_at":   monthlyResetAtExpr(periodStart),
+		},
+	).Error
+}
+
+func tokenMonthlyUsed(id int) (int64, error) {
+	var row struct {
+		MonthlyQuotaUsed int64
+		MonthlyResetAt   int64
+	}
+	err := DB.Model(&Token{}).
+		Select("monthly_quota_used", "monthly_reset_at").
+		Where("id = ?", id).
+		Scan(&row).Error
+	if err != nil {
+		return 0, err
+	}
+	if row.MonthlyResetAt < MonthlyQuotaPeriodStart() {
+		return 0, nil
+	}
+	return row.MonthlyQuotaUsed, nil
+}
+
+func TokenMonthlyUsedQuota(tokenId int) (int64, error) {
+	return tokenMonthlyUsed(tokenId)
+}
+
+func DefaultDailySpendAlert() int64 {
+	if configured := operation_setting.GetQuotaSetting().DailySpendDefaultQuota; configured > 0 {
+		return int64(configured)
+	}
+	return int64(500 * common.QuotaPerUnit)
+}
+
+func DailySpendPeriodStart() int64 {
+	now := time.Now()
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+}
+
+// TokensDailySpendAlertCandidates 取这些 Key 里还开着提醒的（-1 是关闭）。
+func TokensDailySpendAlertCandidates(ids []int) ([]Token, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var tokens []Token
+	err := DB.Where("id IN ? AND daily_spend_alert >= 0", ids).Order("id asc").Find(&tokens).Error
+	return tokens, err
+}
+
+func MarkTokenDailySpendAlerted(id int, dayStart int64, step int) error {
+	return DB.Model(&Token{}).Where("id = ?", id).
+		Updates(map[string]any{"daily_alert_at": dayStart, "daily_alert_step": step}).Error
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination
@@ -701,7 +891,8 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	tx := DB.Begin()
 
 	var tokens []Token
-	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Find(&tokens).Error; err != nil {
+	if err := tx.Where("user_id = ? AND id IN (?) AND config_locked = ?", userId, ids, commonFalseVal).
+		Find(&tokens).Error; err != nil {
 		tx.Rollback()
 		return 0, err
 	}
@@ -709,7 +900,8 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 		common.SysLog(common.LogText("failed to invalidate token cache before batch delete: %s", err.Error()))
 	}
 
-	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Delete(&Token{}).Error; err != nil {
+	if err := tx.Where("user_id = ? AND id IN (?) AND config_locked = ?", userId, ids, commonFalseVal).
+		Delete(&Token{}).Error; err != nil {
 		tx.Rollback()
 		return 0, err
 	}
@@ -769,6 +961,8 @@ func TokenRoleFor(token *Token, userId int) string {
 	switch {
 	case token.UserId == userId:
 		return common.TokenRoleOwner
+	case token.IsProjectEditor(userId):
+		return common.TokenRoleEditor
 	case token.IsProjectMember(userId):
 		return common.TokenRoleMember
 	default:

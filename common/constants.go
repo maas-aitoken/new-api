@@ -143,6 +143,10 @@ var SsoUserListSecret = ""
 
 var QuotaIncreaseNotifyUrl = ""
 var QuotaIncreaseNotifyPlatId = ""
+var TokenSpendNotifyUrl = ""
+
+// QuotaIncreaseNotifyDryRun logs quota notices instead of sending them (local testing).
+var QuotaIncreaseNotifyDryRun = false
 
 var QuotaForNewUser = 0
 var QuotaForInviter = 0
@@ -375,6 +379,7 @@ func NormalizeRoutingPreferenceMode(mode string) RoutingPreferenceMode {
 
 const (
 	TokenRoleOwner  = "owner"
+	TokenRoleEditor = "editor"
 	TokenRoleMember = "member"
 	TokenRoleLeader = "leader"
 )

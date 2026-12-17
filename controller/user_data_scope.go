@@ -97,8 +97,24 @@ func GetUserDataScopeDirectory(c *gin.Context) {
 }
 
 func ListUserDataScopes(c *gin.Context) {
+	listDataGrants(c, model.ViewDataGrant)
+}
+
+func GetUserDataScope(c *gin.Context) {
+	getDataGrant(c, model.ViewDataGrant)
+}
+
+func UpdateUserDataScope(c *gin.Context) {
+	updateDataGrant(c, model.ViewDataGrant)
+}
+
+func DeleteUserDataScope(c *gin.Context) {
+	deleteDataGrant(c, model.ViewDataGrant)
+}
+
+func listDataGrants(c *gin.Context, grant model.DataGrant) {
 	pageInfo := common.GetPageQuery(c)
-	managers, total, err := model.ListUserDataScopeManagers(strings.TrimSpace(c.Query("keyword")), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	managers, total, err := grant.ListManagers(strings.TrimSpace(c.Query("keyword")), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -108,23 +124,23 @@ func ListUserDataScopes(c *gin.Context) {
 	common.ApiSuccess(c, pageInfo)
 }
 
-func GetUserDataScope(c *gin.Context) {
+func getDataGrant(c *gin.Context, grant model.DataGrant) {
 	managerId, err := strconv.Atoi(c.Param("manager_id"))
 	if err != nil || managerId <= 0 {
 		common.ApiErrorT(c, "Invalid user ID")
 		return
 	}
-	respondUserDataScope(c, managerId)
+	respondDataGrant(c, grant, managerId)
 }
 
-// respondUserDataScope reports everyone covered now and the granted departments.
-func respondUserDataScope(c *gin.Context, managerId int) {
-	memberIds, err := model.GetUserDataScopeMemberIds(managerId)
+// respondDataGrant reports everyone covered now and the granted departments.
+func respondDataGrant(c *gin.Context, grant model.DataGrant, managerId int) {
+	memberIds, err := grant.MemberIds(managerId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	orgPaths, err := model.GetUserDataScopeOrgPaths(managerId)
+	orgPaths, err := grant.OrgPaths(managerId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -132,7 +148,7 @@ func respondUserDataScope(c *gin.Context, managerId int) {
 	common.ApiSuccess(c, gin.H{"manager_id": managerId, "member_ids": memberIds, "org_paths": orgPaths})
 }
 
-func UpdateUserDataScope(c *gin.Context) {
+func updateDataGrant(c *gin.Context, grant model.DataGrant) {
 	managerId, err := strconv.Atoi(c.Param("manager_id"))
 	if err != nil || managerId <= 0 {
 		common.ApiErrorT(c, "Invalid user ID")
@@ -143,20 +159,20 @@ func UpdateUserDataScope(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if _, _, err := model.ReplaceUserDataScope(managerId, req.MemberIds, req.OrgPaths, c.GetInt("id")); err != nil {
+	if _, _, err := grant.Replace(managerId, req.MemberIds, req.OrgPaths, c.GetInt("id")); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	respondUserDataScope(c, managerId)
+	respondDataGrant(c, grant, managerId)
 }
 
-func DeleteUserDataScope(c *gin.Context) {
+func deleteDataGrant(c *gin.Context, grant model.DataGrant) {
 	managerId, err := strconv.Atoi(c.Param("manager_id"))
 	if err != nil || managerId <= 0 {
 		common.ApiErrorT(c, "Invalid user ID")
 		return
 	}
-	if err := model.DeleteUserDataScope(managerId); err != nil {
+	if err := grant.Delete(managerId); err != nil {
 		common.ApiError(c, err)
 		return
 	}

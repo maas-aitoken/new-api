@@ -84,16 +84,17 @@ type TokenCountMeta struct {
 }
 
 type RelayInfo struct {
-	TokenId           int
-	TokenKey          string
-	TokenGroup        string
-	UserId            int
-	UsingGroup        string // 使用的分组，当auto跨分组重试时，会变动
-	UserGroup         string // 用户所在分组
-	TokenUnlimited    bool
-	StartTime         time.Time
-	FirstResponseTime time.Time
-	isFirstResponse   bool
+	TokenId                int
+	TokenKey               string
+	TokenGroup             string
+	UserId                 int
+	UsingGroup             string // 使用的分组，当auto跨分组重试时，会变动
+	UserGroup              string // 用户所在分组
+	TokenUnlimited         bool
+	TokenMonthlyQuotaLimit int
+	StartTime              time.Time
+	FirstResponseTime      time.Time
+	isFirstResponse        bool
 	//SendLastReasoningResponse bool
 	IsStream               bool
 	IsGeminiBatchEmbedding bool
@@ -669,11 +670,12 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 		OriginModelName: originModelName,
 
-		TokenId:        common.GetContextKeyInt(c, constant.ContextKeyTokenId),
-		TokenKey:       common.GetContextKeyString(c, constant.ContextKeyTokenKey),
-		TokenUnlimited: common.GetContextKeyBool(c, constant.ContextKeyTokenUnlimited),
-		TokenGroup:     tokenGroup,
-		TokenScene:     tokenScene,
+		TokenId:                common.GetContextKeyInt(c, constant.ContextKeyTokenId),
+		TokenKey:               common.GetContextKeyString(c, constant.ContextKeyTokenKey),
+		TokenUnlimited:         common.GetContextKeyBool(c, constant.ContextKeyTokenUnlimited),
+		TokenMonthlyQuotaLimit: common.GetContextKeyInt(c, constant.ContextKeyTokenMonthlyQuotaLimit),
+		TokenGroup:             tokenGroup,
+		TokenScene:             tokenScene,
 
 		isFirstResponse: true,
 		RelayMode:       relayconstant.Path2RelayMode(c.Request.URL.Path),

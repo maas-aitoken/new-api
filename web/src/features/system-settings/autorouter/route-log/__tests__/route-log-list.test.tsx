@@ -26,9 +26,11 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
-import { expect, test, vi } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { RouteLogList } from '../route-log-list'
 import type { RouteLogItem } from '../types'
@@ -49,6 +51,10 @@ vi.mock('@tanstack/react-router', async (importOriginal) => ({
     </a>
   ),
 }))
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 function item(id: number, overrides: Partial<RouteLogItem> = {}): RouteLogItem {
   return {
@@ -91,13 +97,14 @@ function listCalls(get: ReturnType<typeof mockApi>) {
     .map(([, config]) => (config as { params: Record<string, unknown> }).params)
 }
 
-function renderList(scope?: 'all' | 'self') {
+function renderList(role: number = ROLE.ADMIN) {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <RouteLogList scope={scope} />
+      <RouteLogList />
     </QueryClientProvider>
   )
 }
@@ -167,9 +174,9 @@ test('the list shows only the final succeeded model after retries, and shows das
   expect(within(retriedRow).getByText('medium')).toBeVisible()
   expect(within(allFailedRow).getByText('Failed')).toBeVisible()
   const failedCells = within(allFailedRow).getAllByRole('cell')
-  // 列顺序：Time(0), Result(1), Model(2), Effort(3)
-  expect(failedCells[2]).toHaveTextContent('-')
+  // 列顺序：Time(0), Result(1), Strategy(2), Model(3), Effort(4)
   expect(failedCells[3]).toHaveTextContent('-')
+  expect(failedCells[4]).toHaveTextContent('-')
 })
 
 test('filters are sent only after Search, trimmed and without the empty ones, and start again from the first page', async () => {
@@ -346,10 +353,10 @@ test('a failed request shows the error with a retry', async () => {
   expect(screen.getByText('network down')).toBeVisible()
 })
 
-test('self scope asks the /self endpoint, hides the user filter and opens the process the same way', async () => {
+test('a regular user asks the /self endpoint, has no admin filters and opens the process the same way', async () => {
   const user = userEvent.setup()
   const get = mockApi([item(1)])
-  renderList('self')
+  renderList(ROLE.USER)
 
   expect(await screen.findByText('model-1')).toBeVisible()
   expect(listCalls(get)).toHaveLength(0)
@@ -357,6 +364,8 @@ test('self scope asks the /self endpoint, hides the user filter and opens the pr
     params: { p: 1, page_size: 20 },
   })
   expect(screen.queryByLabelText('User ID')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Strategy')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Experiment')).not.toBeInTheDocument()
 
   await user.click(screen.getByRole('button', { name: 'View process' }))
 

@@ -1,10 +1,5 @@
 package autorouter
 
-import (
-	"maps"
-	"slices"
-)
-
 // Why a model the ranking names cannot serve this request. The codes are stable
 // because the admin console translates them.
 const (
@@ -26,12 +21,14 @@ const (
 const (
 	JudgmentLive          = "live"           // jev was called
 	JudgmentLiveFailed    = "live_failed"    // jev was called and failed
-	JudgmentCache         = "cache"          // the decision was cached
+	JudgmentCache         = "cache"          // the route chosen earlier for this instruction was reused
 	JudgmentRecentFailure = "recent_failure" // jev failed moments ago and is not retried yet
-	JudgmentSession       = "session"        // a sub-agent task without text, routed by its session
-	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session
+	JudgmentSession       = "session"        // routed by its session's route: a continued task, or a sub-agent task without text
+	JudgmentCompaction    = "compaction"     // a context compaction request, routed by its session's route
 	JudgmentNoInstruction = "no_instruction" // nothing readable to classify
 	JudgmentUnroutable    = "unroutable"     // no model could serve it, so jev was not called
+	JudgmentRemote        = "remote"         // decided by an external pluggable strategy
+	JudgmentRemoteFailed  = "remote_failed"  // external strategy failed/timed out with no fallback
 )
 
 // Why a request has no valid decision to route by. A task type of unknown is a
@@ -50,14 +47,8 @@ const (
 	OutcomeInherited      = "inherited"       // the previous route was kept
 )
 
-const (
-	maxSkipped        = 8
-	maxReasonExamples = 5
-)
-
 // Trace is how one request got to its model: what was asked, how it was classified,
-// which rankings were tried and why a better-ranked model was not picked. SelectRoute
-// fills the routing steps and the caller fills the rest.
+// which rankings were tried and why a better-ranked model was not picked.
 type Trace struct {
 	Request      RequestTrace  `json:"request"`
 	Judgment     string        `json:"judgment"`
@@ -66,6 +57,9 @@ type Trace struct {
 	Continuation *Continuation `json:"continuation,omitempty"`
 	Effort       *EffortTrace  `json:"effort,omitempty"`
 	Ladder       []LadderStep  `json:"ladder,omitempty"`
+	// FailedModels are the ranked models a recent request of the same conversation
+	// failed on; this request's selection left them out.
+	FailedModels []string `json:"failed_models,omitempty"`
 }
 
 // RequestTrace holds what the instruction looked like, never its text.
@@ -149,47 +143,4 @@ type Skipped struct {
 	Model  string  `json:"model"`
 	Score  float64 `json:"score"`
 	Reason string  `json:"reason"`
-}
-
-// skipReason says why model is not servable; with no way to ask, it is unknown.
-// A model the lookup finds servable was ruled out by the client's own reasoning fields.
-func skipReason(why func(string) string, model string) string {
-	if why == nil {
-		return ReasonUnavailable
-	}
-	if reason := why(model); reason != "" {
-		return reason
-	}
-	return ReasonClientReasoning
-}
-
-// ExplainUnroutable counts, by reason, every model of the defaults and the task
-// lists, for a request none of them can serve.
-func (p Policy) ExplainUnroutable(why func(string) string) *Unroutable {
-	ordered := slices.Clone(p.DefaultModels)
-	for _, profile := range slices.Sorted(maps.Keys(p.TaskModels)) {
-		ordered = append(ordered, p.TaskModels[profile]...)
-	}
-	counts := map[string]*ReasonCount{}
-	seen := map[string]bool{}
-	for _, model := range ordered {
-		if seen[model] {
-			continue
-		}
-		seen[model] = true
-		reason := skipReason(why, model)
-		if counts[reason] == nil {
-			counts[reason] = &ReasonCount{Reason: reason}
-		}
-		counts[reason].Count++
-		if len(counts[reason].Examples) < maxReasonExamples {
-			counts[reason].Examples = append(counts[reason].Examples, model)
-		}
-	}
-	reasons := make([]ReasonCount, 0, len(counts))
-	for _, reason := range slices.Sorted(maps.Keys(counts)) {
-		reasons = append(reasons, *counts[reason])
-	}
-	slices.SortStableFunc(reasons, func(a, b ReasonCount) int { return b.Count - a.Count })
-	return &Unroutable{Reasons: reasons}
 }

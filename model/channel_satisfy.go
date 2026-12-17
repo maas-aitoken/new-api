@@ -127,6 +127,33 @@ func GetEnabledChannelIDsForGroupModel(group, modelName string) []int {
 	return ids
 }
 
+// GetEnabledModelsForGroup 返回分组内有启用渠道服务的模型名集合。
+// 开启内存渠道缓存时直接读取内存快照避免每次 Auto 请求查库；未开启时回退 GetGroupEnabledModels。
+func GetEnabledModelsForGroup(group string) []string {
+	if group == "" {
+		return nil
+	}
+	if !common.MemoryCacheEnabled {
+		return GetGroupEnabledModels(group)
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2model2channels == nil {
+		return nil
+	}
+	byModel := group2model2channels[group]
+	out := make([]string, 0, len(byModel))
+	for modelName, chIDs := range byModel {
+		for _, id := range chIDs {
+			if !isChannelModelDisabledLocked(id, modelName) {
+				out = append(out, modelName)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // GetRoutableChannelIDsForGroupModel 返回原生选路在这个分组里会考虑的渠道，口径与
 // GetRandomSatisfiedChannel 相同：先找列了请求原名的渠道，扣掉熔断后一个都不剩时，
 // 再找列了路由名（RoutingMatchModelName，去掉 @ 修饰和推理强度后缀）的渠道；熔断

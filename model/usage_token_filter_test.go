@@ -48,7 +48,7 @@ func TestUsageTokenFilter(t *testing.T) {
 	start, end := hour, hour+3599
 
 	t.Run("chart rows", func(t *testing.T) {
-		all, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 0, false)
+		all, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 0, false, UsageKeyScopeAll)
 		require.NoError(t, err)
 		totals := map[string]int{}
 		for _, row := range all {
@@ -57,23 +57,23 @@ func TestUsageTokenFilter(t *testing.T) {
 		// Key 5's request moved to bob leaves; the gateway's two for alice arrive.
 		assert.Equal(t, map[string]int{"gpt-a": 400, "gpt-b": 50}, totals)
 
-		key5, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 5, false)
+		key5, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 5, false, UsageKeyScopeAll)
 		require.NoError(t, err)
 		require.Len(t, key5, 1)
 		assert.Equal(t, 1, key5[0].Count)
 		assert.Equal(t, 100, key5[0].Quota)
 
-		key6, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 6, false)
+		key6, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 6, false, UsageKeyScopeAll)
 		require.NoError(t, err)
 		require.Len(t, key6, 1)
 		assert.Equal(t, "gpt-b", key6[0].ModelName)
 
 		// Key and model combine; no row has both.
-		none, err := GetQuotaDataByUserIdFiltered(11, start, end, "gpt-b", 5, false)
+		none, err := GetQuotaDataByUserIdFiltered(11, start, end, "gpt-b", 5, false, UsageKeyScopeAll)
 		require.NoError(t, err)
 		assert.Empty(t, none)
 
-		byModel, err := GetQuotaDataByUserIdFiltered(11, start, end, "gpt-b", 0, false)
+		byModel, err := GetQuotaDataByUserIdFiltered(11, start, end, "gpt-b", 0, false, UsageKeyScopeAll)
 		require.NoError(t, err)
 		require.Len(t, byModel, 1)
 		assert.Equal(t, 50, byModel[0].Quota)
@@ -112,6 +112,214 @@ func TestUsageTokenFilter(t *testing.T) {
 		all, err := GetPeakTPM(PeakTPMParams{Start: start, End: end, UserID: 11})
 		require.NoError(t, err)
 		assert.Equal(t, []PeakTPMPoint{{Hour: hour, PeakTPM: 200}}, all)
+	})
+}
+
+// Business key 7 belongs to alice (11) with bob (12) as its only member. Carol (13) is
+// in nobody's key. Bob also owns ordinary key 8, so his own usage must survive the
+// member branch. Key 9 is a business key bob is a member of but that was deleted.
+func seedProjectMemberFixture(t *testing.T, hour int64) {
+	t.Helper()
+	users := []User{
+		{Id: 11, Username: "alice", Password: "password-a", AffCode: "aff-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
+		{Id: 12, Username: "bob", Password: "password-b", AffCode: "aff-b", Email: "bob@example.com", Status: common.UserStatusEnabled},
+		{Id: 13, Username: "carol", Password: "password-c", AffCode: "aff-c", Email: "carol@example.com", Status: common.UserStatusEnabled},
+	}
+	for i := range users {
+		require.NoError(t, DB.Create(&users[i]).Error)
+	}
+	tokens := []Token{
+		{Id: 7, UserId: 11, Key: "key-7", Name: "team", Scene: common.TokenSceneBusiness, ProjectMembers: ",12,"},
+		{Id: 8, UserId: 12, Key: "key-8", Name: "bob-own"},
+		{Id: 9, UserId: 11, Key: "key-9", Name: "gone", Scene: common.TokenSceneBusiness, ProjectMembers: ",12,"},
+	}
+	for i := range tokens {
+		require.NoError(t, DB.Create(&tokens[i]).Error)
+	}
+	require.NoError(t, DB.Delete(&Token{}, 9).Error)
+	quotaRows := []QuotaData{
+		{UserID: 11, Username: "alice", ModelName: "gpt-a", TokenID: 7, UseGroup: "default", CreatedAt: hour, Count: 2, Quota: 300, TokenUsed: 300},
+		{UserID: 12, Username: "bob", ModelName: "gpt-b", TokenID: 8, UseGroup: "default", CreatedAt: hour, Count: 1, Quota: 70, TokenUsed: 70},
+		{UserID: 11, Username: "alice", ModelName: "gpt-a", TokenID: 9, UseGroup: "default", CreatedAt: hour, Count: 1, Quota: 40, TokenUsed: 40},
+	}
+	for i := range quotaRows {
+		require.NoError(t, DB.Create(&quotaRows[i]).Error)
+	}
+	logs := []Log{
+		{UserId: 11, Username: "alice", TokenId: 7, TokenName: "team", ModelName: "gpt-a", Type: LogTypeConsume, CreatedAt: hour, Quota: 200, PromptTokens: 160, CompletionTokens: 40, Ip: "10.0.0.1"},
+		{UserId: 11, Username: "alice", TokenId: 7, TokenName: "team", ModelName: "gpt-a", Type: LogTypeConsume, CreatedAt: hour + 60, Quota: 100, PromptTokens: 80, CompletionTokens: 20, Ip: "10.0.0.2"},
+		{UserId: 12, Username: "bob", TokenId: 8, TokenName: "bob-own", ModelName: "gpt-b", Type: LogTypeConsume, CreatedAt: hour + 120, Quota: 70, PromptTokens: 50, CompletionTokens: 20, Ip: "10.0.0.3"},
+	}
+	for i := range logs {
+		require.NoError(t, LOG_DB.Create(&logs[i]).Error)
+	}
+}
+
+// A project member sees the business key's usage in every self view, because the
+// gateway records it under the key's owner.
+func TestProjectMemberUsageVisibility(t *testing.T) {
+	resetUsageAnalyticsState(t)
+	t.Cleanup(func() { clearDialectTestLogs(t) })
+	const hour = int64(108000)
+	seedProjectMemberFixture(t, hour)
+	start, end := hour, hour+3599
+
+	t.Run("member keys", func(t *testing.T) {
+		ids, err := MemberProjectTokenIDs(12)
+		require.NoError(t, err)
+		// Key 8 is bob's own, key 9 is deleted.
+		assert.Equal(t, []int{7}, ids)
+
+		// The owner reaches key 7 through user_id, so it is not a member key of hers.
+		ids, err = MemberProjectTokenIDs(11)
+		require.NoError(t, err)
+		assert.Empty(t, ids)
+
+		ids, err = MemberProjectTokenIDs(13)
+		require.NoError(t, err)
+		assert.Empty(t, ids)
+	})
+
+	t.Run("chart rows", func(t *testing.T) {
+		// office: only bob's own office key spends his quota; the shared business
+		// key spends nobody's and he created no business key of his own.
+		office, err := GetQuotaDataByUserIdFiltered(12, start, end, "", 0, false, UsageKeyScopeOffice)
+		require.NoError(t, err)
+		officeTotals := map[string]int{}
+		for _, row := range office {
+			officeTotals[row.ModelName] += row.Quota
+		}
+		assert.Equal(t, map[string]int{"gpt-b": 70}, officeTotals)
+
+		// business: the shared key only (he created none of his own).
+		business, err := GetQuotaDataByUserIdFiltered(12, start, end, "", 0, false, UsageKeyScopeBusiness)
+		require.NoError(t, err)
+		businessTotals := map[string]int{}
+		for _, row := range business {
+			businessTotals[row.ModelName] += row.Quota
+		}
+		assert.Equal(t, map[string]int{"gpt-a": 300}, businessTotals)
+
+		// my_business: he created none, so nothing.
+		mine, err := GetQuotaDataByUserIdFiltered(12, start, end, "", 0, false, UsageKeyScopeMyBusiness)
+		require.NoError(t, err)
+		assert.Empty(t, mine)
+
+		// all: office + shared business; the deleted key stays out.
+		rows, err := GetQuotaDataByUserIdFiltered(12, start, end, "", 0, false, UsageKeyScopeAll)
+		require.NoError(t, err)
+		totals := map[string]int{}
+		for _, row := range rows {
+			totals[row.ModelName] += row.Quota
+		}
+		assert.Equal(t, map[string]int{"gpt-a": 300, "gpt-b": 70}, totals)
+
+		outsider, err := GetQuotaDataByUserIdFiltered(13, start, end, "", 0, false, UsageKeyScopeAll)
+		require.NoError(t, err)
+		assert.Empty(t, outsider)
+	})
+
+	t.Run("analytics", func(t *testing.T) {
+		office, err := GetUsageAnalytics(UsageAnalyticsParams{Start: start, End: end, GroupBy: UsageAnalyticsGroupModel, UserID: 12, KeyScope: UsageKeyScopeOffice})
+		require.NoError(t, err)
+		require.Len(t, office.Rows, 1)
+		assert.Equal(t, "gpt-b", *office.Rows[0].ModelName)
+
+		byModel, err := GetUsageAnalytics(UsageAnalyticsParams{Start: start, End: end, GroupBy: UsageAnalyticsGroupModel, UserID: 12, KeyScope: UsageKeyScopeAll})
+		require.NoError(t, err)
+		quotas := map[string]int64{}
+		for _, row := range byModel.Rows {
+			quotas[*row.ModelName] = row.Quota
+		}
+		assert.Equal(t, map[string]int64{"gpt-a": 300, "gpt-b": 70}, quotas)
+
+		// The shared key's data is reachable under the all scope.
+		mine, err := GetUsageAnalytics(UsageAnalyticsParams{Start: start, End: end, GroupBy: UsageAnalyticsGroupSummary, UserID: 12, TokenID: 7, KeyScope: UsageKeyScopeAll})
+		require.NoError(t, err)
+		assert.Equal(t, int64(300), mine.Summary.Quota)
+
+		// The key filter still refuses a key the caller has nothing to do with.
+		foreign, err := GetUsageAnalytics(UsageAnalyticsParams{Start: start, End: end, GroupBy: UsageAnalyticsGroupSummary, UserID: 13, TokenID: 7, KeyScope: UsageKeyScopeAll})
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), foreign.Summary.Quota)
+
+		// group_by=model_channel builds its own query; it must filter the same way.
+		channels, err := GetUsageAnalytics(UsageAnalyticsParams{Start: start, End: end, GroupBy: UsageAnalyticsGroupModelChannel, UserID: 12, KeyScope: UsageKeyScopeAll})
+		require.NoError(t, err)
+		channelQuota := int64(0)
+		for _, row := range channels.Rows {
+			channelQuota += row.Quota
+		}
+		assert.Equal(t, int64(370), channelQuota)
+	})
+
+	t.Run("flow rows", func(t *testing.T) {
+		office, err := GetFlowQuotaData(start, end, "", 12, common.RoleCommonUser, UsageKeyScopeOffice)
+		require.NoError(t, err)
+		require.Len(t, office, 1)
+		assert.Equal(t, 8, office[0].TokenID)
+
+		rows, err := GetFlowQuotaData(start, end, "", 12, common.RoleCommonUser, UsageKeyScopeAll)
+		require.NoError(t, err)
+		byToken := map[int]int{}
+		for _, row := range rows {
+			byToken[row.TokenID] += row.Quota
+		}
+		assert.Equal(t, map[int]int{7: 300, 8: 70}, byToken)
+
+		outsider, err := GetFlowQuotaData(start, end, "", 13, common.RoleCommonUser, UsageKeyScopeAll)
+		require.NoError(t, err)
+		assert.Empty(t, outsider)
+	})
+
+	t.Run("peak tpm", func(t *testing.T) {
+		office, err := GetPeakTPM(PeakTPMParams{Start: start, End: end, UserID: 12, KeyScope: UsageKeyScopeOffice})
+		require.NoError(t, err)
+		// Bob's own office key's busiest minute holds 70 tokens.
+		assert.Equal(t, []PeakTPMPoint{{Hour: hour, PeakTPM: 70}}, office)
+
+		points, err := GetPeakTPM(PeakTPMParams{Start: start, End: end, UserID: 12, KeyScope: UsageKeyScopeAll})
+		require.NoError(t, err)
+		// The shared key's busiest minute holds 200.
+		assert.Equal(t, []PeakTPMPoint{{Hour: hour, PeakTPM: 200}}, points)
+
+		outsider, err := GetPeakTPM(PeakTPMParams{Start: start, End: end, UserID: 13, KeyScope: UsageKeyScopeAll})
+		require.NoError(t, err)
+		assert.Empty(t, outsider)
+	})
+
+	t.Run("call details", func(t *testing.T) {
+		// Logs always cover the member keys; the shared key's rows belong to the
+		// owner, so GetUserLogs blanks their IP.
+		logs, total, err := GetUserLogs(12, LogFilter{StartTimestamp: start, EndTimestamp: end}, 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), total)
+		ips := map[string]string{}
+		for _, log := range logs {
+			ips[log.TokenName] = log.Ip
+		}
+		assert.Equal(t, map[string]string{"team": "", "bob-own": "10.0.0.3"}, ips)
+
+		outsider, total, err := GetUserLogs(13, LogFilter{StartTimestamp: start, EndTimestamp: end}, 0, 10)
+		require.NoError(t, err)
+		assert.Zero(t, total)
+		assert.Empty(t, outsider)
+	})
+
+	t.Run("call stats", func(t *testing.T) {
+		stat, err := SumUsedQuota(LogTypeConsume, start, end, "", "", 12, false, "", 0, "", false, false, nil, "")
+		require.NoError(t, err)
+		assert.Equal(t, 370, stat.Quota)
+		assert.Equal(t, int64(3), stat.Total)
+
+		// An iSelf-only view is about the email's usage, so member keys stay out.
+		iself, err := SumUsedQuota(LogTypeConsume, start, end, "", "", 12, true, "", 0, "", false, false, nil, "")
+		require.NoError(t, err)
+		assert.Zero(t, iself.Quota)
+
+		outsider, err := SumUsedQuota(LogTypeConsume, start, end, "", "", 13, false, "", 0, "", false, false, nil, "")
+		require.NoError(t, err)
+		assert.Zero(t, outsider.Quota)
 	})
 }
 
@@ -192,7 +400,7 @@ func TestIselfOnlyView(t *testing.T) {
 			})
 
 			t.Run("hourly chart", func(t *testing.T) {
-				rows, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 0, true)
+				rows, err := GetQuotaDataByUserIdFiltered(11, start, end, "", 0, true, UsageKeyScopeAll)
 				require.NoError(t, err)
 				require.Len(t, rows, 1)
 				assert.Equal(t, hour, rows[0].CreatedAt)
@@ -209,11 +417,11 @@ func TestIselfOnlyView(t *testing.T) {
 
 			// A user the applicant keys do not match, and a request-less range, see nothing.
 			t.Run("nobody else", func(t *testing.T) {
-				rows, err := GetQuotaDataByUserIdFiltered(12, start, end, "", 0, true)
+				rows, err := GetQuotaDataByUserIdFiltered(12, start, end, "", 0, true, UsageKeyScopeAll)
 				require.NoError(t, err)
 				require.Len(t, rows, 1)
 				assert.Equal(t, 150, rows[0].Quota)
-				empty, err := GetQuotaDataByUserIdFiltered(11, start+7200, end+7200, "", 0, true)
+				empty, err := GetQuotaDataByUserIdFiltered(11, start+7200, end+7200, "", 0, true, UsageKeyScopeAll)
 				require.NoError(t, err)
 				assert.Empty(t, empty)
 				points, err := GetPeakTPM(PeakTPMParams{Start: start, End: end, UserID: 0, Iself: true})

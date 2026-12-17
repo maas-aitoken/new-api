@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,8 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/attemptlog"
+	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -61,11 +64,31 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 	previousGroups := ratio_setting.GroupRatio2JSONString()
 	autoSetting := autorouter_setting.GetAutoRouterSetting()
 	previousAutoSetting := *autoSetting
+	strategyModels := []string{"failed-model", "available-model", "last-model"}
+	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var routeReq autorouter.RouteRequest
+		_ = common.DecodeJson(r.Body, &routeReq)
+		ordered := slices.Clone(strategyModels)
+		if routeReq.Instruction.Text == "continue" && routeReq.SessionContext != nil && routeReq.SessionContext.LastTurn != nil && routeReq.SessionContext.LastTurn.Model != "" {
+			prev := routeReq.SessionContext.LastTurn.Model
+			ordered = append([]string{prev}, slices.DeleteFunc(ordered, func(m string) bool { return m == prev })...)
+		}
+		decisions := make([]autorouter.DecisionItem, 0, len(ordered))
+		for _, m := range ordered {
+			decisions = append(decisions, autorouter.DecisionItem{Model: m, EffortMode: autorouter.EffortModeKeepClient})
+		}
+		encoded, _ := common.Marshal(autorouter.RouteResponse{Decisions: decisions, TaskType: "code.build"})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(encoded)
+	}))
+	defer strategySrv.Close()
 	autoSetting.Enabled = true
-	autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
-	autoSetting.TaskModels = map[string][]string{}
-	autoSetting.TaskScores = map[string]map[string]float64{}
-	t.Setenv("JEV_ENDPOINT", "")
+	autoSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:       "test-strategy",
+		Type:     autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint: strategySrv.URL,
+	}}
+	autoSetting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "test-strategy"}
 	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/relay.db"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
@@ -167,7 +190,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 	response = httptest.NewRecorder()
 	request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"exhaust all models"}]}`))
 	request.Header.Set("Content-Type", "application/json")
-	autoSetting.DefaultModels = []string{"failed-model", "available-model"}
+	strategyModels = []string{"failed-model", "available-model"}
 	router.ServeHTTP(response, request)
 	require.Equal(t, http.StatusTooManyRequests, response.Code)
 	assert.Len(t, requests, 2, "the request ends after every eligible model has failed once")
@@ -183,7 +206,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 		response = httptest.NewRecorder()
 		request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"retry limit `+strconv.Itoa(tt.maxRetries)+`"}]}`))
 		request.Header.Set("Content-Type", "application/json")
-		autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
+		strategyModels = []string{"failed-model", "available-model", "last-model"}
 		autoSetting.MaxRetries = tt.maxRetries
 		router.ServeHTTP(response, request)
 		require.Equal(t, http.StatusTooManyRequests, response.Code, "max_retries=%d", tt.maxRetries)
@@ -193,10 +216,46 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 		}
 	}
 
+	requests = nil
+	response = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"retry limit 0"}]}`))
+	request.Header.Set("Content-Type", "application/json")
+	autoSetting.MaxRetries = 0
+	router.ServeHTTP(response, request)
+	require.Len(t, requests, 1)
+	assert.Contains(t, requests[0], `"model":"available-model"`, "repeating an instruction must not route to the model it just failed on")
+
+	t.Run("invalid client reasoning does not count against the model", func(t *testing.T) {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"failed-model":1,"available-model":1,"last-model":1,"thinker-medium":1}`))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"failed-model":1,"available-model":1,"last-model":1,"thinker-medium":1}`))
+		thinker := model.Channel{Id: 4, Name: "thinker", Type: constant.ChannelTypeOpenAI, BaseURL: common.GetPointer(upstream.URL), Key: "test", Status: common.ChannelStatusEnabled, Models: "thinker-medium", Group: "default", Priority: &priority, Weight: &weight}
+		require.NoError(t, database.Create(&thinker).Error)
+		require.NoError(t, thinker.AddAbilities(database))
+		model.InitChannelCache()
+		strategyModels = []string{"thinker-medium", "last-model"}
+		autoSetting.MaxRetries = 5
+
+		requests = nil
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","reasoning":"oops","messages":[{"role":"user","content":"invalid client reasoning"}]}`))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, request)
+		require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+		require.Empty(t, requests, "the client's own reasoning settings are rejected before any upstream")
+
+		requests = nil
+		response = httptest.NewRecorder()
+		request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"invalid client reasoning"}]}`))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, request)
+		require.NotEmpty(t, requests)
+		assert.Contains(t, requests[0], `"model":"thinker-medium"`, "a client mistake must not take the model out of the conversation")
+	})
+
 	t.Run("native retries of a model come before the next model", func(t *testing.T) {
 		common.RetryTimes = 2
 		t.Cleanup(func() { common.RetryTimes = 0 })
-		autoSetting.DefaultModels = []string{"failed-model", "last-model"}
+		strategyModels = []string{"failed-model", "last-model"}
 		autoSetting.MaxRetries = 5
 		// failedModelFailures 429s of failed-model come before it answers.
 		var models []string
@@ -245,7 +304,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 
 	t.Run("client cancellation stops subsequent auto retries", func(t *testing.T) {
 		requests = nil
-		autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
+		strategyModels = []string{"failed-model", "available-model", "last-model"}
 		autoSetting.MaxRetries = 5
 		requestContext, cancel := context.WithCancel(context.Background())
 		onRequest = func(model string) {
@@ -264,7 +323,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 	t.Run("already cancelled client starts no upstream attempt", func(t *testing.T) {
 		requests = nil
 		onRequest = nil
-		autoSetting.DefaultModels = []string{"failed-model", "available-model", "last-model"}
+		strategyModels = []string{"failed-model", "available-model", "last-model"}
 		autoSetting.MaxRetries = 5
 		requestContext, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -295,7 +354,7 @@ func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 
 		requests = nil
 		onRequest = nil
-		autoSetting.DefaultModels = []string{"failed-model"}
+		strategyModels = []string{"failed-model"}
 		autoSetting.MaxRetries = 0
 		requestContext, cancel := context.WithCancel(context.Background())
 		onStream = cancel
@@ -329,21 +388,19 @@ func testRelayAutoRetryRefreshesModelScopedRequestState(t *testing.T) {
 	previousAutoSetting := *autoSetting
 	gateSetting := operation_setting.GetCapabilityGateSetting()
 	previousGateMode := gateSetting.Mode
-	autoSetting.Enabled = true
-	autoSetting.DefaultModels = []string{"auto-state-first", "auto-state-second", "auto-state-third"}
-	autoSetting.TaskModels = map[string][]string{"general.chat": {"auto-state-first", "auto-state-second", "auto-state-third"}}
-	autoSetting.TaskScores = map[string]map[string]float64{}
-	autoSetting.RankSources = map[string]string{"taxonomy_version": "3"}
-	autoSetting.JevEndpoint = ""
-	t.Setenv("JEV_ENDPOINT", "")
-	t.Setenv("JEV_MODEL", "")
-	t.Setenv("JEV_API_KEY", "")
-	jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"model":"jev","answers":{"task_type":{"choice":"general.chat","probabilities":{"general.chat":1}},"difficulty":{"probabilities":{"1":1}}}}`)
+		_, _ = io.WriteString(w, `{"decisions":[{"model":"auto-state-first","effort_mode":"set","effort":"medium"},{"model":"auto-state-second","effort_mode":"set","effort":"medium"},{"model":"auto-state-third","effort_mode":"set","effort":"medium"}],"task_type":"general.chat"}`)
 	}))
-	defer jev.Close()
-	autoSetting.JevEndpoint = jev.URL
+	defer strategySrv.Close()
+	autoSetting.Enabled = true
+	autoSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "test-strategy",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        strategySrv.URL,
+		CandidateModels: []string{"auto-state-first", "auto-state-second", "auto-state-third"},
+	}}
+	autoSetting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "test-strategy"}
 	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/relay.db"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
@@ -457,12 +514,19 @@ func testRelayAutoRetryReplacesCapabilityFilter(t *testing.T) {
 	previousAutoSetting := *autoSetting
 	gateSetting := operation_setting.GetCapabilityGateSetting()
 	previousGateMode := gateSetting.Mode
+	strategySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"decisions":[{"model":"first","effort_mode":"keep_client"},{"model":"second","effort_mode":"keep_client"},{"model":"third","effort_mode":"keep_client"}]}`)
+	}))
+	defer strategySrv.Close()
 	autoSetting.Enabled = true
-	autoSetting.DefaultModels = []string{"first", "second", "third"}
-	autoSetting.TaskModels = map[string][]string{}
-	autoSetting.TaskScores = map[string]map[string]float64{}
-	autoSetting.RankSources = map[string]string{"taxonomy_version": "3"}
-	autoSetting.JevEndpoint = ""
+	autoSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "test-strategy",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        strategySrv.URL,
+		CandidateModels: []string{"first", "second", "third"},
+	}}
+	autoSetting.TrafficPolicy = autorouter_setting.TrafficPolicy{ActiveStrategy: "test-strategy"}
 	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/relay.db"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
@@ -962,4 +1026,33 @@ func TestRelayClaudeStreamErrorHonorsResponseHoldAndCircuitBreaker(t *testing.T)
 			return model.IsChannelModelDisabled(ch1.Id, modelName)
 		}, time.Second, 10*time.Millisecond, "mid-stream upstream error must trip consecutive circuit breaker instead of resetting streak")
 	})
+}
+
+func TestAttemptJudgesModel(t *testing.T) {
+	gaveUp := clientGiveUpWait
+	for _, tt := range []struct {
+		name         string
+		outcome      string
+		internalCode string
+		autoRouted   bool
+		sentContent  bool
+		elapsed      time.Duration
+		want         bool
+	}{
+		{name: "success", outcome: attemptlog.OutcomeOK, autoRouted: true, want: true},
+		{name: "upstream error", outcome: attemptlog.OutcomeUpstream5xx, want: true},
+		{name: "auto request rejected", outcome: attemptlog.OutcomeInvalidRequest, internalCode: "400", autoRouted: true, want: true},
+		{name: "named request rejected", outcome: attemptlog.OutcomeInvalidRequest, internalCode: "400", want: false},
+		{name: "named request without the model", outcome: attemptlog.OutcomeInvalidRequest, internalCode: string(types.ErrorCodeModelNotFound), want: true},
+		{name: "auto client gave up before content", outcome: attemptlog.OutcomeClientCancelled, autoRouted: true, elapsed: gaveUp, want: true},
+		{name: "auto client left early", outcome: attemptlog.OutcomeClientCancelled, autoRouted: true, elapsed: gaveUp - time.Second, want: false},
+		{name: "auto client left after content", outcome: attemptlog.OutcomeClientCancelled, autoRouted: true, sentContent: true, elapsed: 10 * gaveUp, want: false},
+		{name: "named client gave up before content", outcome: attemptlog.OutcomeClientCancelled, elapsed: 10 * gaveUp, want: false},
+		{name: "context too long", outcome: attemptlog.OutcomeContextLengthExceeded, autoRouted: true, want: false},
+		{name: "quota exhausted", outcome: attemptlog.OutcomeQuotaExhausted, autoRouted: true, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, attemptJudgesModel(tt.outcome, tt.internalCode, tt.autoRouted, tt.sentContent, tt.elapsed))
+		})
+	}
 }

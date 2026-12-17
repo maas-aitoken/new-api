@@ -184,6 +184,15 @@ func ComputePrefixHashes(body []byte, relayFormat types.RelayFormat) PrefixHashe
 	return hashes
 }
 
+// RootPrefixBlock 返回链式前缀哈希的第一个块（前 256 字节，覆盖 system/tools/首条消息开头），
+// 供无显式 session_id 的客户端作会话根锚点辅助串联。
+func RootPrefixBlock(chain string) string {
+	if len(chain) < 16 {
+		return chain
+	}
+	return chain[:16]
+}
+
 // extractRaw returns the raw JSON bytes of a gjson path result, slicing the
 // original body via Result.Index to avoid a copy. Returns nil for absent,
 // null, empty array, or empty string values.

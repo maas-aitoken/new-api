@@ -16,9 +16,10 @@ import (
 // 这组测试里的固定角色。负责人恒等于 user_id，没有独立的「管理员」身份。
 const (
 	ownerID   = 11 // 业务 Key 的负责人
-	memberID  = 13 // 被加为项目成员
+	memberID  = 13 // 被加为项目成员，只读
 	leaderID  = 14 // ownerID 的上级
 	strangerD = 15 // 和这些 Key 无关的人
+	editorID  = 16 // 被加为项目成员并授予编辑权
 )
 
 // tokenProjectResponseItem 比 tokenResponseItem 多了人员字段，
@@ -36,6 +37,7 @@ type tokenProjectResponseItem struct {
 	ProjectMembers []struct {
 		ID int `json:"id"`
 	} `json:"project_members"`
+	ProjectEditors []int `json:"project_editors"`
 }
 
 type tokenProjectPageResponse struct {
@@ -52,11 +54,12 @@ func setupProjectViewDB(t *testing.T) *gorm.DB {
 	// users/permissions 配的两种授权。
 	require.NoError(t, db.AutoMigrate(
 		&model.User{}, &model.UserLeader{},
-		&model.UserDataScope{}, &model.UserDataScopeOrg{},
+		&model.UserDataScope{}, &model.UserDataScopeOrg{}, &model.UserQuotaManagerUser{}, &model.UserQuotaManagerOrg{},
 	))
 
 	for id, name := range map[int]string{
-		ownerID: "owner", memberID: "member", leaderID: "leader", strangerD: "stranger",
+		ownerID: "owner", memberID: "member", leaderID: "leader",
+		strangerD: "stranger", editorID: "editor",
 	} {
 		require.NoError(t, db.Create(&model.User{
 			Id: id, Username: name, DisplayName: name + "-display",
@@ -71,7 +74,8 @@ func setupProjectViewDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-func seedViewToken(t *testing.T, db *gorm.DB, name string, userID int, scene common.TokenScene, members []int) *model.Token {
+// seedViewToken 建一把测试用的 Key；editors 是可选的可编辑成员，不传就是全员只读。
+func seedViewToken(t *testing.T, db *gorm.DB, name string, userID int, scene common.TokenScene, members []int, editors ...int) *model.Token {
 	t.Helper()
 	token := &model.Token{
 		UserId: userID, Name: name, Key: name + "-key-secret-value",
@@ -79,6 +83,7 @@ func seedViewToken(t *testing.T, db *gorm.DB, name string, userID int, scene com
 		Scene: scene, RoutingMode: common.TokenRoutingModeSmart,
 	}
 	require.NoError(t, token.SetProjectMembers(members))
+	token.SetProjectEditors(editors)
 	require.NoError(t, db.Create(token).Error)
 	return token
 }
@@ -212,7 +217,8 @@ func TestTokenViewRejectsUnknownValue(t *testing.T) {
 // my_role 决定前端显示哪些行操作，回填错了会把注定被拒的入口显示出来。
 func TestTokenMyRoleAndPeople(t *testing.T) {
 	db := setupProjectViewDB(t)
-	seedViewToken(t, db, "shared", ownerID, common.TokenSceneBusiness, []int{memberID})
+	seedViewToken(t, db, "shared", ownerID, common.TokenSceneBusiness,
+		[]int{memberID, editorID}, editorID)
 
 	for _, tc := range []struct {
 		userID int
@@ -220,6 +226,8 @@ func TestTokenMyRoleAndPeople(t *testing.T) {
 	}{
 		{ownerID, common.TokenRoleOwner},
 		{memberID, common.TokenRoleMember},
+		// 可编辑成员也在 project_members 里，角色判定的顺序反了就会退化成 member。
+		{editorID, common.TokenRoleEditor},
 		{leaderID, common.TokenRoleLeader},
 	} {
 		page := listTokensAs(t, tc.userID, "&view=business")
@@ -230,8 +238,13 @@ func TestTokenMyRoleAndPeople(t *testing.T) {
 		require.NotNil(t, item.Owner, "负责人要回填")
 		assert.Equal(t, ownerID, item.Owner.ID)
 		assert.Equal(t, "owner-display", item.Owner.DisplayName)
-		require.Len(t, item.ProjectMembers, 1)
-		assert.Equal(t, memberID, item.ProjectMembers[0].ID)
+		memberIDs := make([]int, 0, len(item.ProjectMembers))
+		for _, member := range item.ProjectMembers {
+			memberIDs = append(memberIDs, member.ID)
+		}
+		assert.ElementsMatch(t, []int{memberID, editorID}, memberIDs)
+		// 前端靠这个 id 列表在成员里标出谁可编辑。
+		assert.Equal(t, []int{editorID}, item.ProjectEditors)
 	}
 }
 

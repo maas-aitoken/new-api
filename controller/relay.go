@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
@@ -298,6 +299,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	autoRetries := 0
 	attemptIndex := 0
 	switchModel := false
+	// modelFailed reports that the latest attempt failed for a reason that
+	// counts against its model, as the auto router's success rate counts it.
+	modelFailed := false
 
 	for ; retryParam.GetRetry() <= common.RetryTimes || common.GetContextKeyBool(c, constant.ContextKeyAutoRouted); retryParam.IncreaseRetry() {
 		// 取消可能发生在预扣之后或两次尝试之间。已有错误保留给最终退款和日志；
@@ -320,6 +324,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.RetryIndex = attemptIndex
 		attemptIndex++
+		modelFailed = false
 		if switchModel {
 			switchModel = false
 			nextModel, routeErr := middleware.NextAutoRetryModel(c)
@@ -487,18 +492,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerInputTokens),
 			common.GetContextKeyInt(c, constant.ContextKeySchedulerOutputTokens))
 
-		outcome := attempt.Finish(c, finishInputFor(c, relayInfo, attemptOutcomeErr))
-		if autoModel != "" {
+		finishInput := finishInputFor(c, relayInfo, attemptOutcomeErr)
+		outcome := attempt.Finish(c, finishInput)
+		measuredTtft, sentContent := attempt.TTFTMs()
+		judgesModel := attemptJudgesModel(outcome, finishInput.InternalErrCode,
+			common.GetContextKeyBool(c, constant.ContextKeyAutoRouted), sentContent, attempt.Elapsed())
+		if autoModel != "" && judgesModel {
 			ttftMs := int64(-1)
-			if measuredTtft, ok := attempt.TTFTMs(); ok {
+			if sentContent {
 				ttftMs = measuredTtft
 			}
-			switch outcome {
-			case attemptlog.OutcomeClientCancelled, attemptlog.OutcomeInvalidRequest,
-				attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
-			default:
-				autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK, ttftMs)
-			}
+			autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK, ttftMs)
 		}
 
 		if newAPIError == nil {
@@ -541,6 +545,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		service.RecordAutoRouteAttemptOutcome(c, newAPIError)
 		relayInfo.LastError = newAPIError
+		// Invalid reasoning settings are the client's own even though the
+		// success rate counts the failed conversion against the model.
+		modelFailed = judgesModel && !kitreasoning.IsClientError(newAPIError)
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
 		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
@@ -570,6 +577,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if decision.Action != "retry" {
 			break
 		}
+	}
+	if newAPIError != nil && modelFailed {
+		// The request ended on this model; the conversation's next requests skip it.
+		service.ExcludeAutoModel(c, relayInfo.OriginModelName)
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -664,6 +675,36 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	}
 
 	return in
+}
+
+// clientGiveUpWait is how long a client waits without seeing any content
+// before its cancellation counts against the model. Over 98% of successful
+// attempts have shown content by then: a stream its first content, a
+// non-stream request its whole answer.
+const clientGiveUpWait = 60 * time.Second
+
+// attemptJudgesModel reports whether an attempt's outcome says how the model
+// serves auto requests, which is what the auto router's success rate predicts:
+// a failure counts when another model could have served the same request.
+func attemptJudgesModel(outcome, internalErrCode string, autoRouted, sentContent bool, elapsed time.Duration) bool {
+	switch outcome {
+	case attemptlog.OutcomeInvalidRequest:
+		// A channel without the model rejects every request for it.
+		if internalErrCode == string(types.ErrorCodeModelNotFound) {
+			return true
+		}
+		// auto writes the model and its reasoning into the request, so a model
+		// that rejects one auto request rejects the next. A client that names
+		// the model writes them for that model itself.
+		return autoRouted
+	case attemptlog.OutcomeClientCancelled:
+		// Waiting this long without seeing anything is giving up on the model;
+		// leaving earlier or after content arrived is the client's own choice.
+		return autoRouted && !sentContent && elapsed >= clientGiveUpWait
+	case attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
+		return false
+	}
+	return true
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {

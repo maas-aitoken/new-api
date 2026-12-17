@@ -52,6 +52,11 @@ const (
 	// 0 means none. TokenRateLimit admits a request while the TPM bucket is not in
 	// debt, and settlement charges the request's actual usage afterwards.
 	ContextKeyTokenUserTPM ContextKey = "token_user_tpm"
+	// ContextKeyTokenMonthlyQuotaLimit holds the monthly spend cap an administrator set
+	// for the key, in quota units; 0 means none. PreConsumeTokenQuota compares it with
+	// the quota already billed to the key this month.
+	ContextKeyTokenMonthlyQuotaLimit ContextKey = "token_monthly_quota_limit"
+	ContextKeyTokenGrantedGroups     ContextKey = "token_granted_groups"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"

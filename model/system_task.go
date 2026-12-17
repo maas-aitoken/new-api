@@ -36,6 +36,7 @@ const (
 	SystemTaskTypeChannelQuotaAlert    = "channel_quota_alert"
 	SystemTaskTypeChannelBalance       = "channel_balance"
 	SystemTaskTypeCleanup              = "system_task_cleanup"
+	SystemTaskTypeTokenDailySpend      = "token_daily_spend_alert"
 
 	systemTaskCleanupBatchSize = 500
 )

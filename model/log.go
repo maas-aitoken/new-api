@@ -828,7 +828,11 @@ func applyRetryFilter(tx *gorm.DB, column string, enabled bool) *gorm.DB {
 }
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	scope, args, err := userLogCondition(userId, filter.Iself)
+	memberTokenIDs, err := MemberProjectTokenIDs(userId)
+	if err != nil {
+		return nil, 0, err
+	}
+	scope, args, err := userLogCondition(userId, filter.Iself, memberTokenIDs)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -893,7 +897,11 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 // StreamUserLogs is StreamAllLogs for the logs a user sees, shaped like the
 // user log list.
 func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
-	scope, args, err := userLogCondition(userId, filter.Iself)
+	memberTokenIDs, err := MemberProjectTokenIDs(userId)
+	if err != nil {
+		return err
+	}
+	scope, args, err := userLogCondition(userId, filter.Iself, memberTokenIDs)
 	if err != nil {
 		return err
 	}
@@ -980,12 +988,17 @@ func buildConsumeLogStatQuery(startTimestamp int64, endTimestamp int64, modelNam
 }
 
 // SumUsedQuota sums consume logs. username selects the logs listed under that
-// name; userID > 0 selects the logs that user sees, only its iSelf ones when iselfOnly.
+// name; userID > 0 selects the logs that user sees, only its iSelf ones when
+// iselfOnly, and the business keys it takes part in as a member.
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, userID int, iselfOnly bool, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool, requestId string) (stat Stat, err error) {
 	var scope string
 	var scopeArgs []any
 	if userID > 0 {
-		scope, scopeArgs, err = userLogCondition(userID, iselfOnly)
+		var memberTokenIDs []int
+		if memberTokenIDs, err = MemberProjectTokenIDs(userID); err != nil {
+			return stat, err
+		}
+		scope, scopeArgs, err = userLogCondition(userID, iselfOnly, memberTokenIDs)
 	} else if username != "" {
 		scope, scopeArgs, err = logUserCondition(username)
 	}
@@ -1042,6 +1055,29 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	}
 
 	return stat, nil
+}
+
+// TokensQuotaSince 汇总 since 起每把 Key 的消费额度，键是令牌 ID，只含有消费的 Key
+func TokensQuotaSince(since int64) (map[int]int64, error) {
+	var rows []struct {
+		TokenId int   `gorm:"column:token_id"`
+		Quota   int64 `gorm:"column:quota"`
+	}
+	err := logReadTableDB().
+		Select("token_id, sum(quota) as quota").
+		Where("type = ? AND created_at >= ? AND token_id > 0", LogTypeConsume, since).
+		Group("token_id").
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	usage := make(map[int]int64, len(rows))
+	for _, row := range rows {
+		if row.Quota > 0 {
+			usage[row.TokenId] = row.Quota
+		}
+	}
+	return usage, nil
 }
 
 func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {

@@ -79,8 +79,9 @@
 | `tool_choice` | 字符串数组 | `auto` / `none` / `required` / `named` | 非空时请求的 tool_choice 模式必须在列表内（拦） |
 | `builtin` | 字符串数组 | `web_search` / `code_execution` / `file_search` / `computer_use` | 请求用到未列出的内置工具 → 违规（拦）；**未声明即不支持**。渠道收窄里不写 = 继承模型级，`[]` = 该渠道没有任何内置工具 |
 | `max_tools` | 整数 | > 0 | 单次请求声明的工具数量上限（拦） |
+| `types` | 字符串数组 | `function` / `custom` / `namespace` / 内置工具名 | 非空时请求里每种工具定义类型都必须在列表内（拦）；不写不校验。用于原样转发、上游只认部分工具类型的渠道，例如 `["function","namespace"]` |
 
-自定义函数（`type` 为空或 `function`）计入 `max_tools`，其它 `type` 视为供应商内置工具，按 `builtin` 校验。
+客户端自己定义的工具计入 `max_tools`：`type` 为空或 `function` 的函数（Anthropic 的 `type: "custom"` 也是普通函数），以及 OpenAI 的自由格式工具（`type: "custom"`，在 `types` 里记作 `custom`）。Responses 的 `namespace` 按成员工具计数，`types` 里记作 `namespace`；Codex 写在 `input` 里 `additional_tools` 条目中的工具与顶层 `tools` 同样计入。其它 `type` 视为供应商内置工具，按 `builtin` 校验，在 `types` 里记作工具名本身。
 
 ### 2.4 `structured_output` —— 结构化输出
 
@@ -180,7 +181,7 @@
 - 请求进入 relay 后，`needs.go` 按入口协议解析出诉求（工具数、模态、思考档位、采样参数……），模型级与渠道级各判一次：
   - 模型级：只用于 `auto` 候选筛选；
   - 渠道级：选定模型后对所有非 pinned 候选渠道做过滤，淘汰结果同时注册进重试链。
-- 违规分 hard / soft。哪些维度只记录，在「系统设置 → 模型 → Capability Gate」的**维度策略**里按维度组切换（`capability_gate_setting.record_only_dimensions`，默认 `params,tools.parallel`）。清单清空 = 所有维度都拦截。
+- 违规分 hard / soft。哪些维度只记录，在「系统设置 → 模型 → Capability Gate」的**维度策略**里按维度组切换（`capability_gate_setting.record_only_dimensions`，默认 `params,tools.parallel`）。`tools.parallel` 和 `tools.types` 单独切换，只看自己的开关，不跟着 `tools` 组走：例如 `tools` 组仅记录、`tools.types` 拦截时，只有工具类型越界会拦截请求。清单清空 = 所有维度都拦截。
 - 门控模式（同一面板）：`off` 不评估；`shadow` 只评估并留痕，不改选路；`enforce` 真正淘汰渠道。模式、请求体上限、维度策略、保留期都存 DB，没有环境变量开关（只有下面事件 writer 的进程级调优项是环境变量）。
 - 渠道级判定会写入 `capability_gate_events`：`passed` / `soft` / `filtered`（淘汰部分渠道但请求仍完成）/ `rejected`（可用渠道为 0，请求被拦）/ `would_filter` / `would_reject`（shadow 预演）。「记录通过的判定」**默认关闭**，只留违规行；打开后每个请求写一行，只适合短时间排查。
 - 事件是遥测，不在请求路径上落库：`service/capability_gate_event_writer.go` 用 4096 容量的队列接住事件，后台每 2 秒或满 200 条批量写入**日志库**（`LOG_SQL_DSN` 为空时与主库同库）。队列满了直接丢弃并计数，写入失败只记日志，都不影响选路。进程退出时会把队列写完。队列容量、每批条数、最长等待时间、清理任务每块删除的行数可以用 `CAPABILITY_GATE_EVENT_BUFFER_SIZE`、`CAPABILITY_GATE_EVENT_BATCH_SIZE`、`CAPABILITY_GATE_EVENT_FLUSH_MS`、`CAPABILITY_GATE_EVENT_CLEANUP_CHUNK` 调整（写法同 `RELAY_ATTEMPT_LOG_*`，超出范围会被截断，范围与默认值见 `.env.example`）。`rejected_channels` 的列宽跟表结构绑定，不可调。

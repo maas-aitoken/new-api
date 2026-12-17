@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,33 +17,176 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
+	"golang.org/x/sync/errgroup"
 )
 
 // The URL is set by operators (often an internal host), not users, hence GetHttpClient.
 var quotaIncreaseNotifyHTTPClient = GetHttpClient
 
 // quotaIncreaseNotice is the cloud platform's request: Message goes to the user of Email,
-// LeaderMessage to that user's TL, each sent verbatim; an empty one is not sent.
+// LeaderMessage to LeaderEmails (empty: the cloud platform finds the user's TL), each sent
+// verbatim; an empty message is not sent.
 type quotaIncreaseNotice struct {
-	Email         string `json:"email"`
-	Message       string `json:"message,omitempty"`
-	LeaderMessage string `json:"leader_message,omitempty"`
+	Email         string   `json:"email"`
+	Message       string   `json:"message,omitempty"`
+	LeaderMessage string   `json:"leader_message,omitempty"`
+	LeaderEmails  []string `json:"leader_emails,omitempty"`
 }
 
 const SubscriptionUsageAlertPercent = 80
+const tokenDailySpendConcurrency = 10
+
+// quotaNoticeConfigured: a cloud URL to post to, or the dry run that only logs.
+func quotaNoticeConfigured() bool {
+	return common.QuotaIncreaseNotifyUrl != "" || common.QuotaIncreaseNotifyDryRun
+}
+
+// addressQuotaManagers sends the leader message to the user's quota managers when MaaS chooses
+// them, and drops it when there are none; otherwise the cloud platform finds the TL.
+func addressQuotaManagers(notice *quotaIncreaseNotice, userId int) error {
+	if notice.LeaderMessage == "" || !operation_setting.IsQuotaManagerEnabled() {
+		return nil
+	}
+	resolution, err := model.ResolveQuotaManagers(userId)
+	if err != nil {
+		return err
+	}
+	notice.LeaderEmails = quotaManagerEmails(resolution.Managers, 0)
+	if len(notice.LeaderEmails) == 0 {
+		notice.LeaderMessage = ""
+	}
+	return nil
+}
+
+// quotaManagerEmails leaves out the actor (0 = nobody) and managers without an email.
+func quotaManagerEmails(managers []model.QuotaManagerContact, actorId int) []string {
+	emails := make([]string, 0, len(managers))
+	for _, manager := range managers {
+		if manager.Id != actorId && manager.Email != "" {
+			emails = append(emails, manager.Email)
+		}
+	}
+	return emails
+}
 
 // NotifyQuotaIncrease tells the user's TL through QUOTA_INCREASE_NOTIFY_URL (empty sends
 // nothing). previousTotal 0 = no tier before, newTotal 0 = unlimited.
 func NotifyQuotaIncrease(user *model.User, previousTotal int64, newTotal int64) error {
-	if common.QuotaIncreaseNotifyUrl == "" {
+	if !quotaNoticeConfigured() {
 		return nil
 	}
-	params := map[string]any{"Name": quotaNoticeName(user), "Email": user.Email, "From": quotaTierText(previousTotal), "To": quotaTierText(newTotal)}
+	params := map[string]any{"Name": quotaNoticeName(user), "Email": user.Email, "From": quotaTierText(previousTotal), "To": quotaTierText(newTotal),
+		"Link": quotaTeamLink()}
 	key := i18n.MsgNotifyQuotaIncreasedFirst
 	if previousTotal > 0 {
 		key = i18n.MsgNotifyQuotaIncreased
 	}
-	return postQuotaNotice(context.Background(), quotaIncreaseNotice{Email: user.Email, LeaderMessage: i18n.Translate("", key, params)})
+	// With quota managers the TL can change the quota on the team quota page.
+	if operation_setting.IsQuotaManagerEnabled() {
+		key = i18n.MsgNotifyQuotaIncreasedFirstManage
+		if previousTotal > 0 {
+			key = i18n.MsgNotifyQuotaIncreasedManage
+		}
+	}
+	notice := quotaIncreaseNotice{Email: user.Email, LeaderMessage: i18n.Translate("", key, params)}
+	if err := addressQuotaManagers(&notice, user.Id); err != nil {
+		return err
+	}
+	return postQuotaNotice(context.Background(), common.QuotaIncreaseNotifyUrl, notice)
+}
+
+func NotifyTokenDailySpend(ctx context.Context) (map[string]any, error) {
+	if common.TokenSpendNotifyUrl == "" {
+		return nil, nil
+	}
+	dayStart := model.DailySpendPeriodStart()
+	usage, err := model.TokensQuotaSince(dayStart)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int, 0, len(usage))
+	for id := range usage {
+		ids = append(ids, id)
+	}
+	tokens, err := model.TokensDailySpendAlertCandidates(ids)
+	if err != nil {
+		return nil, err
+	}
+
+	var mu sync.Mutex
+	sent, failed := 0, 0
+	var firstErr error
+	// 发/记失败只累加计数，不让这把 Key 的错误拖垮别人：errgroup 用来限流和等待，
+	// 不用它的首错取消语义，所以每个 g.Go 一律返回 nil。
+	record := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err == nil {
+			sent++
+			return
+		}
+		failed++
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(tokenDailySpendConcurrency)
+	for i := range tokens {
+		token := &tokens[i]
+		threshold := int64(token.DailySpendAlert)
+		if threshold == 0 {
+			threshold = model.DefaultDailySpendAlert()
+		}
+		if threshold <= 0 {
+			continue
+		}
+		// 跨天后昨天的档数按 0 算，于是今天第一次越过阈值就会提醒。
+		alerted := 0
+		if token.DailyAlertAt >= dayStart {
+			alerted = token.DailyAlertStep
+		}
+		step := int(usage[token.Id] / threshold)
+		if step <= alerted {
+			continue
+		}
+		if gCtx.Err() != nil {
+			break
+		}
+		// 循环变量已在上面取了 &tokens[i] / step，闭包直接捕获，Go 1.22+ 无需复制。
+		g.Go(func() error {
+			user, err := model.GetUserById(token.UserId, false) // 邮箱在主库的 users 表
+			if err != nil || user.Email == "" {
+				return nil // 没邮箱不是失败，直接跳过
+			}
+			// Over 是超出单日额度的部分（今日消费 - 阈值）
+			message := i18n.Translate("", i18n.MsgNotifyTokenDailySpend, map[string]any{
+				"Key":   token.Name,
+				"Used":  quotaAmountText(usage[token.Id]),
+				"Limit": quotaAmountText(threshold),
+				"Over":  quotaAmountText(usage[token.Id] - threshold),
+			})
+			if err := postQuotaNotice(gCtx, common.TokenSpendNotifyUrl,
+				quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
+				record(fmt.Errorf("token %d: %w", token.Id, err))
+				return nil
+			}
+			if err := model.MarkTokenDailySpendAlerted(token.Id, dayStart, step); err != nil {
+				record(fmt.Errorf("token %d mark: %w", token.Id, err))
+				return nil
+			}
+			record(nil)
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	result := map[string]any{"spending": len(tokens), "sent": sent, "failed": failed}
+	if firstErr != nil {
+		return result, fmt.Errorf("%d daily spend notices failed, first: %w", failed, firstErr)
+	}
+	return result, nil
 }
 
 // quotaTierRaiseGo runs the raise after a charge; tests replace it to run inline.
@@ -94,28 +238,46 @@ func RaiseUsedUpQuotaTiers(ctx context.Context) (map[string]any, error) {
 }
 
 // raiseUsedUpQuotaTier raises one used-up user and sends the notice; false when nothing
-// changed. A failed notice is only logged.
+// changed. A tier that stays used up under its policy is locked and told once instead.
+// A failed raise notice is only logged.
 func raiseUsedUpQuotaTier(ctx context.Context, userId int) (bool, error) {
-	raise, err := model.AutoIncreaseUserSubscriptionQuota(userId)
-	if err != nil || raise == nil {
+	raise, lock, err := model.AutoIncreaseUserSubscriptionQuota(userId)
+	if err != nil {
 		return false, err
 	}
-	common.SysLog(common.LogText("quota of user %d raised automatically from %d to %d (used %d)", userId, raise.PreviousTotal, raise.Plan.TotalAmount, raise.AmountUsed))
+	if raise != nil {
+		common.SysLog(common.LogText("quota of user %d raised automatically from %d to %d (used %d)", userId, raise.PreviousTotal, raise.Plan.TotalAmount, raise.AmountUsed))
+	}
+	if lock != nil {
+		// The lock notice names the tier the user stopped at, raised or not.
+		return raise != nil, notifyQuotaTierLock(ctx, *lock)
+	}
+	if raise == nil {
+		return false, nil
+	}
 	user, err := model.GetUserById(userId, false)
 	if err == nil {
 		recordQuotaConsoleNotice(user, model.AuditActionQuotaAutoIncrease, "Subscription quota raised automatically, plan: "+raise.Plan.Title, model.AuditFields{
 			"plan": raise.Plan.Title, "amount": raise.Plan.TotalAmount, "previous_amount": raise.PreviousTotal, "used": raise.AmountUsed,
 		})
-		if common.QuotaIncreaseNotifyUrl != "" {
+		if quotaNoticeConfigured() {
 			params := map[string]any{
 				"Name": quotaNoticeName(user), "Email": user.Email, "Used": quotaAmountText(raise.AmountUsed),
 				"From": quotaTierText(raise.PreviousTotal), "To": quotaTierText(raise.Plan.TotalAmount),
+				"Link": quotaTeamLink(),
 			}
-			err = postQuotaNotice(ctx, quotaIncreaseNotice{
+			leaderKey := i18n.MsgNotifyQuotaAutoLeader
+			if operation_setting.IsQuotaManagerEnabled() {
+				leaderKey = i18n.MsgNotifyQuotaAutoLeaderManage
+			}
+			notice := quotaIncreaseNotice{
 				Email:         user.Email,
 				Message:       i18n.Translate("", i18n.MsgNotifyQuotaAutoIncreased, params),
-				LeaderMessage: i18n.Translate("", i18n.MsgNotifyQuotaAutoLeader, params),
-			})
+				LeaderMessage: i18n.Translate("", leaderKey, params),
+			}
+			if err = addressQuotaManagers(&notice, userId); err == nil {
+				err = postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, notice)
+			}
 		}
 	}
 	if err != nil {
@@ -140,12 +302,36 @@ func NotifySubscriptionUsage(ctx context.Context) (map[string]any, error) {
 		if err != nil {
 			continue
 		}
-		if common.QuotaIncreaseNotifyUrl != "" && user.Email != "" {
-			message := i18n.Translate("", i18n.MsgNotifyQuotaUsageAlert, map[string]any{
+		// A locked quota stops when used up, so the reminder says whom to ask.
+		blocked, err := model.IsUserQuotaLocked(sub.UserId)
+		if err != nil {
+			return map[string]any{"sent": sent, "failed": failed}, err
+		}
+		if blocked && sub.AmountUsed >= sub.AmountTotal {
+			// Already locked: the lock notice said it, a reminder would only repeat it.
+			if err := model.RecordSubscriptionUsageAlert(sub); err != nil {
+				return map[string]any{"sent": sent, "failed": failed}, err
+			}
+			continue
+		}
+		// A locked quota pauses instead of rising: both notices say whom to ask.
+		contact := ""
+		if blocked {
+			if contact, err = quotaManagerContactText(sub.UserId, ""); err != nil {
+				return map[string]any{"sent": sent, "failed": failed}, err
+			}
+		}
+		if quotaNoticeConfigured() && user.Email != "" {
+			params := map[string]any{
 				"Percent": SubscriptionUsageAlertPercent, "Used": quotaAmountText(sub.AmountUsed),
 				"Total": quotaAmountText(sub.AmountTotal), "Remaining": quotaAmountText(max(sub.AmountTotal-sub.AmountUsed, 0)),
-			})
-			if err := postQuotaNotice(ctx, quotaIncreaseNotice{Email: user.Email, Message: message}); err != nil {
+			}
+			key := i18n.MsgNotifyQuotaUsageAlert
+			if blocked {
+				key = i18n.MsgNotifyQuotaUsageAlertLocked
+				params["Contact"] = contact
+			}
+			if err := postQuotaNotice(ctx, common.QuotaIncreaseNotifyUrl, quotaIncreaseNotice{Email: user.Email, Message: i18n.Translate("", key, params)}); err != nil {
 				failed++
 				if firstErr == nil {
 					firstErr = fmt.Errorf("user %d: %w", sub.UserId, err)
@@ -156,9 +342,12 @@ func NotifySubscriptionUsage(ctx context.Context) (map[string]any, error) {
 		if err := model.RecordSubscriptionUsageAlert(sub); err != nil {
 			return map[string]any{"sent": sent, "failed": failed}, err
 		}
-		recordQuotaConsoleNotice(user, model.AuditActionQuotaUsageAlert, fmt.Sprintf("Subscription quota usage passed %d%%", SubscriptionUsageAlertPercent), model.AuditFields{
-			"percent": SubscriptionUsageAlertPercent, "used": sub.AmountUsed, "amount": sub.AmountTotal,
-		})
+		fields := model.AuditFields{"percent": SubscriptionUsageAlertPercent, "used": sub.AmountUsed, "amount": sub.AmountTotal}
+		if blocked {
+			fields["locked"] = true
+			fields["contact"] = contact
+		}
+		recordQuotaConsoleNotice(user, model.AuditActionQuotaUsageAlert, fmt.Sprintf("Subscription quota usage passed %d%%", SubscriptionUsageAlertPercent), fields)
 		sent++
 	}
 	result := map[string]any{"due": len(subs), "sent": sent, "failed": failed}
@@ -178,7 +367,11 @@ func recordQuotaConsoleNotice(user *model.User, action string, content string, p
 	})
 }
 
-func postQuotaNotice(ctx context.Context, notice quotaIncreaseNotice) error {
+func postQuotaNotice(ctx context.Context, url string, notice quotaIncreaseNotice) error {
+	// A leader message with nobody to manage the user is dropped, so there may be nothing left.
+	if notice.Message == "" && notice.LeaderMessage == "" {
+		return nil
+	}
 	if notice.Email == "" {
 		return errors.New("the user has no email")
 	}
@@ -186,10 +379,14 @@ func postQuotaNotice(ctx context.Context, notice quotaIncreaseNotice) error {
 	if err != nil {
 		return err
 	}
+	if common.QuotaIncreaseNotifyDryRun {
+		common.SysLog("quota notice (dry run, not sent): " + string(body))
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, common.QuotaIncreaseNotifyUrl, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create quota notice request: %w", err)
 	}
