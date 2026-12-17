@@ -145,6 +145,9 @@ var QuotaIncreaseNotifyUrl = ""
 var QuotaIncreaseNotifyPlatId = ""
 var TokenSpendNotifyUrl = ""
 
+// QuotaIncreaseNotifyDryRun logs quota notices instead of sending them (local testing).
+var QuotaIncreaseNotifyDryRun = false
+
 var QuotaForNewUser = 0
 var QuotaForInviter = 0
 var QuotaForInvitee = 0

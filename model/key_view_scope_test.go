@@ -22,7 +22,7 @@ func TestKeyViewScope(t *testing.T) {
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	useDialectAnalyticsDB(t, db, db, common.DatabaseTypeSQLite)
-	require.NoError(t, db.AutoMigrate(&UserLeader{}, &UserDataScope{}, &UserDataScopeOrg{}))
+	require.NoError(t, db.AutoMigrate(&UserLeader{}, &UserDataScope{}, &UserDataScopeOrg{}, &UserQuotaManagerUser{}, &UserQuotaManagerOrg{}))
 
 	for name, run := range map[string]func(*testing.T){
 		"union of three sources": testKeyViewScopeUnion,

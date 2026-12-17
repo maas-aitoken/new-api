@@ -407,6 +407,11 @@ func migrateDB() error {
 		&UserDataScope{},
 		&UserDataScopeOrg{},
 		&UserLeader{},
+		&UserQuotaManagerUser{},
+		&UserQuotaManagerOrg{},
+		&UserQuotaPolicy{},
+		&SubscriptionTierLockAlert{},
+		&SubscriptionTierDropNotice{},
 		&TvWatchSubmission{},
 	)
 	if err != nil {
@@ -501,6 +506,11 @@ func migrateDBFast() error {
 		{&UserDataScope{}, "UserDataScope"},
 		{&UserDataScopeOrg{}, "UserDataScopeOrg"},
 		{&UserLeader{}, "UserLeader"},
+		{&UserQuotaManagerUser{}, "UserQuotaManagerUser"},
+		{&UserQuotaManagerOrg{}, "UserQuotaManagerOrg"},
+		{&UserQuotaPolicy{}, "UserQuotaPolicy"},
+		{&SubscriptionTierLockAlert{}, "SubscriptionTierLockAlert"},
+		{&SubscriptionTierDropNotice{}, "SubscriptionTierDropNotice"},
 		{&TvWatchSubmission{}, "TvWatchSubmission"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大

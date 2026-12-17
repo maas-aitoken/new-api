@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
@@ -88,12 +89,21 @@ func GetSubscriptionSelf(c *gin.Context) {
 		common.SysError(common.LogText("failed to sum monthly quota: %s", err.Error()))
 	}
 
-	common.ApiSuccess(c, gin.H{
+	response := gin.H{
 		"billing_preference": pref,
 		"subscriptions":      activeSubscriptions, // all active subscriptions
 		"all_subscriptions":  allSubscriptions,    // all subscriptions including expired
 		"month_used":         monthUsed,
-	})
+	}
+	if operation_setting.IsQuotaManagerEnabled() {
+		quotaManager, err := selfQuotaManagerState(userId)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		response["quota_manager"] = quotaManager
+	}
+	common.ApiSuccess(c, response)
 }
 
 func UpdateSubscriptionPreference(c *gin.Context) {
@@ -145,6 +155,11 @@ func RequestSubscriptionQuotaIncrease(c *gin.Context) {
 	}
 	userId := c.GetInt("id")
 	plan, previousTotal, err := model.IncreaseUserSubscriptionQuota(userId)
+	var needsManager *model.QuotaIncreaseNeedsManagerError
+	if errors.As(err, &needsManager) {
+		requestQuotaIncreaseFromManagers(c, userId, needsManager)
+		return
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
