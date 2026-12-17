@@ -111,7 +111,7 @@ func GetUserQuotaDates(c *gin.Context) {
 	if !ok {
 		return
 	}
-	dates, err := model.GetQuotaDataByUserIdFiltered(userId, startTimestamp, endTimestamp, c.Query("model"), usageTokenIDFromQuery(c), iself, usageMemberKeysFromQuery(c))
+	dates, err := model.GetQuotaDataByUserIdFiltered(userId, startTimestamp, endTimestamp, c.Query("model"), usageTokenIDFromQuery(c), iself, usageKeyScopeFromQuery(c))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -144,8 +144,7 @@ func GetAllFlowQuotaDates(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": dates})
 		return
 	}
-	// The admin view reads every account, so member keys need no widening.
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, c.GetInt("role"), false)
+	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, c.GetInt("role"), model.UsageKeyScopeAll)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -178,7 +177,7 @@ func GetUserFlowQuotaDates(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": dates})
 		return
 	}
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, "", userId, common.RoleCommonUser, usageMemberKeysFromQuery(c))
+	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, "", userId, common.RoleCommonUser, usageKeyScopeFromQuery(c))
 	if err != nil {
 		common.ApiError(c, err)
 		return

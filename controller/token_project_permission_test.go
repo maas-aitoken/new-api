@@ -64,7 +64,8 @@ func TestRevealPermission(t *testing.T) {
 // TestWritePermission 锁住谁能改配置和状态：负责人或其 leader。
 func TestWritePermission(t *testing.T) {
 	db := setupProjectViewDB(t)
-	token := seedViewToken(t, db, "biz", ownerID, common.TokenSceneBusiness, []int{memberID})
+	token := seedViewToken(t, db, "biz", ownerID, common.TokenSceneBusiness,
+		[]int{memberID, editorID}, editorID)
 
 	body := func(name string) map[string]any {
 		return map[string]any{
@@ -81,7 +82,8 @@ func TestWritePermission(t *testing.T) {
 		}{
 			{"负责人可以改", ownerID, true},
 			{"leader 可以改", leaderID, true},
-			{"成员不能改", memberID, false},
+			{"可编辑成员可以改", editorID, true},
+			{"只读成员不能改", memberID, false},
 			{"无关的人不能改", strangerD, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -100,7 +102,8 @@ func TestWritePermission(t *testing.T) {
 		}{
 			{"负责人可以禁用", ownerID, true},
 			{"leader 可以禁用", leaderID, true},
-			{"成员不能禁用", memberID, false},
+			{"可编辑成员可以禁用", editorID, true},
+			{"只读成员不能禁用", memberID, false},
 			{"无关的人不能禁用", strangerD, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -126,13 +129,14 @@ func TestDeletePermission(t *testing.T) {
 		userID  int
 		allowed bool
 	}{
-		{"成员不能删", memberID, false},
+		{"只读成员不能删", memberID, false},
+		{"可编辑成员不能删", editorID, false},
 		{"leader 不能删", leaderID, false},
 		{"负责人可以删", ownerID, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			token := seedViewToken(t, db, "del-"+strconv.Itoa(tc.userID), ownerID,
-				common.TokenSceneBusiness, []int{memberID})
+				common.TokenSceneBusiness, []int{memberID, editorID}, editorID)
 			response := callAs(t, tc.userID, http.MethodDelete, "/api/token/1", nil,
 				DeleteToken, gin.Param{Key: "id", Value: strconv.Itoa(token.Id)})
 			assert.Equal(t, tc.allowed, response.Success, response.Message)
@@ -250,4 +254,77 @@ func TestProjectMembersOnWrite(t *testing.T) {
 		assert.Equal(t, []int{memberID}, token.GetProjectMembers(),
 			"负责人由 user_id 覆盖，不该在成员列表里冗余一份")
 	})
+}
+
+// TestProjectEditorScope 锁住可编辑成员这一档的边界。
+// 核心是成员名单本身：成员能取明文，所以能改名单的人等于能发明文，而明文发出去收不回来。
+func TestProjectEditorScope(t *testing.T) {
+	db := setupProjectViewDB(t)
+
+	updateBody := func(tokenID int, extra map[string]any) map[string]any {
+		payload := map[string]any{
+			"id": tokenID, "name": "biz", "expired_time": -1,
+			"unlimited_quota": true, "scene": "business", "group": "default",
+		}
+		for key, value := range extra {
+			payload[key] = value
+		}
+		return payload
+	}
+
+	t.Run("可编辑成员改不动成员名单", func(t *testing.T) {
+		token := seedViewToken(t, db, "scope-members", ownerID, common.TokenSceneBusiness,
+			[]int{memberID, editorID}, editorID)
+		response := callAs(t, editorID, http.MethodPut, "/api/token/", updateBody(token.Id, map[string]any{
+			"name":            "renamed-by-editor",
+			"project_members": []int{memberID, editorID, strangerD},
+			"project_editors": []int{editorID, memberID},
+		}), UpdateToken)
+		// 配置改动本身要成功，否则可编辑成员连改个名字都做不到。
+		require.True(t, response.Success, response.Message)
+		updated := reloadToken(t, db, token.Id)
+		assert.Equal(t, "renamed-by-editor", updated.Name)
+		assert.Equal(t, []int{memberID, editorID}, updated.GetProjectMembers(),
+			"可编辑成员不能往名单里加人：成员能取明文")
+		assert.Equal(t, []int{editorID}, updated.GetProjectEditors(),
+			"可编辑成员不能给别人授编辑权")
+	})
+
+	t.Run("移出成员名单的人同时失去编辑权", func(t *testing.T) {
+		token := seedViewToken(t, db, "scope-demote", ownerID, common.TokenSceneBusiness,
+			[]int{memberID, editorID}, editorID)
+		// 只改成员名单、不带 project_editors —— 残留的编辑权会在他被加回来时悄悄复活。
+		response := callAs(t, ownerID, http.MethodPut, "/api/token/", updateBody(token.Id, map[string]any{
+			"project_members": []int{memberID},
+		}), UpdateToken)
+		require.True(t, response.Success, response.Message)
+		demoted := reloadToken(t, db, token.Id)
+		assert.Empty(t, demoted.GetProjectEditors())
+	})
+
+	t.Run("编辑名单取成员名单的交集", func(t *testing.T) {
+		token := seedViewToken(t, db, "scope-subset", ownerID, common.TokenSceneBusiness, []int{memberID})
+		response := callAs(t, ownerID, http.MethodPut, "/api/token/", updateBody(token.Id, map[string]any{
+			"project_members": []int{memberID},
+			// strangerD 不是成员，ownerID 是负责人：两个都该被丢掉，且不报错。
+			"project_editors": []int{memberID, strangerD, ownerID},
+		}), UpdateToken)
+		require.True(t, response.Success, response.Message)
+		narrowed := reloadToken(t, db, token.Id)
+		assert.Equal(t, []int{memberID}, narrowed.GetProjectEditors())
+	})
+
+	t.Run("办公 Key 不留编辑名单", func(t *testing.T) {
+		response := callAs(t, ownerID, http.MethodPost, "/api/token/", map[string]any{
+			"name": "office-editors", "expired_time": -1, "unlimited_quota": true,
+			"scene": "office", "group": "default",
+			"project_members": []int{memberID},
+			"project_editors": []int{memberID},
+		}, AddToken)
+		require.True(t, response.Success, response.Message)
+		var token model.Token
+		require.NoError(t, db.Where("name = ?", "office-editors").Take(&token).Error)
+		assert.Empty(t, token.ProjectEditors)
+	})
+
 }

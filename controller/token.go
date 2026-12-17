@@ -47,6 +47,7 @@ type tokenRequest struct {
 	AutoPreference        *string                       `json:"auto_preference"`
 	RoutingPreferenceMode *common.RoutingPreferenceMode `json:"routing_preference_mode"`
 	ProjectMembers        *[]int                        `json:"project_members"`
+	ProjectEditors        *[]int                        `json:"project_editors"`
 	ProjectOwnerId        *int                          `json:"project_owner_id"`
 	// 这三个是 MaaS 加的字段，new-api 自带控制台和老脚本不传，用指针区分“未传”。
 	// 更新时没传就保留原值，否则在旧控制台改一次，业务 key 会变成办公 key、项目成员和描述被清空。
@@ -111,7 +112,8 @@ type tokenResponse struct {
 	PreferenceMode    common.RoutingPreferenceMode `json:"preference_mode"`
 	Owner             *model.UserBrief             `json:"owner,omitempty"`
 	ProjectMembers    []model.UserBrief            `json:"project_members,omitempty"`
-	// MyRole owner / member / leader。
+	ProjectEditors    []int                        `json:"project_editors,omitempty"`
+	// MyRole owner / editor / member / leader。
 	MyRole       string `json:"my_role,omitempty"`
 	EffectiveRPM int    `json:"effective_rpm"`
 	// 本月（服务器本地时区的自然月）成功调用次数和消耗额度，只在列表接口里有；
@@ -202,9 +204,10 @@ func getTokenRequestUserGroup(c *gin.Context) (string, error) {
 	return model.GetUserGroup(c.GetInt("id"), false)
 }
 
-func applyTokenProjectMembers(c *gin.Context, token *model.Token, memberIds *[]int) bool {
+func applyTokenProjectMembers(c *gin.Context, token *model.Token, memberIds *[]int, editorIds *[]int) bool {
 	if token.Scene != common.TokenSceneBusiness {
 		token.ProjectMembers = ""
+		token.ProjectEditors = ""
 		return true
 	}
 	if memberIds != nil {
@@ -212,6 +215,11 @@ func applyTokenProjectMembers(c *gin.Context, token *model.Token, memberIds *[]i
 			common.ApiError(c, err)
 			return false
 		}
+	}
+	if editorIds != nil {
+		token.SetProjectEditors(*editorIds)
+	} else {
+		token.SetProjectEditors(token.GetProjectEditors())
 	}
 	members := token.GetProjectMembers()
 	if len(members) == 0 {
@@ -271,6 +279,7 @@ func transferTokenOwner(c *gin.Context, token *model.Token, newOwnerId int) bool
 		common.ApiError(c, err)
 		return false
 	}
+	token.SetProjectEditors(token.GetProjectEditors())
 	return true
 }
 
@@ -811,7 +820,7 @@ func AddToken(c *gin.Context) {
 			return
 		}
 	}
-	if !applyTokenProjectMembers(c, &cleanToken, request.ProjectMembers) {
+	if !applyTokenProjectMembers(c, &cleanToken, request.ProjectMembers, request.ProjectEditors) {
 		return
 	}
 	if !smartRoutingPoolUsable(&cleanToken) {
@@ -966,7 +975,12 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 
-		if !applyTokenProjectMembers(c, cleanToken, request.ProjectMembers) {
+		// 成员名单（含谁可编辑）只有负责人和其 leader 能改：成员能取明文
+		memberIds, editorIds := request.ProjectMembers, request.ProjectEditors
+		if !actor.IsOwner && !actor.IsLeader {
+			memberIds, editorIds = nil, nil
+		}
+		if !applyTokenProjectMembers(c, cleanToken, memberIds, editorIds) {
 			return
 		}
 
@@ -1061,6 +1075,7 @@ func UpdateToken(c *gin.Context) {
 			{"user_tpm", previous.UserTPM != cleanToken.UserTPM},
 			{"owner", previous.UserId != cleanToken.UserId},
 			{"project_members", previous.ProjectMembers != cleanToken.ProjectMembers},
+			{"project_editors", previous.ProjectEditors != cleanToken.ProjectEditors},
 			{"daily_spend_alert", previous.DailySpendAlert != cleanToken.DailySpendAlert},
 		} {
 			if field.changed {
@@ -1208,6 +1223,9 @@ func attachTokenPeople(
 			continue
 		}
 		response.MyRole = model.TokenRoleFor(tokens[i], userId)
+		if tokens[i].IsProjectKey() {
+			response.ProjectEditors = tokens[i].GetProjectEditors()
+		}
 		if briefs == nil {
 			continue
 		}

@@ -376,6 +376,7 @@ func NormalizeRoutingPreferenceMode(mode string) RoutingPreferenceMode {
 
 const (
 	TokenRoleOwner  = "owner"
+	TokenRoleEditor = "editor"
 	TokenRoleMember = "member"
 	TokenRoleLeader = "leader"
 )

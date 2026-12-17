@@ -24,16 +24,14 @@ type FlowQuotaData struct {
 	ListQuotaDelta int `json:"list_quota_delta" gorm:"column:list_quota_delta"`
 }
 
-// includeMemberKeys only reaches the self branch; it adds the business keys the
-// user takes part in as a member, which the wider roles already see.
-func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int, includeMemberKeys bool) ([]*FlowQuotaData, error) {
+func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int, keyScope UsageKeyScope) ([]*FlowQuotaData, error) {
 	switch {
 	case role >= common.RoleRootUser:
 		return getRootFlowQuotaData(startTime, endTime, username)
 	case role >= common.RoleAdminUser:
 		return getAdminFlowQuotaData(startTime, endTime, username)
 	default:
-		return getSelfFlowQuotaData(startTime, endTime, userID, includeMemberKeys)
+		return getSelfFlowQuotaData(startTime, endTime, userID, keyScope)
 	}
 }
 
@@ -46,12 +44,12 @@ func flowQuotaBaseQuery(startTime int64, endTime int64) *gorm.DB {
 	return query
 }
 
-func getSelfFlowQuotaData(startTime int64, endTime int64, userID int, includeMemberKeys bool) ([]*FlowQuotaData, error) {
-	scope, err := usageScope{UserID: userID}.withMemberKeys(includeMemberKeys)
+func getSelfFlowQuotaData(startTime int64, endTime int64, userID int, keyScope UsageKeyScope) ([]*FlowQuotaData, error) {
+	scope, err := usageScope{UserID: userID}.withKeyScope(keyScope)
 	if err != nil {
 		return nil, err
 	}
-	term, args := scope.ownUsageTerm("quota_data")
+	term, args := scope.keyTerm("quota_data")
 	if term == "" {
 		return []*FlowQuotaData{}, nil
 	}

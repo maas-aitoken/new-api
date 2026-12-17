@@ -228,13 +228,13 @@ func (row attributedUsageRow) chartQuotaData() *QuotaData {
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) ([]*QuotaData, error) {
-	return GetQuotaDataByUserIdFiltered(userId, startTime, endTime, "", 0, false, false)
+	return GetQuotaDataByUserIdFiltered(userId, startTime, endTime, "", 0, false, UsageKeyScopeAll)
 }
 
 // GetQuotaDataByUserIdFiltered narrows the chart rows to one model and either one API key or the
-// user's iSelf usage. includeMemberKeys adds the business keys the user takes part in as a member.
-func GetQuotaDataByUserIdFiltered(userId int, startTime int64, endTime int64, modelName string, tokenID int, iself bool, includeMemberKeys bool) ([]*QuotaData, error) {
-	scope, err := usageScope{UserID: userId}.withMemberKeys(includeMemberKeys)
+// user's iSelf usage. keyScope selects which of the user's keys count.
+func GetQuotaDataByUserIdFiltered(userId int, startTime int64, endTime int64, modelName string, tokenID int, iself bool, keyScope UsageKeyScope) ([]*QuotaData, error) {
+	scope, err := usageScope{UserID: userId}.withKeyScope(keyScope)
 	if err != nil {
 		return nil, err
 	}
