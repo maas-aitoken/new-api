@@ -1078,7 +1078,11 @@ func skippedAutoModels(req *autorouter.RouteRequest, candidates AutoCandidates, 
 		if reason == "" {
 			reason = autorouter.ReasonUnavailable
 		}
-		skipped = append(skipped, autorouter.Skipped{Model: model, Reason: reason})
+		entry := autorouter.Skipped{Model: model, Reason: reason}
+		if reason == autorouter.ReasonCapability && candidates.Shortfall != nil {
+			entry.Undeclared, entry.Shortfalls = candidates.Shortfall(model)
+		}
+		skipped = append(skipped, entry)
 	}
 	return skipped
 }

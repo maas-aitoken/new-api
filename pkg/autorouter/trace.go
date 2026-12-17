@@ -143,4 +143,16 @@ type Skipped struct {
 	Model  string  `json:"model"`
 	Score  float64 `json:"score"`
 	Reason string  `json:"reason"`
+	// Undeclared and Shortfalls explain a capability reason: no channel has a
+	// capability declaration to check, or the dimensions every channel falls short on.
+	Undeclared bool        `json:"undeclared,omitempty"`
+	Shortfalls []Shortfall `json:"shortfalls,omitempty"`
+}
+
+// Shortfall is one capability dimension a model cannot serve: what the request
+// asks for and what the model declares, empty when it declares nothing.
+type Shortfall struct {
+	Dimension string `json:"dimension"`
+	Required  string `json:"required,omitempty"`
+	Supported string `json:"supported,omitempty"`
 }

@@ -247,7 +247,22 @@ export type RouteTraceEffort = {
   floored?: boolean
 }
 
-export type RouteTraceSkipped = { model: string; score: number; reason: string }
+/** One capability dimension a model cannot serve; required and supported are empty when nothing is declared. */
+export type RouteShortfall = {
+  dimension: string
+  required?: string
+  supported?: string
+}
+
+export type RouteTraceSkipped = {
+  model: string
+  score: number
+  reason: string
+  /** Capability reason only: no channel has a declaration to check. */
+  undeclared?: boolean
+  /** Capability reason only: the dimensions every channel falls short on. */
+  shortfalls?: RouteShortfall[]
+}
 
 export type RouteTraceStep = {
   profile?: string

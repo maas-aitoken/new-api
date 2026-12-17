@@ -340,6 +340,9 @@ func Distribute() func(c *gin.Context) {
 							return quote.PricePerMillion, quote.Kind == helper.RoutingPerToken
 						},
 						Costs: costs.estimate,
+						Shortfall: func(candidate string) (bool, []autorouter.Shortfall) {
+							return capabilityGate.ModelShortfall(candidate, true)
+						},
 					}
 					result, err := service.ResolveAutoModel(c, candidates)
 					if capabilityGate != nil {

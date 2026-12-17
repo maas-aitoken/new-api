@@ -83,8 +83,10 @@ func AutoRankedModel(name string) string {
 
 // AutoCandidates 由分发中间件提供，回答一个候选模型在当前令牌、分组、能力门控与定价下的可用性。
 type AutoCandidates struct {
-	Serves     func(name string, ignoreClientReasoning bool) bool
-	Why        func(name string) string
+	Serves func(name string, ignoreClientReasoning bool) bool
+	Why    func(name string) string
+	// Shortfall explains a candidate Why rejects for capability, see CapabilityGate.ModelShortfall.
+	Shortfall  func(name string) (undeclared bool, shortfalls []autorouter.Shortfall)
 	Channels   func(name string) []int
 	Price      func(name string) (price float64, ok bool)
 	Costs      func(names []string, effort string, ignoreClientReasoning bool) (map[string]autorouter.Cost, *autorouter.PreviewOutcome)

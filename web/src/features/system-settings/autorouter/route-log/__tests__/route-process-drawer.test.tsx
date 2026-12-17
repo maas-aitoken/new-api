@@ -1039,6 +1039,29 @@ test('models the conversation failed on are listed as skipped in the model selec
   ).toBeVisible()
 })
 
+test('models skipped after failing in this conversation are not listed twice', async () => {
+  const withFailed = structuredClone(routed) as RouteLog
+  const step = withFailed.detail?.trace?.ladder?.[0]
+  if (!step) throw new Error('the fixture has no ladder step')
+  step.skipped = [
+    { model: 'grok-4.6', score: 0, reason: 'conversation_failed' },
+    { model: 'opus', score: 0.97, reason: 'capability' },
+  ]
+  if (!withFailed.detail?.trace) throw new Error('the fixture has no trace')
+  withFailed.detail.trace.failed_models = ['grok-4.6']
+  mockLog(withFailed)
+  renderDrawer({})
+
+  expect(
+    await screen.findByText(
+      'Skipped after failing in this conversation: grok-4.6'
+    )
+  ).toBeVisible()
+  const skippedBlock = screen.getByText('Skipped').closest('div') as HTMLElement
+  expect(within(skippedBlock).getByText('opus')).toBeVisible()
+  expect(within(skippedBlock).queryByText('grok-4.6')).not.toBeInTheDocument()
+})
+
 test('a selection without failed models shows no skipped line', async () => {
   mockLog(routed)
   renderDrawer({})
@@ -1164,6 +1187,8 @@ test('a compacted comparison still marks the chosen model and lists the shortene
   ).toBeVisible()
   expect(screen.getByText('trace.ladder: 1/3')).toBeVisible()
   expect(screen.getByText('trace.ladder.skipped: 0/8')).toBeVisible()
+  // 最紧的截断档位会清空名单、只留数量，数量提示不能一起被吞掉。
+  expect(screen.getByText('And 2 more models')).toBeVisible()
 })
 
 test('partial current data omits unavailable algorithm fields instead of inventing zeros', async () => {
@@ -1655,12 +1680,24 @@ test('an autorouterd decision shows its classification, comparison and version l
       trace: {
         request: { protocol: 'anthropic', human_turns: 2, text_runes: 80 },
         judgment: 'remote',
+        failed_models: ['grok-4.6'],
         ladder: [
           {
             profile: 'code.build',
             models: 2,
             outcome: 'compared',
             model: 'sonnet',
+            skipped: [
+              {
+                model: 'opus',
+                score: 0,
+                reason: 'capability',
+                shortfalls: [
+                  { dimension: 'tools.builtin', required: 'web_search' },
+                ],
+              },
+              { model: 'grok-4.6', score: 0, reason: 'conversation_failed' },
+            ],
           },
         ],
       },
@@ -1705,6 +1742,7 @@ test('an autorouterd decision shows its classification, comparison and version l
               model: 'sonnet',
               skipped: [
                 { model: 'opus', score: 0.97, reason: 'not_candidate' },
+                { model: 'grok-4.6', score: 0.5, reason: 'not_candidate' },
               ],
             },
           ],
@@ -1730,6 +1768,17 @@ test('an autorouterd decision shows its classification, comparison and version l
   expect(screen.getByText('9c41e2d0')).toBeVisible()
   expect(screen.getByText('412 ms')).toBeVisible()
   expect(screen.getByText('Strategy Top-K candidates')).toBeVisible()
+  // autorouterd 只知道 opus 不在候选里，原因来自网关的跳过名单，分数来自 autorouterd。
+  const skippedRow = screen.getByText('opus').closest('li') as HTMLElement
+  expect(skippedRow).toHaveTextContent(
+    'opus 0.9700 · Capabilities fall short of the request · tools.builtin requires web_search'
+  )
+  // 会话失败名单由网关提供，合并后要继续在顶部汇总，名单里不重复。
+  expect(
+    screen.getByText('Skipped after failing in this conversation: grok-4.6')
+  ).toBeVisible()
+  const skippedBlock = screen.getByText('Skipped').closest('div') as HTMLElement
+  expect(within(skippedBlock).queryByText('grok-4.6')).not.toBeInTheDocument()
 })
 
 test('a request that recovered on a retry lists each failed try and marks the model that served it', async () => {

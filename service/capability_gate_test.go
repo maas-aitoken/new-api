@@ -113,6 +113,50 @@ func TestCapabilityGateExplainsModelRejection(t *testing.T) {
 	assert.Contains(t, message, "web_search")
 }
 
+// 选路日志里被跳过的候选带上门控淘汰它的维度；没有声明的候选只标未声明，通过的候选没有说明。
+func TestCapabilityGateModelShortfallExplainsSkippedCandidates(t *testing.T) {
+	setupCapabilityGateTest(t)
+	enforce := &CapabilityGate{mode: CapabilityGateEnforce, needs: &capability.Needs{BuiltinTools: []string{"web_search"}}}
+	require.False(t, enforce.AllowsAnyChannel("gated-model", []int{1, 2}, true))
+	require.False(t, enforce.AllowsAnyChannel("unregistered-model", []int{1}, true))
+
+	undeclared, shortfalls := enforce.ModelShortfall("gated-model", true)
+	assert.False(t, undeclared)
+	assert.Equal(t, []autorouter.Shortfall{{Dimension: "tools.builtin", Required: "web_search"}}, shortfalls)
+
+	undeclared, shortfalls = enforce.ModelShortfall("unregistered-model", true)
+	assert.True(t, undeclared)
+	assert.Empty(t, shortfalls)
+
+	undeclared, shortfalls = enforce.ModelShortfall("gated-model", false)
+	assert.False(t, undeclared, "a verdict taken with the client's reasoning is a different memo")
+	assert.Empty(t, shortfalls)
+
+	tools := &CapabilityGate{mode: CapabilityGateEnforce, needs: &capability.Needs{ToolsCount: 1}}
+	require.True(t, tools.AllowsAnyChannel("gated-model", []int{1, 2}, true))
+	_, shortfalls = tools.ModelShortfall("gated-model", true)
+	assert.Empty(t, shortfalls, "a servable candidate has no shortfall")
+}
+
+// 显式声明 false 的维度要保留声明值，不能当成"没有声明"；同一维度的多个渠道值按字典序取第一个，日志才可复现。
+func TestCapabilityGateModelShortfallKeepsExplicitFalseAndOrdersDimensions(t *testing.T) {
+	gate := &CapabilityGate{modelRejections: map[string]capabilityRejection{
+		"declared-false|auto-reasoning": {violations: []capability.Violation{
+			{Dimension: "tools.supported", Required: 2, Supported: false, Severity: capability.SeverityHard},
+		}},
+		"same-dimension|auto-reasoning": {violations: []capability.Violation{
+			{Dimension: "context.max_output_tokens", Required: 500, Supported: 300, Severity: capability.SeverityHard},
+			{Dimension: "context.max_output_tokens", Required: 500, Supported: 200, Severity: capability.SeverityHard},
+		}},
+	}}
+
+	_, shortfalls := gate.ModelShortfall("declared-false", true)
+	assert.Equal(t, []autorouter.Shortfall{{Dimension: "tools.supported", Required: "2", Supported: "false"}}, shortfalls)
+
+	_, shortfalls = gate.ModelShortfall("same-dimension", true)
+	assert.Equal(t, []autorouter.Shortfall{{Dimension: "context.max_output_tokens", Required: "500", Supported: "200"}}, shortfalls)
+}
+
 func TestCapabilityGateExplainsChannelRejection(t *testing.T) {
 	setupCapabilityGateTest(t)
 	needs := &capability.Needs{ToolsCount: 1}

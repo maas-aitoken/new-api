@@ -204,6 +204,64 @@ func (g *CapabilityGate) AllowsAnyChannel(modelName string, channelIDs []int, ig
 	return false
 }
 
+// ModelShortfall 说明 AllowsAnyChannel 为什么判定这个候选不能服务：undeclared 表示每个渠道都没有
+// 能力声明可查；否则返回各渠道 hard 违规维度的并集，按维度名排序、同一维度只留第一次出现的。
+// 只读备忘，候选没有被判定过、或判定通过时返回零值；g 为 nil 时同样返回零值。
+func (g *CapabilityGate) ModelShortfall(modelName string, ignoreClientReasoning bool) (bool, []autorouter.Shortfall) {
+	if g == nil {
+		return false, nil
+	}
+	memoKey := modelName
+	if ignoreClientReasoning {
+		memoKey += "|auto-reasoning"
+	}
+	rejection, found := g.modelRejections[memoKey]
+	if !found {
+		return false, nil
+	}
+	// 各渠道的违规按备忘 map 的顺序收集，同一维度可能带着不同的声明值；先按（维度、要求、声明）
+	// 排序再取第一条，同一份配置的日志才不会随 map 迭代顺序变。
+	violations := slices.Clone(rejection.violations)
+	slices.SortStableFunc(violations, func(a, b capability.Violation) int {
+		if order := strings.Compare(a.Dimension, b.Dimension); order != 0 {
+			return order
+		}
+		if order := strings.Compare(shortfallValue(a.Required), shortfallValue(b.Required)); order != 0 {
+			return order
+		}
+		return strings.Compare(shortfallValue(a.Supported), shortfallValue(b.Supported))
+	})
+	var shortfalls []autorouter.Shortfall
+	for _, violation := range violations {
+		if violation.Severity != capability.SeverityHard ||
+			slices.ContainsFunc(shortfalls, func(s autorouter.Shortfall) bool { return s.Dimension == violation.Dimension }) {
+			continue
+		}
+		shortfalls = append(shortfalls, autorouter.Shortfall{
+			Dimension: violation.Dimension,
+			Required:  shortfallValue(violation.Required),
+			Supported: shortfallValue(violation.Supported),
+		})
+	}
+	return rejection.undeclared, shortfalls
+}
+
+// shortfallValue 把违规里的要求值或声明值写成一段文字，只有真的没有值（nil、空指针、空列表）
+// 才是空串：显式声明的 false 或 0 是有效声明，要保留。要求值来自请求（比如工具名列表），
+// 按选路日志字段的上限截断。
+func shortfallValue(value any) string {
+	if value == nil {
+		return ""
+	}
+	if pointer := reflect.ValueOf(value); pointer.Kind() == reflect.Pointer && pointer.IsNil() {
+		return ""
+	}
+	if list, ok := value.([]string); ok && len(list) == 0 {
+		return ""
+	}
+	return autoRouteUTF8Prefix(formatCapabilityValue(value), 256)
+}
+
 // KeptChannels 返回这个模型的候选渠道里，能力门控在选定模型后会留下的那些：enforce 模式下
 // 是通过判定的渠道（与 AllowsAnyChannel 同一个口径、同一个备忘），其余模式不收窄，原样返回。
 // 只读：不写门控事件、不计入评估次数。auto 估算候选模型首次落到哪个渠道时用它。

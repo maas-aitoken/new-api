@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 
 import type { RoutePresentationSchema } from './presentation'
-import type { RoutePreviewOutcome, RouteResult } from './types'
+import type {
+  RoutePreviewOutcome,
+  RouteResult,
+  RouteTraceSkipped,
+} from './types'
 
 export type RouteTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral'
 
@@ -126,6 +130,26 @@ export function judgmentTone(judgment: string): RouteTone {
     default:
       return 'neutral'
   }
+}
+
+/** Why a capability-rejected model cannot serve: no declaration, or each dimension it falls short on. */
+export function shortfallLabel(
+  t: TFunction,
+  skipped: RouteTraceSkipped
+): string {
+  if (skipped.undeclared) return t('No capability declaration')
+  return (skipped.shortfalls ?? [])
+    .map((shortfall) => {
+      if (!shortfall.required) return shortfall.dimension
+      if (!shortfall.supported) {
+        return t('{{dimension}} requires {{required}}', shortfall)
+      }
+      return t(
+        '{{dimension}} requires {{required}}, declares {{supported}}',
+        shortfall
+      )
+    })
+    .join('; ')
 }
 
 export function skipReasonLabel(t: TFunction, reason: string): string {
@@ -308,7 +332,11 @@ export function parseRouteParamsMeta(raw: string): RouteParamsMeta {
   }
   try {
     const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
       return { cleanParams: raw }
     }
     const obj = parsed as Record<string, unknown>
@@ -326,8 +354,7 @@ export function parseRouteParamsMeta(raw: string): RouteParamsMeta {
         rest[k] = v
       }
     }
-    const cleanParams =
-      Object.keys(rest).length > 0 ? JSON.stringify(rest) : ''
+    const cleanParams = Object.keys(rest).length > 0 ? JSON.stringify(rest) : ''
     return { strategy, experiment, variant, fallback, cleanParams }
   } catch {
     return { cleanParams: raw }

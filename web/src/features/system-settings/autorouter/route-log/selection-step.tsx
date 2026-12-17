@@ -22,7 +22,12 @@ import { useTranslation } from 'react-i18next'
 
 import { cn } from '@/lib/utils'
 
-import { formatScore, ladderOutcomeLabel } from './labels'
+import {
+  formatScore,
+  ladderOutcomeLabel,
+  shortfallLabel,
+  skipReasonLabel,
+} from './labels'
 import { PickTable } from './pick-table'
 import { routePickSchema, type RoutePresentationSchema } from './presentation'
 import { ErrorEntry, StepFrame } from './route-process-parts'
@@ -102,6 +107,51 @@ function StepSummary(props: {
   )
 }
 
+/** The models that scored high enough to matter but could not be picked, and why. */
+function SkippedModels(props: { step: RouteTraceStep }) {
+  const { t } = useTranslation()
+  // 会话里失败过的模型已经在顶部汇总里列出，名单里不再重复。
+  const skipped = (props.step.skipped ?? []).filter(
+    (item) => item.reason !== 'conversation_failed'
+  )
+  if (skipped.length === 0 && !props.step.skipped_more) return null
+  return (
+    <div className='space-y-1'>
+      <p className='text-muted-foreground text-xs font-medium'>
+        {t('Skipped')}
+      </p>
+      <ul className='space-y-0.5 text-xs break-words'>
+        {skipped.map((item) => {
+          const shortfall = shortfallLabel(t, item)
+          return (
+            <li key={item.model}>
+              <span className='font-mono'>{item.model}</span>
+              {item.score > 0 && (
+                <span className='text-muted-foreground font-mono'>
+                  {' '}
+                  {formatScore(item.score)}
+                </span>
+              )}
+              <span className='text-muted-foreground'>
+                {' · '}
+                {skipReasonLabel(t, item.reason)}
+              </span>
+              {shortfall && <span className='font-mono'> · {shortfall}</span>}
+            </li>
+          )
+        })}
+        {props.step.skipped_more ? (
+          <li className='text-muted-foreground'>
+            {t('And {{count}} more models', {
+              count: props.step.skipped_more,
+            })}
+          </li>
+        ) : null}
+      </ul>
+    </div>
+  )
+}
+
 function LadderBlock(props: {
   ladder: RouteTraceStep[]
   pick?: RoutePick
@@ -144,6 +194,7 @@ function LadderBlock(props: {
                 onOpenErrorLog={props.onOpenErrorLog}
               />
             )}
+            <SkippedModels step={row.step} />
           </div>
         )
       })}
@@ -218,9 +269,7 @@ export function SelectionStep(props: {
         )
       )
     : -1
-  const baseModels = new Set(
-    baseIndex >= 0 ? band.map((row) => row.model) : []
-  )
+  const baseModels = new Set(baseIndex >= 0 ? band.map((row) => row.model) : [])
 
   return (
     <StepFrame icon={ListOrdered} title={t('Model selection')}>

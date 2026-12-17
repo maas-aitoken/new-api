@@ -95,5 +95,30 @@ export function withAutorouterdRecord(detail: RouteLogDetail): RouteLogDetail {
         }
       : detail.result?.jev,
   }
-  return { ...detail, trace: { ...record.trace, request }, result }
+  // autorouterd 只知道网关没把这些模型给它（not_candidate），原因在网关自己的跳过名单里。
+  const gatewaySkipped = new Map(
+    (detail.trace?.ladder ?? [])
+      .flatMap((step) => step.skipped ?? [])
+      .map((skipped) => [skipped.model, skipped])
+  )
+  const ladder = record.trace.ladder?.map((step) => ({
+    ...step,
+    skipped: step.skipped?.map((skipped) => {
+      const gateway = gatewaySkipped.get(skipped.model)
+      return skipped.reason === 'not_candidate' && gateway
+        ? { ...gateway, score: skipped.score }
+        : skipped
+    }),
+  }))
+  return {
+    ...detail,
+    trace: {
+      ...record.trace,
+      request,
+      // 会话失败名单只有网关知道；合并后要保留它，顶部汇总才不会漏掉这些模型。
+      failed_models: detail.trace?.failed_models ?? record.trace.failed_models,
+      ladder,
+    },
+    result,
+  }
 }
