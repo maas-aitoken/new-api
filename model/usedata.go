@@ -228,15 +228,19 @@ func (row attributedUsageRow) chartQuotaData() *QuotaData {
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) ([]*QuotaData, error) {
-	return GetQuotaDataByUserIdFiltered(userId, startTime, endTime, "", 0, false)
+	return GetQuotaDataByUserIdFiltered(userId, startTime, endTime, "", 0, false, false)
 }
 
 // GetQuotaDataByUserIdFiltered narrows the chart rows to one model and either one API key or the
-// user's iSelf usage.
-func GetQuotaDataByUserIdFiltered(userId int, startTime int64, endTime int64, modelName string, tokenID int, iself bool) ([]*QuotaData, error) {
+// user's iSelf usage. includeMemberKeys adds the business keys the user takes part in as a member.
+func GetQuotaDataByUserIdFiltered(userId int, startTime int64, endTime int64, modelName string, tokenID int, iself bool, includeMemberKeys bool) ([]*QuotaData, error) {
+	scope, err := usageScope{UserID: userId}.withMemberKeys(includeMemberKeys)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := loadAttributedUsage(attributedUsageQuery{
 		Start: startTime, End: endTime, ModelName: modelName, TokenID: tokenID, Iself: iself,
-		Scope: usageScope{UserID: userId}, ByModel: true, ByHour: true,
+		Scope: scope, ByModel: true, ByHour: true,
 	})
 	if err != nil {
 		return nil, err

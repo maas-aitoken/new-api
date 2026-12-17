@@ -811,6 +811,9 @@ func TokenMonthlyUsedQuota(tokenId int) (int64, error) {
 }
 
 func DefaultDailySpendAlert() int64 {
+	if configured := operation_setting.GetQuotaSetting().DailySpendDefaultQuota; configured > 0 {
+		return int64(configured)
+	}
 	return int64(500 * common.QuotaPerUnit)
 }
 

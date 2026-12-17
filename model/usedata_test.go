@@ -238,7 +238,7 @@ func TestLegacyQuotaDataReadersSkipFailureOnlyRows(t *testing.T) {
 	assert.Equal(t, int64(12), byUser[0].CacheReadTokens)
 	assert.Equal(t, int64(7), byUser[0].CacheCreationTokens)
 
-	flow, err := GetFlowQuotaData(hour, hour+3600, "", 0, common.RoleAdminUser)
+	flow, err := GetFlowQuotaData(hour, hour+3600, "", 0, common.RoleAdminUser, false)
 	require.NoError(t, err)
 	require.Len(t, flow, 1)
 	assert.Equal(t, "gpt-a", flow[0].ModelName)

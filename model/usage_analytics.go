@@ -91,11 +91,35 @@ type usageScope struct {
 	Username string
 	Org      UsageOrgFilter
 	// UserIDs: nil = all, empty = none.
-	UserIDs []int
+	UserIDs        []int
+	MemberTokenIDs []int
 }
 
 func (s usageScope) IsZero() bool {
 	return s.UserID == 0 && s.Username == "" && s.Org.IsZero() && s.UserIDs == nil
+}
+
+func (s usageScope) withMemberKeys(include bool) (usageScope, error) {
+	if !include || s.UserID <= 0 {
+		return s, nil
+	}
+	ids, err := MemberProjectTokenIDs(s.UserID)
+	if err != nil {
+		return s, err
+	}
+	s.MemberTokenIDs = ids
+	return s, nil
+}
+
+func (s usageScope) ownUsageTerm(prefix string) (string, []any) {
+	if s.UserID <= 0 {
+		return "", nil
+	}
+	if len(s.MemberTokenIDs) == 0 {
+		return prefix + ".user_id = ?", []any{s.UserID}
+	}
+	return "(" + prefix + ".user_id = ? OR " + prefix + ".token_id IN ?)",
+		[]any{s.UserID, s.MemberTokenIDs}
 }
 
 func (s usageScope) covers(owner iselfOwner) bool {
@@ -157,8 +181,8 @@ func loadAttributedUsage(q attributedUsageQuery) ([]attributedUsageRow, error) {
 	query := DB.Table("quota_data").
 		Joins(usageUsersJoin).
 		Where("quota_data.created_at >= ? AND quota_data.created_at <= ?", q.Start, q.End)
-	if q.Scope.UserID > 0 {
-		query = query.Where("quota_data.user_id = ?", q.Scope.UserID)
+	if term, args := q.Scope.ownUsageTerm("quota_data"); term != "" {
+		query = query.Where(term, args...)
 	}
 	if q.Scope.Username != "" {
 		query = query.Where("quota_data.username = ?", q.Scope.Username)
@@ -359,6 +383,8 @@ type UsageAnalyticsParams struct {
 	TokenID int
 	// Iself keeps only the iSelf usage made for UserID (local platform).
 	Iself bool
+	// IncludeMemberKeys adds the business keys UserID takes part in as a member.
+	IncludeMemberKeys bool
 }
 
 // GetUsageAnalytics aggregates hourly quota data in [Start, End].
@@ -366,14 +392,17 @@ func GetUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResult, erro
 	if params.Platform != "" && params.Platform != "local" {
 		return getExternalUsageAnalytics(params)
 	}
-	scope := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}
+	scope, err := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}.withMemberKeys(params.IncludeMemberKeys)
+	if err != nil {
+		return nil, err
+	}
 	result := &UsageAnalyticsResult{Rows: []UsageAnalyticsRow{}}
 	if params.GroupBy == UsageAnalyticsGroupModelChannel {
 		// iSelf moves have no channel, so this grouping keeps the recorded accounts.
 		query := DB.Table("quota_data").
 			Where("quota_data.created_at >= ? AND quota_data.created_at <= ?", params.Start, params.End)
-		if scope.UserID > 0 {
-			query = query.Where("quota_data.user_id = ?", scope.UserID)
+		if term, args := scope.ownUsageTerm("quota_data"); term != "" {
+			query = query.Where(term, args...)
 		}
 		if scope.Username != "" {
 			query = query.Where("quota_data.username = ?", scope.Username)
@@ -588,6 +617,8 @@ type PeakTPMParams struct {
 	TokenID int
 	// Iself keeps only the iSelf traffic made for UserID, whichever account recorded it.
 	Iself bool
+	// IncludeMemberKeys adds the business keys UserID takes part in as a member.
+	IncludeMemberKeys bool
 }
 
 // iselfAttributedLogFilter selects the logs of scoped accounts, minus iSelf
@@ -612,8 +643,8 @@ func iselfAttributedLogFilter(scope usageScope, start, end int64, modelName stri
 	}
 
 	var own []string
-	if scope.UserID > 0 {
-		own, args = append(own, "logs.user_id = ?"), append(args, scope.UserID)
+	if term, termArgs := scope.ownUsageTerm("logs"); term != "" {
+		own, args = append(own, term), append(args, termArgs...)
 	}
 	if scope.Username != "" {
 		recorder := "logs.username"
@@ -727,7 +758,10 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 	if params.TokenID > 0 {
 		perMinute = perMinute.Where("token_id = ?", params.TokenID)
 	}
-	scope := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}
+	scope, err := usageScope{UserID: params.UserID, Username: strings.TrimSpace(params.Username), Org: params.Org, UserIDs: params.UserIDs}.withMemberKeys(params.IncludeMemberKeys)
+	if err != nil {
+		return nil, err
+	}
 	if params.Iself {
 		condition, args, err := iselfOwnLogFilter(params.UserID)
 		if err != nil {
@@ -743,7 +777,7 @@ func GetPeakTPM(params PeakTPMParams) ([]PeakTPMPoint, error) {
 	}
 	perMinute = perMinute.Group(minuteExpr)
 
-	err := LOG_DB.Table("(?) AS m", perMinute).
+	err = LOG_DB.Table("(?) AS m", perMinute).
 		Select(hourExpr + " AS hour, MAX(m.tokens) AS peak_tpm").
 		Group(hourExpr).
 		Order("hour ASC").

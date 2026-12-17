@@ -68,6 +68,11 @@ func usageIselfFromQuery(c *gin.Context) (iself bool, ok bool) {
 	return true, true
 }
 
+func usageMemberKeysFromQuery(c *gin.Context) bool {
+	value := c.Query("include_member_keys")
+	return value == "1" || value == "true"
+}
+
 func usagePlatformFromQuery(c *gin.Context) string {
 	platform := strings.ToLower(strings.TrimSpace(c.Query("platform")))
 	if platform == "" {
@@ -283,14 +288,15 @@ func GetSelfUsageAnalytics(c *gin.Context) {
 		return
 	}
 	data, err := model.GetUsageAnalytics(model.UsageAnalyticsParams{
-		Start:     start,
-		End:       end,
-		GroupBy:   groupBy,
-		ModelName: c.Query("model"),
-		UserID:    userID,
-		Platform:  usagePlatformFromQuery(c),
-		TokenID:   usageTokenIDFromQuery(c),
-		Iself:     iself,
+		Start:             start,
+		End:               end,
+		GroupBy:           groupBy,
+		ModelName:         c.Query("model"),
+		UserID:            userID,
+		Platform:          usagePlatformFromQuery(c),
+		TokenID:           usageTokenIDFromQuery(c),
+		Iself:             iself,
+		IncludeMemberKeys: usageMemberKeysFromQuery(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -363,12 +369,13 @@ func GetSelfPeakTPM(c *gin.Context) {
 		return
 	}
 	points, err := model.GetPeakTPM(model.PeakTPMParams{
-		Start:     start,
-		End:       end,
-		ModelName: c.Query("model"),
-		UserID:    userID,
-		TokenID:   usageTokenIDFromQuery(c),
-		Iself:     iself,
+		Start:             start,
+		End:               end,
+		ModelName:         c.Query("model"),
+		UserID:            userID,
+		TokenID:           usageTokenIDFromQuery(c),
+		Iself:             iself,
+		IncludeMemberKeys: usageMemberKeysFromQuery(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)

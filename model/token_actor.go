@@ -53,3 +53,19 @@ func GetTokenForWrite(id int, userId int) (*Token, TokenActor, error) {
 		return a.IsOwner || a.IsLeader
 	})
 }
+
+func MemberProjectTokenIDs(userId int) ([]int, error) {
+	if userId <= 0 {
+		return nil, nil
+	}
+	ids := make([]int, 0)
+	err := DB.Model(&Token{}).
+		Where("scene = ?", string(common.TokenSceneBusiness)).
+		Where("project_members LIKE ?", projectMemberLikePattern(userId)).
+		Where("user_id <> ?", userId).
+		Pluck("id", &ids).Error
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
