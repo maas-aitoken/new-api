@@ -835,6 +835,12 @@ func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
 		path := t.TempDir() + "/audit.db"
 		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 		require.NoError(t, err)
+		t.Cleanup(func() {
+			connection, err := db.DB()
+			if err == nil {
+				_ = connection.Close()
+			}
+		})
 		return db, path
 	}
 	require.NotEmpty(t, dsn)
@@ -1076,9 +1082,24 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Create(&releasedAuditLog{UserId: 1, Type: model.LogTypeLogin, Content: "historical login", CreatedAt: 100, RequestId: "legacy-request"}).Error)
 					}
 					for range 2 {
+						previous := model.DB
 						require.NoError(t, model.InitDB())
 						require.NoError(t, model.InitLogDB())
+						// InitDB replaces model.DB without closing the old pool; on Windows the
+						// leftover SQLite handle keeps the TempDir from being removed.
+						if previous != nil && previous != db {
+							if sqlDB, err := previous.DB(); err == nil {
+								_ = sqlDB.Close()
+							}
+						}
 					}
+					t.Cleanup(func() {
+						if model.DB != nil && model.DB != db {
+							if sqlDB, err := model.DB.DB(); err == nil {
+								_ = sqlDB.Close()
+							}
+						}
+					})
 					if !upgrade {
 						require.NoError(t, db.Create(&model.User{Username: "fresh-owner", Password: "placeholder", AffCode: "fresh-aff"}).Error)
 					}

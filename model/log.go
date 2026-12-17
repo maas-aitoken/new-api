@@ -637,19 +637,11 @@ type LogFilter struct {
 	StreamError       bool
 	Retry             bool
 	ISelfEmail        string
-	IncludeMemberKeys bool
 	// AutoRouted keeps only requests that asked for the "auto" model (true) or
 	// only those that did not (false); nil keeps both.
 	AutoRouted *bool
 	// Iself keeps, in a user's own logs, only the iSelf requests made for the user.
 	Iself bool
-}
-
-func (f LogFilter) memberTokenIDsFor(userId int) ([]int, error) {
-	if !f.IncludeMemberKeys {
-		return nil, nil
-	}
-	return MemberProjectTokenIDs(userId)
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -836,7 +828,7 @@ func applyRetryFilter(tx *gorm.DB, column string, enabled bool) *gorm.DB {
 }
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	memberTokenIDs, err := filter.memberTokenIDsFor(userId)
+	memberTokenIDs, err := MemberProjectTokenIDs(userId)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -905,7 +897,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 // StreamUserLogs is StreamAllLogs for the logs a user sees, shaped like the
 // user log list.
 func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
-	memberTokenIDs, err := filter.memberTokenIDsFor(userId)
+	memberTokenIDs, err := MemberProjectTokenIDs(userId)
 	if err != nil {
 		return err
 	}
@@ -997,14 +989,13 @@ func buildConsumeLogStatQuery(startTimestamp int64, endTimestamp int64, modelNam
 
 // SumUsedQuota sums consume logs. username selects the logs listed under that
 // name; userID > 0 selects the logs that user sees, only its iSelf ones when
-// iselfOnly, and the business keys it takes part in as a member when
-// includeMemberKeys.
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, userID int, iselfOnly bool, includeMemberKeys bool, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool, requestId string) (stat Stat, err error) {
+// iselfOnly, and the business keys it takes part in as a member.
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, userID int, iselfOnly bool, tokenName string, channel int, group string, streamError bool, retry bool, autoRouted *bool, requestId string) (stat Stat, err error) {
 	var scope string
 	var scopeArgs []any
 	if userID > 0 {
 		var memberTokenIDs []int
-		if memberTokenIDs, err = (LogFilter{IncludeMemberKeys: includeMemberKeys}).memberTokenIDsFor(userID); err != nil {
+		if memberTokenIDs, err = MemberProjectTokenIDs(userID); err != nil {
 			return stat, err
 		}
 		scope, scopeArgs, err = userLogCondition(userID, iselfOnly, memberTokenIDs)

@@ -68,9 +68,12 @@ func usageIselfFromQuery(c *gin.Context) (iself bool, ok bool) {
 	return true, true
 }
 
-func usageMemberKeysFromQuery(c *gin.Context) bool {
-	value := c.Query("include_member_keys")
-	return value == "1" || value == "true"
+// usageKeyScopeFromQuery reads which of the caller's keys a self view counts. An
+// unknown value falls back to "all" rather than erroring, so an older console
+// keeps working. See model.UsageKeyScope for the meanings.
+func usageKeyScopeFromQuery(c *gin.Context) model.UsageKeyScope {
+	scope, _ := model.ParseUsageKeyScope(c.Query("key_scope"))
+	return scope
 }
 
 func usagePlatformFromQuery(c *gin.Context) string {
@@ -288,15 +291,15 @@ func GetSelfUsageAnalytics(c *gin.Context) {
 		return
 	}
 	data, err := model.GetUsageAnalytics(model.UsageAnalyticsParams{
-		Start:             start,
-		End:               end,
-		GroupBy:           groupBy,
-		ModelName:         c.Query("model"),
-		UserID:            userID,
-		Platform:          usagePlatformFromQuery(c),
-		TokenID:           usageTokenIDFromQuery(c),
-		Iself:             iself,
-		IncludeMemberKeys: usageMemberKeysFromQuery(c),
+		Start:     start,
+		End:       end,
+		GroupBy:   groupBy,
+		ModelName: c.Query("model"),
+		UserID:    userID,
+		Platform:  usagePlatformFromQuery(c),
+		TokenID:   usageTokenIDFromQuery(c),
+		Iself:     iself,
+		KeyScope:  usageKeyScopeFromQuery(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -369,13 +372,13 @@ func GetSelfPeakTPM(c *gin.Context) {
 		return
 	}
 	points, err := model.GetPeakTPM(model.PeakTPMParams{
-		Start:             start,
-		End:               end,
-		ModelName:         c.Query("model"),
-		UserID:            userID,
-		TokenID:           usageTokenIDFromQuery(c),
-		Iself:             iself,
-		IncludeMemberKeys: usageMemberKeysFromQuery(c),
+		Start:     start,
+		End:       end,
+		ModelName: c.Query("model"),
+		UserID:    userID,
+		TokenID:   usageTokenIDFromQuery(c),
+		Iself:     iself,
+		KeyScope:  usageKeyScopeFromQuery(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)

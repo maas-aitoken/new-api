@@ -70,6 +70,8 @@ type Token struct {
 	ConfigLocked   bool   `json:"config_locked"`
 	GrantedGroups  string `json:"-" gorm:"type:text"`
 	ProjectMembers string `json:"-" gorm:"type:text"`
+	// ProjectEditors 是 ProjectMembers 的子集：在里面的成员能改配置和启停，不在的只读。
+	ProjectEditors string `json:"-" gorm:"type:text"`
 	// 配置的模型渠道
 	ModelChannels string `json:"-" gorm:"type:text"`
 	// 单日用量提醒
@@ -231,12 +233,11 @@ func (token *Token) Clean() {
 	token.Key = ""
 }
 
-// GetProjectMembers 解析 ProjectMembers 字段，返回去重的成员 user id 列表
-func (token *Token) GetProjectMembers() []int {
-	if token.ProjectMembers == "" {
+func parseMemberList(raw string) []int {
+	if raw == "" {
 		return nil
 	}
-	parts := strings.Split(token.ProjectMembers, projectMemberSeparator)
+	parts := strings.Split(raw, projectMemberSeparator)
 	members := make([]int, 0, len(parts))
 	seen := make(map[int]struct{}, len(parts))
 	for _, part := range parts {
@@ -264,6 +265,28 @@ func (token *Token) GetProjectMembers() []int {
 	return members
 }
 
+func formatMemberList(ids []int) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	slices.Sort(ids)
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, strconv.Itoa(id))
+	}
+	return projectMemberSeparator + strings.Join(parts, projectMemberSeparator) + projectMemberSeparator
+}
+
+// GetProjectMembers 返回去重的成员 user id 列表
+func (token *Token) GetProjectMembers() []int {
+	return parseMemberList(token.ProjectMembers)
+}
+
+// GetProjectEditors 返回可编辑成员的 user id 列表
+func (token *Token) GetProjectEditors() []int {
+	return parseMemberList(token.ProjectEditors)
+}
+
 func (token *Token) SetProjectMembers(memberIds []int) error {
 	members := make([]int, 0, len(memberIds))
 	seen := make(map[int]struct{}, len(memberIds))
@@ -280,17 +303,25 @@ func (token *Token) SetProjectMembers(memberIds []int) error {
 		seen[id] = struct{}{}
 		members = append(members, id)
 	}
-	if len(members) == 0 {
-		token.ProjectMembers = ""
-		return nil
-	}
-	slices.Sort(members)
-	parts := make([]string, 0, len(members))
-	for _, id := range members {
-		parts = append(parts, strconv.Itoa(id))
-	}
-	token.ProjectMembers = projectMemberSeparator + strings.Join(parts, projectMemberSeparator) + projectMemberSeparator
+	token.ProjectMembers = formatMemberList(members)
 	return nil
+}
+
+func (token *Token) SetProjectEditors(editorIds []int) {
+	members := token.GetProjectMembers()
+	editors := make([]int, 0, len(editorIds))
+	seen := make(map[int]struct{}, len(editorIds))
+	for _, id := range editorIds {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if !slices.Contains(members, id) {
+			continue
+		}
+		seen[id] = struct{}{}
+		editors = append(editors, id)
+	}
+	token.ProjectEditors = formatMemberList(editors)
 }
 
 func projectMemberLikePattern(userId int) string {
@@ -314,6 +345,13 @@ func (token *Token) IsProjectMember(userId int) bool {
 		return false
 	}
 	return slices.Contains(token.GetProjectMembers(), userId)
+}
+
+func (token *Token) IsProjectEditor(userId int) bool {
+	if userId <= 0 || !token.IsProjectKey() {
+		return false
+	}
+	return slices.Contains(token.GetProjectEditors(), userId)
 }
 
 func MaskTokenKey(key string) string {
@@ -633,7 +671,7 @@ func (token *Token) Update() (err error) {
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
 		"allow_user_quota_query", "auto_preference", "scene", "description",
-		"routing_mode", "project_members", "model_channels",
+		"routing_mode", "project_members", "project_editors", "model_channels",
 		"user_id").Updates(token).Error
 }
 
@@ -923,6 +961,8 @@ func TokenRoleFor(token *Token, userId int) string {
 	switch {
 	case token.UserId == userId:
 		return common.TokenRoleOwner
+	case token.IsProjectEditor(userId):
+		return common.TokenRoleEditor
 	case token.IsProjectMember(userId):
 		return common.TokenRoleMember
 	default:

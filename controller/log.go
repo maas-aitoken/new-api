@@ -93,8 +93,6 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 		filter.ISelfEmail = c.Query("iself_email")
 	} else {
 		filter.Iself, _ = strconv.ParseBool(c.Query("iself"))
-		// The admin view already reads every account's logs.
-		filter.IncludeMemberKeys = usageMemberKeysFromQuery(c)
 	}
 	filter.StreamError, _ = strconv.ParseBool(c.Query("stream_error"))
 	if admin {
@@ -317,7 +315,7 @@ func GetLogsStat(c *gin.Context) {
 	if !ok || !validateLogSpecialFilterTimeRange(c, streamError, retry, startTimestamp, endTimestamp) {
 		return
 	}
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, 0, false, false, tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c), c.Query("request_id"))
+	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, 0, false, tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c), c.Query("request_id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -369,7 +367,7 @@ func GetLogsSelfStat(c *gin.Context) {
 		return
 	}
 	iselfOnly, _ := strconv.ParseBool(c.Query("iself"))
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, "", c.GetInt("id"), iselfOnly, usageMemberKeysFromQuery(c), tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c), c.Query("request_id"))
+	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, "", c.GetInt("id"), iselfOnly, tokenName, channel, group, streamError, retry, autoRoutedFromQuery(c), c.Query("request_id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
