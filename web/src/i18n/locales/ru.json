@@ -8909,6 +8909,12 @@
     "Failed to load Claude groups": "Не удалось загрузить группы Claude",
     "No Claude groups yet": "Групп Claude пока нет",
     "Retry #{{index}}": "Повтор #{{index}}",
-    "View error in usage logs": "Посмотреть ошибку в журналах использования"
+    "View error in usage logs": "Посмотреть ошибку в журналах использования",
+    "A business unit can only be granted for viewing data": "Бизнес-подразделение можно назначить только для просмотра данных",
+    "The selected quota tier does not exist or is disabled": "Выбранный уровень не существует или отключён",
+    "Quota managers are not enabled": "Ответственные за квоты не включены",
+    "You cannot change your own quota": "Нельзя менять собственную квоту",
+    "You do not manage this user's quota": "Вы не отвечаете за квоту этого пользователя",
+    "This quota tier is above what you can set": "Этот уровень выше, чем вы можете задать"
   }
 }

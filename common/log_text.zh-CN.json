@@ -664,6 +664,7 @@
   "loadFromURL: initiating download": "loadFromURL: 开始下载",
   "loadFromURL: reading response body": "loadFromURL: 读取响应体",
   "loaded %d settings from Consul KV": "已从 Consul KV 加载 %d 项配置",
+  "locked quota reset": "锁定额度月初重置",
   "manual topup": "管理员补单",
   "memory cache enabled": "已启用内存缓存",
   "midjourney response body: %s": "Midjourney 响应体: %s",

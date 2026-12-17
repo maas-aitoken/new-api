@@ -8909,6 +8909,12 @@
     "Failed to load Claude groups": "Échec du chargement des groupes Claude",
     "No Claude groups yet": "Aucun groupe Claude",
     "Retry #{{index}}": "Nouvelle tentative #{{index}}",
-    "View error in usage logs": "Voir l'erreur dans les journaux d'utilisation"
+    "View error in usage logs": "Voir l'erreur dans les journaux d'utilisation",
+    "A business unit can only be granted for viewing data": "Une unité commerciale ne peut être attribuée que pour consulter les données",
+    "The selected quota tier does not exist or is disabled": "Le palier choisi n'existe pas ou est désactivé",
+    "Quota managers are not enabled": "Les responsables du quota ne sont pas activés",
+    "You cannot change your own quota": "Vous ne pouvez pas modifier votre propre quota",
+    "You do not manage this user's quota": "Vous ne gérez pas le quota de cet utilisateur",
+    "This quota tier is above what you can set": "Ce palier dépasse ce que vous pouvez définir"
   }
 }

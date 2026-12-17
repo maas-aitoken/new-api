@@ -52,7 +52,7 @@ func setupProjectViewDB(t *testing.T) *gorm.DB {
 	// users/permissions 配的两种授权。
 	require.NoError(t, db.AutoMigrate(
 		&model.User{}, &model.UserLeader{},
-		&model.UserDataScope{}, &model.UserDataScopeOrg{},
+		&model.UserDataScope{}, &model.UserDataScopeOrg{}, &model.UserQuotaManagerUser{}, &model.UserQuotaManagerOrg{},
 	))
 
 	for id, name := range map[int]string{

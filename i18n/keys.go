@@ -138,6 +138,26 @@ const (
 	MsgNotifyQuotaAutoLeader     = "notify.quota_auto_increased_leader" // the same raise as told to the TL
 	MsgNotifyQuotaUnlimited      = "notify.quota_unlimited"
 	MsgNotifyQuotaUsageAlert     = "notify.quota_usage_alert"
+
+	// Quota manager notices (quota_tier_setting.managers_enabled)
+	MsgNotifyQuotaAutoLeaderManage        = "notify.quota_auto_increased_leader_manage"
+	MsgNotifyQuotaUsageAlertLocked        = "notify.quota_usage_alert_locked"
+	MsgNotifyQuotaTierLocked              = "notify.quota_tier_locked"
+	MsgNotifyQuotaTierLockedLeader        = "notify.quota_tier_locked_leader"
+	MsgNotifyQuotaPolicyChanged           = "notify.quota_policy_changed"
+	MsgNotifyQuotaPolicyChangedLeader     = "notify.quota_policy_changed_leader"
+	MsgNotifyQuotaPolicyLocked            = "notify.quota_policy_locked"
+	MsgNotifyQuotaPolicyUnlocked          = "notify.quota_policy_unlocked"
+	MsgNotifyQuotaIncreaseRequestedLeader = "notify.quota_increase_requested_leader"
+	MsgNotifyQuotaTierDropped             = "notify.quota_tier_dropped"
+	MsgNotifyQuotaActorAdmin              = "notify.quota_actor_admin"      // an administrator who does not manage the member
+	MsgNotifyQuotaIncreasedManage         = "notify.quota_increased_manage" // with quota managers: says where to change it
+	MsgNotifyQuotaIncreasedFirstManage    = "notify.quota_increased_first_manage"
+	MsgNotifyQuotaContact                 = "notify.quota_contact"
+	MsgNotifyQuotaContactSeparator        = "notify.quota_contact_separator"
+	MsgNotifyQuotaContactAdmin            = "notify.quota_contact_admin"
+	// MsgQuotaTierLocked is the error a locked user's API client gets, in the client's language.
+	MsgQuotaTierLocked = "quota.tier_locked"
 )
 
 // Resource pool water level notices sent to the WeCom group bot, in

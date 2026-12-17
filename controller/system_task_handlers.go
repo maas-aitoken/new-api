@@ -130,12 +130,20 @@ func (subscriptionUsageAlertHandler) Interval() time.Duration { return 10 * time
 func (subscriptionUsageAlertHandler) NewPayload() any { return nil }
 
 func (subscriptionUsageAlertHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	raised, err := service.RaiseUsedUpQuotaTiers(ctx)
+	// Before the raise run, so a lock lifted by a reset or a raise notifies again next time.
+	err := model.ClearLiftedQuotaTierLockAlerts()
+	raised, raiseErr := service.RaiseUsedUpQuotaTiers(ctx)
+	err = errors.Join(err, raiseErr)
 	result := map[string]any{"increase": raised}
 	if ctx.Err() == nil {
 		alerts, alertErr := service.NotifySubscriptionUsage(ctx)
 		result["usage_alert"] = alerts
 		err = errors.Join(err, alertErr)
+	}
+	if ctx.Err() == nil {
+		drops, dropErr := service.NotifyQuotaTierDrops(ctx)
+		result["tier_drop"] = drops
+		err = errors.Join(err, dropErr)
 	}
 	status := model.SystemTaskStatusSucceeded
 	if err != nil {

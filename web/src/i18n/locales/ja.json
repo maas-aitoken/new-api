@@ -8909,6 +8909,12 @@
     "Failed to load Claude groups": "Claude グループの読み込みに失敗しました",
     "No Claude groups yet": "Claude グループはまだありません",
     "Retry #{{index}}": "再試行 #{{index}}",
-    "View error in usage logs": "使用ログでエラーを確認"
+    "View error in usage logs": "使用ログでエラーを確認",
+    "A business unit can only be granted for viewing data": "事業部はデータ閲覧のみ付与できます",
+    "The selected quota tier does not exist or is disabled": "選択したクォータ段階は存在しないか無効です",
+    "Quota managers are not enabled": "クォータ責任者は有効になっていません",
+    "You cannot change your own quota": "自分のクォータは変更できません",
+    "You do not manage this user's quota": "このユーザーのクォータ責任者ではありません",
+    "This quota tier is above what you can set": "この段階はあなたが設定できる上限を超えています"
   }
 }

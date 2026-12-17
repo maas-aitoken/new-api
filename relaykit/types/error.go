@@ -94,6 +94,8 @@ const (
 	// quota error
 	ErrorCodeInsufficientUserQuota      ErrorCode = "insufficient_user_quota"
 	ErrorCodePreConsumeTokenQuotaFailed ErrorCode = "pre_consume_token_quota_failed"
+	// ErrorCodeQuotaTierLocked: the used-up quota tier may not rise; nothing else may pay for it.
+	ErrorCodeQuotaTierLocked ErrorCode = "quota_tier_locked"
 )
 
 type NewAPIError struct {

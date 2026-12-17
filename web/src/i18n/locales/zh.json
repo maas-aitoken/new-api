@@ -8979,6 +8979,12 @@
     "Failed to load Claude groups": "加载 Claude 分组失败",
     "No Claude groups yet": "暂无 Claude 分组",
     "Retry #{{index}}": "重试 #{{index}}",
-    "View error in usage logs": "前往使用日志查看错误"
+    "View error in usage logs": "前往使用日志查看错误",
+    "A business unit can only be granted for viewing data": "事业部只能授权查看数据",
+    "The selected quota tier does not exist or is disabled": "所选额度档位不存在或已停用",
+    "Quota managers are not enabled": "未开启额度负责人",
+    "You cannot change your own quota": "不能调整自己的额度",
+    "You do not manage this user's quota": "你不是该用户的额度负责人",
+    "This quota tier is above what you can set": "该档位超过你可设置的最高额度"
   }
 }

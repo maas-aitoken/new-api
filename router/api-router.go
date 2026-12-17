@@ -186,6 +186,11 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.GET("/data-scopes/:manager_id", controller.GetUserDataScope)
 				adminRoute.PUT("/data-scopes/:manager_id", controller.UpdateUserDataScope)
 				adminRoute.DELETE("/data-scopes/:manager_id", controller.DeleteUserDataScope)
+				adminRoute.GET("/quota-managers", controller.ListQuotaManagerGrants)
+				adminRoute.GET("/quota-managers/:manager_id", controller.GetQuotaManagerGrant)
+				adminRoute.PUT("/quota-managers/:manager_id", controller.UpdateQuotaManagerGrant)
+				adminRoute.DELETE("/quota-managers/:manager_id", controller.DeleteQuotaManagerGrant)
+				adminRoute.POST("/quota-managers/:manager_id/preview", controller.PreviewQuotaManagerGrant)
 				adminRoute.GET("/:id/oauth/bindings", controller.GetUserOAuthBindingsByAdmin)
 				adminRoute.GET("/:id/tokens", controller.ListUserTokens)
 				adminRoute.DELETE("/:id/oauth/bindings/:provider_id", controller.UnbindCustomOAuthByAdmin)
@@ -445,6 +450,13 @@ func SetApiRouter(router *gin.Engine) {
 		overviewRoute.GET("/subscription", controller.GetSubscriptionSelf)
 		overviewRoute.GET("/quota-notices", controller.ListOverviewQuotaNotices)
 		overviewRoute.POST("/quota-increase", middleware.CriticalRateLimit(), controller.RequestSubscriptionQuotaIncrease)
+
+		// Team quota: the handlers allow a member's quota managers and administrators only.
+		quotaRoute := apiRouter.Group("/quota", middleware.UserAuth(), middleware.DisableCache())
+		quotaRoute.GET("/summary", controller.GetQuotaManagerSummary)
+		quotaRoute.GET("/members", controller.ListQuotaMembers)
+		quotaRoute.GET("/plans", controller.ListQuotaPlans)
+		quotaRoute.PUT("/members/:id", middleware.CriticalRateLimit(), controller.UpdateQuotaMember)
 
 		profileRoute := apiRouter.Group("/profile", middleware.UserAuth())
 		profileRoute.GET("/summary", controller.GetOverviewProfile)
