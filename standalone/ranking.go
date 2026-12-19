@@ -154,6 +154,7 @@ type FileConfig struct {
 	ContinuationTaskChange *float64                      `json:"continuation_task_change,omitempty"`
 	PreferenceWeights      autorouter.PreferenceWeights  `json:"preference_weights,omitempty"`
 	TopK                   int                           `json:"top_k,omitempty"`
+	FeedbackSampleRate     *float64                      `json:"feedback_sample_rate,omitempty"`
 	TaskModels             map[string][]string           `json:"task_models,omitempty"`
 	DefaultModels          []string                      `json:"default_models,omitempty"`
 	TaskScores             map[string]map[string]float64 `json:"task_scores,omitempty"`
@@ -222,6 +223,9 @@ func LoadConfigFile(path string, cfg *Config) error {
 	}
 	if fc.TopK > 0 {
 		cfg.TopK = fc.TopK
+	}
+	if fc.FeedbackSampleRate != nil {
+		cfg.FeedbackSampleRate = *fc.FeedbackSampleRate
 	}
 	if len(fc.TaskModels) > 0 || len(fc.DefaultModels) > 0 || len(fc.TaskScores) > 0 {
 		ranking := ShippedRanking()

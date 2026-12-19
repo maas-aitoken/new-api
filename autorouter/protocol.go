@@ -12,6 +12,9 @@ const (
 	// MaxSessionMemoBytes 限制外部策略委托网关在会话缓存中代存的自定义状态体积，
 	// 防止恶意或异常响应撑爆 Redis / 内存缓存。
 	MaxSessionMemoBytes = 2048
+
+	// MaxFeedbackMetaBytes 限制策略随反馈意图附带的诊断元数据体积。
+	MaxFeedbackMetaBytes = 2048
 )
 
 // EffortMode 表达策略对请求推理强度的处置意图，协议无关。
@@ -53,6 +56,7 @@ type CallerContext struct {
 	TokenID             int     `json:"token_id"`
 	EffectiveGroupRatio float64 `json:"effective_group_ratio"`
 	AutoPreference      string  `json:"auto_preference"`
+	FeedbackEligible    bool    `json:"feedback_eligible,omitempty"`
 }
 
 // InstructionPayload 是剥离客户端系统注入标签后的干净人类指令。
@@ -76,10 +80,13 @@ type SessionContext struct {
 
 // LastTurnLedger 记录本会话上一轮实际落地的路由。
 type LastTurnLedger struct {
-	Model      string `json:"model"`
-	Effort     string `json:"effort,omitempty"`
-	TaskType   string `json:"task_type,omitempty"`
-	Classified bool   `json:"classified,omitempty"`
+	Model            string   `json:"model"`
+	Effort           string   `json:"effort,omitempty"`
+	EffortMode       string   `json:"effort_mode,omitempty"`
+	TaskType         string   `json:"task_type,omitempty"`
+	Classified       bool     `json:"classified,omitempty"`
+	UserRating       int      `json:"user_rating,omitempty"`
+	UserFeedbackTags []string `json:"user_feedback_tags,omitempty"`
 }
 
 // CandidateRouteInfo 是单个通过令牌白名单、分组、定价与能力门控硬约束后的可行候选模型。
@@ -100,9 +107,37 @@ type RouteResponse struct {
 	TaskType      string         `json:"task_type,omitempty"`
 	// Reusable 表示这组决策可在同一条人类指令的后续请求里复用：网关记下它，
 	// 指令与上一条指令都不变时直接落地，不再调用策略。
-	Reusable    bool            `json:"reusable,omitempty"`
-	SessionMemo json.RawMessage `json:"session_memo,omitempty"`
-	Trace       json.RawMessage `json:"trace,omitempty"`
+	Reusable    bool                    `json:"reusable,omitempty"`
+	SessionMemo json.RawMessage         `json:"session_memo,omitempty"`
+	Trace       json.RawMessage         `json:"trace,omitempty"`
+	Feedback    *RouteFeedbackDirective `json:"feedback,omitempty"`
+}
+
+// RouteFeedbackDirective 是策略提出的反馈链接注入意图；网关按 Key 开关与终态护栏把关后执行。
+type RouteFeedbackDirective struct {
+	Request bool            `json:"request"`
+	Meta    json.RawMessage `json:"meta,omitempty"`
+}
+
+// FeedbackWebhookPayload 是用户确认提交评价后网关异步推往 POST /v1/feedback 的回流载荷。
+type FeedbackWebhookPayload struct {
+	Version         string          `json:"version"`
+	RouteRequestID  string          `json:"route_request_id"`
+	AnswerRequestID string          `json:"answer_request_id"`
+	StrategyID      string          `json:"strategy_id"`
+	ExperimentID    string          `json:"experiment_id,omitempty"`
+	Variant         string          `json:"variant,omitempty"`
+	TokenID         int             `json:"token_id"`
+	SessionID       string          `json:"session_id,omitempty"`
+	Model           string          `json:"model"`
+	Effort          string          `json:"effort,omitempty"`
+	TaskType        string          `json:"task_type,omitempty"`
+	Preference      string          `json:"preference,omitempty"`
+	Rating          int             `json:"rating"`
+	Tags            []string        `json:"tags,omitempty"`
+	Comment         string          `json:"comment,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+	SubmittedAt     int64           `json:"submitted_at"`
 }
 
 // DecisionItem 是有序备选队列中的单个 (模型, 思考强度) 决策。
