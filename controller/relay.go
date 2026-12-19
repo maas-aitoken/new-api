@@ -434,6 +434,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				defer responseHold.Abandon()
 			}
 
+			// 若算法策略请求在终态回复末尾插入路由反馈短链，则把尾插包装器挂在 ResponseHold 之内、
+			// requestplugin.Reply 之外：内容审查插件只看原始正文，拒答重试丢弃时自动回滚短码。
+			var finishAutoFeedback func(bool)
+			if service.ShouldInstallAutoFeedbackWriter(c) {
+				_, finishAutoFeedback = helper.InstallAutoFeedbackWriter(c, relayFormat, func() string {
+					return service.PrepareAutoFeedbackFooter(c)
+				})
+			}
+
 			// The request plugins' reply checks read the answer this attempt
 			// writes; without a reply instance nothing changes.
 			finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
@@ -448,8 +457,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				newAPIError = relayHandler(c, relayInfo)
 			}
 			finishReply()
+			if finishAutoFeedback != nil {
+				finishAutoFeedback(newAPIError != nil || relayInfo.SettledStreamError != nil)
+			}
 			if responseHold != nil {
 				newAPIError = responseHold.Finish(c, newAPIError)
+			}
+			if newAPIError != nil || relayInfo.SettledStreamError != nil {
+				service.RollbackAutoFeedback(c)
 			}
 		}()
 		if newAPIError != nil && newAPIError.GetErrorCode() == types.ErrorCodeUpstreamRefusal {
