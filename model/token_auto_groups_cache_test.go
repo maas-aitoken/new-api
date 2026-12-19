@@ -209,6 +209,59 @@ func TestTokenRoutingModeRoundTripsThroughRedisHashCache(t *testing.T) {
 	require.Error(t, err)
 }
 
+// AutoFeedbackDisabled 决定一把 Key 的 auto 回复末尾是否插入路由反馈链接，零值表示允许插入。
+// 缓存 MAC 覆盖整个 Token 结构：字段写进了结构却漏出 HSET，读出来恒为 false，
+// 拥有者关掉的开关在走缓存时就会失效。
+func TestTokenAutoFeedbackDisabledRoundTripsThroughRedisHashCache(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{
+		{name: "feedback allowed"},
+		{name: "feedback turned off by the owner", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := useUserCacheMiniRedis(t)
+			token := Token{Id: 50, UserId: 7, Key: "token-auto-feedback-cache-key-" + tc.name, Name: "auto-feedback-cache", AutoFeedbackDisabled: tc.disabled}
+
+			initialized, err := cacheInitToken(token)
+			require.NoError(t, err)
+			require.Equal(t, 1, initialized)
+			cached, err := cacheGetTokenByKey(token.Key)
+			require.NoError(t, err)
+			assert.Equal(t, tc.disabled, cached.AutoFeedbackDisabled)
+			assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)), "新字段占了 ARGV 位置，过期时间的下标要跟着后移")
+		})
+	}
+}
+
+func TestTokenUpdatesPersistAutoFeedbackDisabled(t *testing.T) {
+	truncateTables(t)
+	useUserCacheMiniRedis(t)
+	token := Token{
+		UserId:         7,
+		Key:            "token-auto-feedback-update-key",
+		Name:           "auto-feedback-update",
+		Status:         common.TokenStatusEnabled,
+		ExpiredTime:    -1,
+		UnlimitedQuota: true,
+	}
+	require.NoError(t, token.Insert())
+
+	// Update 与 AdminUpdateConfig 的 Select 都是手工维护的白名单，漏列字段会静默不落库。
+	token.AutoFeedbackDisabled = true
+	require.NoError(t, token.Update())
+	reloaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.True(t, reloaded.AutoFeedbackDisabled, "关闭反馈必须落库")
+
+	token.AutoFeedbackDisabled = false
+	require.NoError(t, token.AdminUpdateConfig())
+	reloaded, err = GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.False(t, reloaded.AutoFeedbackDisabled, "重新打开是零值，只有显式 Select 才写得了库")
+}
+
 func TestTokenUsesSmartRoutingOnlyForAnOfficeKeySetToSmart(t *testing.T) {
 	for _, tc := range []struct {
 		scene common.TokenScene

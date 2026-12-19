@@ -44,7 +44,9 @@ type tokenRequest struct {
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
 	// 指针区分“未传”和显式空串（空串表示用平台默认）：更新时未传则保留原值，
 	// 不认识这个字段的老客户端改令牌时不会把偏好清掉。
-	AutoPreference        *string                       `json:"auto_preference"`
+	AutoPreference *string `json:"auto_preference"`
+	// 智能路由响应末尾反馈链接开关：新建未传默认开启，更新未传保留原值。
+	AutoFeedbackEnabled   *bool                         `json:"auto_feedback_enabled"`
 	RoutingPreferenceMode *common.RoutingPreferenceMode `json:"routing_preference_mode"`
 	ProjectMembers        *[]int                        `json:"project_members"`
 	ProjectEditors        *[]int                        `json:"project_editors"`
@@ -102,7 +104,8 @@ func (r tokenRequest) validAutoPreference() bool {
 
 type tokenResponse struct {
 	*model.Token
-	AutoGroups []string `json:"auto_groups"`
+	AutoFeedbackEnabled bool     `json:"auto_feedback_enabled"`
+	AutoGroups          []string `json:"auto_groups"`
 	// GrantedGroups 管理员授权给这把 Key 的分组
 	GrantedGroups []string `json:"granted_groups,omitempty"`
 	// ModelChannels: 模型公开名 -> 锁定的 channel id 列表
@@ -176,13 +179,14 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 		}
 	}
 	return &tokenResponse{
-		Token:             &maskedToken,
-		AutoGroups:        autoGroups,
-		GrantedGroups:     token.GetGrantedGroups(),
-		ModelChannels:     channelMap,
-		ModelChannelNames: channelNames,
-		PreferenceMode:    token.GetRoutingPreferenceMode(),
-		EffectiveRPM:      effectiveTokenRPM(token.RPM),
+		Token:               &maskedToken,
+		AutoFeedbackEnabled: !token.AutoFeedbackDisabled,
+		AutoGroups:          autoGroups,
+		GrantedGroups:       token.GetGrantedGroups(),
+		ModelChannels:       channelMap,
+		ModelChannelNames:   channelNames,
+		PreferenceMode:      token.GetRoutingPreferenceMode(),
+		EffectiveRPM:        effectiveTokenRPM(token.RPM),
 	}
 }
 
@@ -809,6 +813,9 @@ func AddToken(c *gin.Context) {
 	if request.AutoPreference != nil {
 		cleanToken.AutoPreference = *request.AutoPreference
 	}
+	if request.AutoFeedbackEnabled != nil {
+		cleanToken.AutoFeedbackDisabled = !*request.AutoFeedbackEnabled
+	}
 	if !request.applyUserRateLimits(&cleanToken) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
@@ -955,6 +962,9 @@ func UpdateToken(c *gin.Context) {
 		}
 		if request.AutoPreference != nil {
 			cleanToken.AutoPreference = *request.AutoPreference
+		}
+		if request.AutoFeedbackEnabled != nil {
+			cleanToken.AutoFeedbackDisabled = !*request.AutoFeedbackEnabled
 		}
 		cleanToken.Group = token.Group
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
