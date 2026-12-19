@@ -32,6 +32,8 @@ const (
 	// ContextKeyTokenAutoPreference holds the token's capability/price preference for the "auto" model.
 	// It has nothing to do with the Scheduler's routing preference above.
 	ContextKeyTokenAutoPreference ContextKey = "token_auto_preference"
+	// ContextKeyTokenAutoFeedbackDisabled 为 true 时禁止在这把 Key 的 auto 响应末尾插入反馈链接（默认 false = 允许）。
+	ContextKeyTokenAutoFeedbackDisabled ContextKey = "token_auto_feedback_disabled"
 	// ContextKeyAutoRouted is true once the "auto" model has been resolved to a concrete model
 	// for this request, so the usage log can tell it apart from one that asked for that model.
 	ContextKeyAutoRouted ContextKey = "auto_routed"

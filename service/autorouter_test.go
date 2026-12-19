@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -9,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -17,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -729,4 +733,390 @@ func TestAutoRankedModelCountsDirectRequests(t *testing.T) {
 
 	setting.Enabled = false
 	assert.Empty(t, AutoRankedModel("coder"))
+}
+
+// captureAutoRouteFeedbacks 换掉反馈 writer 以截获异步落库的行，用法同 captureAutoRouteLogs。
+func captureAutoRouteFeedbacks(t *testing.T) func() []*model.AutoRouteFeedback {
+	t.Helper()
+	var mu sync.Mutex
+	var captured []*model.AutoRouteFeedback
+	previous := autoRouteFeedbacks.Load()
+	start := func() {
+		startEventWriter(&autoRouteFeedbacks, "test auto route feedback", "AUTO_ROUTE_FEEDBACK_TEST", func(batch []*model.AutoRouteFeedback) error {
+			mu.Lock()
+			captured = append(captured, batch...)
+			mu.Unlock()
+			return nil
+		})
+	}
+	start()
+	t.Cleanup(func() {
+		stopEventWriter(&autoRouteFeedbacks)
+		autoRouteFeedbacks.Store(previous)
+	})
+	return func() []*model.AutoRouteFeedback {
+		stopEventWriter(&autoRouteFeedbacks)
+		mu.Lock()
+		out := slices.Clone(captured)
+		mu.Unlock()
+		start()
+		return out
+	}
+}
+
+const (
+	feedbackInstruction = "把登录模块的单测补上"
+	// feedbackToolTurn 在同一条指令后追加上一轮的工具调用与结果，是 agent 循环里终态回答那一轮的请求形态。
+	feedbackToolTurn = `,{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"file body"}`
+)
+
+// feedbackBody 是带会话标识的 auto 对话请求；tail 追加在首条用户消息之后。
+func feedbackBody(session, tail string) string {
+	return `{"model":"auto","client_metadata":{"session_id":"` + session + `"},"messages":[{"role":"user","content":"` + feedbackInstruction + `"}` + tail + `]}`
+}
+
+func newFeedbackContext(tokenID int, requestID, body string) *gin.Context {
+	c := newAutoRouterContext(tokenID, body)
+	c.Set(common.RequestIdKey, requestID)
+	common.SetContextKey(c, constant.ContextKeyUserId, 42)
+	return c
+}
+
+// feedbackCode 取出尾注里的短码：尾注形如 .../api/f?c=<code>&v=1)。
+func feedbackCode(t *testing.T, footer string) string {
+	t.Helper()
+	_, query, found := strings.Cut(footer, autorouter.FeedbackPathPrefix)
+	require.True(t, found, "footer has no feedback link: %q", footer)
+	code, _, _ := strings.Cut(query, "&v=")
+	require.NotEmpty(t, code)
+	return code
+}
+
+// useFeedbackStrategy 注册一个每次都请求插入反馈链接的 mock 策略，并配好反馈短链根地址。
+// calls 记策略被调用的次数；eligible 记最近一次请求里的 caller.feedback_eligible；
+// seenRating 记最近一次请求里 session_context.last_turn.user_rating。
+func useFeedbackStrategy(t *testing.T, calls *atomic.Int32, eligible *atomic.Bool, seenRating *atomic.Int32) {
+	t.Helper()
+	useMockStrategy(t, "feedback_v1", []string{"coder"}, false, func(req *autorouter.RouteRequest) autorouter.RouteResponse {
+		calls.Add(1)
+		eligible.Store(req.Caller.FeedbackEligible)
+		seenRating.Store(0)
+		if req.SessionContext != nil && req.SessionContext.LastTurn != nil {
+			seenRating.Store(int32(req.SessionContext.LastTurn.UserRating))
+		}
+		return autorouter.RouteResponse{
+			TaskType: "code.build",
+			Reusable: true,
+			Decisions: []autorouter.DecisionItem{
+				{Model: "coder", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"},
+			},
+			Feedback: &autorouter.RouteFeedbackDirective{Request: true, Meta: json.RawMessage(`{"arm":"trial"}`)},
+		}
+	})
+	setting := autorouter_setting.GetAutoRouterSetting()
+	setting.FeedbackBaseURL = "https://maas.example.com"
+	setting.FeedbackCooldownSeconds = 0
+}
+
+func TestAutoFeedbackWaitsForTheFinalTurnOfAnAgentLoop(t *testing.T) {
+	var calls atomic.Int32
+	var eligible atomic.Bool
+	var seenRating atomic.Int32
+	useFeedbackStrategy(t, &calls, &eligible, &seenRating)
+	candidates := candidatesFrom(func(string) bool { return true }, "coder", "coder-xhigh")
+
+	// 第 1 步真正调用策略；agent 任务的第一步是工具调用，不会签发反馈链接。
+	first := newFeedbackContext(9971, "fb-route-1", feedbackBody("fb-sess-a", ""))
+	_, err := ResolveAutoModel(first, candidates)
+	require.NoError(t, err)
+	assert.True(t, eligible.Load(), "策略需要知道这次请求可以插入反馈链接")
+	assert.True(t, ShouldInstallAutoFeedbackWriter(first))
+
+	// 终态那一轮复用同轮路由，不再调用策略，反馈意图跟着路由一起带过来。
+	final := newFeedbackContext(9971, "fb-answer-15", feedbackBody("fb-sess-a", feedbackToolTurn))
+	_, err = ResolveAutoModel(final, candidates)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), calls.Load(), "终态轮复用同轮路由，不再调用策略")
+	require.True(t, ShouldInstallAutoFeedbackWriter(final), "工具步没有下发过的反馈意图，到终态轮仍然可用")
+
+	footer := PrepareAutoFeedbackFooter(final)
+	code := feedbackCode(t, footer)
+	rec, found := LookupAutoFeedbackRecord(code)
+	require.True(t, found)
+	assert.Equal(t, "fb-route-1", rec.RouteRequestID, "关联到写选路日志的那次请求")
+	assert.Equal(t, "fb-answer-15", rec.AnswerRequestID, "关联到实际给出回答的那次请求")
+	assert.Equal(t, "coder", rec.Model)
+	assert.Equal(t, "xhigh", rec.Effort)
+	assert.Equal(t, "feedback_v1", rec.StrategyID)
+	assert.Equal(t, 9971, rec.TokenID)
+	assert.Equal(t, "fb-sess-a", rec.SessionID)
+	assert.JSONEq(t, `{"arm":"trial"}`, string(rec.Meta))
+	assert.Contains(t, footer, "https://maas.example.com/api/f?c="+code+"&v=1")
+	assert.Contains(t, footer, "&v=-1")
+	assert.Empty(t, PrepareAutoFeedbackFooter(final), "同一条指令只签发一次")
+
+	// 同一条指令再来一轮：已经下发过，不再重复插入。
+	again := newFeedbackContext(9971, "fb-answer-16", feedbackBody("fb-sess-a", feedbackToolTurn))
+	_, err = ResolveAutoModel(again, candidates)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), calls.Load())
+	sess := getAutoRouteSession(again)
+	require.NotNil(t, sess)
+	assert.True(t, sess.feedbackRequested, "复用的路由仍然带着策略的反馈意图")
+	assert.True(t, sess.feedbackEmitted, "已下发的标记随同轮路由一起保存")
+	assert.False(t, ShouldInstallAutoFeedbackWriter(again))
+}
+
+func TestAutoFeedbackCooldownSpacesOutLinksPerSession(t *testing.T) {
+	var calls atomic.Int32
+	var eligible atomic.Bool
+	var seenRating atomic.Int32
+	useFeedbackStrategy(t, &calls, &eligible, &seenRating)
+	autorouter_setting.GetAutoRouterSetting().FeedbackCooldownSeconds = 60
+	candidates := candidatesFrom(func(string) bool { return true }, "coder", "coder-xhigh")
+
+	first := newFeedbackContext(9972, "fb-cooldown-1", feedbackBody("fb-sess-c", ""))
+	_, err := ResolveAutoModel(first, candidates)
+	require.NoError(t, err)
+	require.NotEmpty(t, PrepareAutoFeedbackFooter(first))
+
+	nextInstruction := strings.ReplaceAll(feedbackBody("fb-sess-c", ""), feedbackInstruction, "顺便修一下注册接口")
+	next := newFeedbackContext(9972, "fb-cooldown-2", nextInstruction)
+	_, err = ResolveAutoModel(next, candidates)
+	require.NoError(t, err)
+	assert.False(t, ShouldInstallAutoFeedbackWriter(next), "同一会话冷却期内不再插入，即使策略再次请求")
+
+	other := newFeedbackContext(9972, "fb-cooldown-3", strings.ReplaceAll(feedbackBody("fb-sess-d", ""), feedbackInstruction, "顺便修一下注册接口"))
+	_, err = ResolveAutoModel(other, candidates)
+	require.NoError(t, err)
+	assert.True(t, ShouldInstallAutoFeedbackWriter(other), "别的会话不受影响")
+}
+
+func TestAutoFeedbackWriterIsNotInstalledWhenTheRequestOptsOut(t *testing.T) {
+	candidates := candidatesFrom(func(string) bool { return true }, "coder", "coder-xhigh")
+	// 每个用例用各自的指令文本：同轮路由缓存按（令牌、策略、会话、指令）存取，
+	// 共用的话后面的用例会直接复用前面用例存下的路由。
+	for _, tt := range []struct {
+		name        string
+		instruction string
+		body        string
+		keyOff      bool
+		noBaseURL   bool
+		noRequest   bool
+	}{
+		{"key turned feedback off", "关掉反馈的 Key", "", true, false, false},
+		{"no feedback base URL configured", "没有配置反馈地址", "", false, true, false},
+		{"structured json answer", "只返回 JSON", `{"model":"auto","client_metadata":{"session_id":"fb-sess-e"},"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"只返回 JSON"}]}`, false, false, false},
+		{"strategy did not ask for feedback", "策略没有请求反馈", "", false, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := tt.body
+			if body == "" {
+				body = strings.ReplaceAll(feedbackBody("fb-sess-e", ""), feedbackInstruction, tt.instruction)
+			}
+			var calls atomic.Int32
+			var eligible atomic.Bool
+			var seenRating atomic.Int32
+			if tt.noRequest {
+				useMockStrategy(t, "feedback_v1", []string{"coder"}, false, func(*autorouter.RouteRequest) autorouter.RouteResponse {
+					return autorouter.RouteResponse{
+						TaskType:  "code.build",
+						Decisions: []autorouter.DecisionItem{{Model: "coder", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"}},
+					}
+				})
+				autorouter_setting.GetAutoRouterSetting().FeedbackBaseURL = "https://maas.example.com"
+			} else {
+				useFeedbackStrategy(t, &calls, &eligible, &seenRating)
+			}
+			if tt.noBaseURL {
+				saved := system_setting.ServerAddress
+				t.Cleanup(func() { system_setting.ServerAddress = saved })
+				system_setting.ServerAddress = ""
+				autorouter_setting.GetAutoRouterSetting().FeedbackBaseURL = ""
+			}
+
+			c := newFeedbackContext(9973, "fb-opt-out", body)
+			if tt.keyOff {
+				common.SetContextKey(c, constant.ContextKeyTokenAutoFeedbackDisabled, true)
+			}
+			_, err := ResolveAutoModel(c, candidates)
+			require.NoError(t, err)
+			assert.False(t, ShouldInstallAutoFeedbackWriter(c))
+			assert.Empty(t, PrepareAutoFeedbackFooter(c))
+			if !tt.noRequest {
+				assert.False(t, eligible.Load(), "策略被告知这次请求不会插入反馈链接")
+			}
+		})
+	}
+}
+
+func TestRollbackAutoFeedbackLetsARetryIssueANewLink(t *testing.T) {
+	var calls atomic.Int32
+	var eligible atomic.Bool
+	var seenRating atomic.Int32
+	useFeedbackStrategy(t, &calls, &eligible, &seenRating)
+	autorouter_setting.GetAutoRouterSetting().FeedbackCooldownSeconds = 60
+	candidates := candidatesFrom(func(string) bool { return true }, "coder", "coder-xhigh")
+
+	routed := newFeedbackContext(9974, "fb-rollback-1", feedbackBody("fb-sess-f", ""))
+	_, err := ResolveAutoModel(routed, candidates)
+	require.NoError(t, err)
+	code := feedbackCode(t, PrepareAutoFeedbackFooter(routed))
+	assert.False(t, ShouldInstallAutoFeedbackWriter(routed))
+
+	// 这次尝试被拒答重试丢弃：它签发的短码作废，冷却一并撤销。
+	RollbackAutoFeedback(routed)
+	_, found := LookupAutoFeedbackRecord(code)
+	assert.False(t, found, "被丢弃的尝试签发的短码不能再提交反馈")
+	assert.True(t, ShouldInstallAutoFeedbackWriter(routed), "重试成功的那次回答仍能带上反馈链接")
+	assert.NotEqual(t, code, feedbackCode(t, PrepareAutoFeedbackFooter(routed)))
+}
+
+func TestSubmitAutoFeedbackClosesTheLoop(t *testing.T) {
+	webhooks := make(chan autorouter.FeedbackWebhookPayload, 4)
+	authHeaders := make(chan string, 4)
+	var calls atomic.Int32
+	var seenRating atomic.Int32
+	// 同一个服务既回答 /v1/route，也接收推导出来的 /v1/feedback。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/route":
+			var req autorouter.RouteRequest
+			require.NoError(t, common.DecodeJson(r.Body, &req))
+			calls.Add(1)
+			seenRating.Store(0)
+			if req.SessionContext != nil && req.SessionContext.LastTurn != nil {
+				seenRating.Store(int32(req.SessionContext.LastTurn.UserRating))
+			}
+			raw, err := common.Marshal(autorouter.RouteResponse{
+				TaskType:  "code.build",
+				Reusable:  true,
+				Decisions: []autorouter.DecisionItem{{Model: "coder", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"}},
+				Feedback:  &autorouter.RouteFeedbackDirective{Request: true, Meta: json.RawMessage(`{"arm":"trial"}`)},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(raw)
+		case "/v1/feedback":
+			var payload autorouter.FeedbackWebhookPayload
+			require.NoError(t, common.DecodeJson(r.Body, &payload))
+			webhooks <- payload
+			authHeaders <- r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	setting := autorouter_setting.GetAutoRouterSetting()
+	saved := *setting
+	t.Cleanup(func() { *setting = saved })
+	setting.Enabled = true
+	setting.FeedbackBaseURL = "https://maas.example.com"
+	setting.FeedbackCooldownSeconds = 0
+	setting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "feedback_v1",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        srv.URL + "/v1/route",
+		TimeoutMs:       2000,
+		CandidateModels: []string{"coder"},
+	}}
+	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
+		ActiveStrategy:   "feedback_v1",
+		FallbackStrategy: autorouter_setting.FallbackDisabled,
+	}
+	setting.StrategyAPIKey = map[string]string{"feedback_v1": "fb-secret"}
+
+	collect := captureAutoRouteFeedbacks(t)
+	candidates := candidatesFrom(func(string) bool { return true }, "coder", "coder-xhigh")
+	routed := newFeedbackContext(9975, "fb-loop-route-1", feedbackBody("fb-sess-g", ""))
+	_, err := ResolveAutoModel(routed, candidates)
+	require.NoError(t, err)
+	code := feedbackCode(t, PrepareAutoFeedbackFooter(routed))
+
+	// 满意：落库并回流给策略，同轮路由照常复用。
+	up, err := SubmitAutoFeedback(code, model.AutoRouteFeedbackRatingUp, []string{"accurate", "accurate"}, " 很好 ")
+	require.NoError(t, err)
+	assert.Equal(t, 1, up.LatestRating)
+	assert.Equal(t, []string{"accurate"}, up.LatestTags, "重复标签去重")
+	assert.Equal(t, "很好", up.LatestComment)
+	select {
+	case payload := <-webhooks:
+		assert.Equal(t, "fb-loop-route-1", payload.RouteRequestID)
+		assert.Equal(t, "feedback_v1", payload.StrategyID)
+		assert.Equal(t, "coder", payload.Model)
+		assert.Equal(t, 1, payload.Rating)
+		assert.Equal(t, []string{"accurate"}, payload.Tags)
+		assert.Equal(t, "很好", payload.Comment)
+		assert.JSONEq(t, `{"arm":"trial"}`, string(payload.Meta))
+		assert.Equal(t, "Bearer fb-secret", <-authHeaders, "回流沿用策略的调用密钥")
+	case <-time.After(3 * time.Second):
+		t.Fatal("the strategy did not receive the feedback webhook")
+	}
+	rows := collect()
+	require.Len(t, rows, 1)
+	assert.Equal(t, "fb-loop-route-1", rows[0].RouteRequestId)
+	assert.Equal(t, "fb-loop-route-1", rows[0].AnswerRequestId)
+	assert.Equal(t, "coder", rows[0].Model)
+	assert.Equal(t, "xhigh", rows[0].Effort)
+	assert.Equal(t, "code.build", rows[0].TaskType)
+	assert.Equal(t, 42, rows[0].UserId)
+	assert.Equal(t, 9975, rows[0].TokenId)
+	assert.Equal(t, "feedback_v1", rows[0].StrategyId)
+	assert.Equal(t, 1, rows[0].Rating)
+	assert.JSONEq(t, `["accurate"]`, rows[0].Tags)
+	assert.Equal(t, "很好", rows[0].Comment)
+	assert.JSONEq(t, `{"arm":"trial"}`, rows[0].Meta)
+	ledger, found := loadAutoSessionLedger("feedback_v1", 9975, "fb-sess-g", autorouter.Instruction{Text: feedbackInstruction, Session: "fb-sess-g"})
+	require.True(t, found)
+	require.NotNil(t, ledger.LastTurn)
+	assert.Equal(t, 1, ledger.LastTurn.UserRating, "下一轮选路时策略能看到上一轮的评价")
+
+	reused := newFeedbackContext(9975, "fb-loop-reuse", feedbackBody("fb-sess-g", feedbackToolTurn))
+	_, err = ResolveAutoModel(reused, candidates)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), calls.Load(), "满意评价不打断同轮路由复用")
+
+	// 不佳：同轮路由缓存失效，下一次请求重新问策略，并带着 user_rating=-1。
+	_, err = SubmitAutoFeedback(code, model.AutoRouteFeedbackRatingDown, []string{"slow"}, "")
+	require.NoError(t, err)
+	rerouted := newFeedbackContext(9975, "fb-loop-reroute", feedbackBody("fb-sess-g", ""))
+	_, err = ResolveAutoModel(rerouted, candidates)
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), calls.Load(), "点踩后同一条指令不再沿用被点踩的路由")
+	assert.Equal(t, int32(-1), seenRating.Load(), "策略重新选路时看到上一轮被点踩")
+	select {
+	case payload := <-webhooks:
+		assert.Equal(t, -1, payload.Rating)
+		assert.Equal(t, []string{"slow"}, payload.Tags)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the strategy did not receive the down-vote webhook")
+	}
+	rows = collect()
+	require.Len(t, rows, 2, "改选或补标签追加新行，不覆盖旧行")
+	assert.Equal(t, -1, rows[1].Rating)
+
+	_, err = SubmitAutoFeedback("no-such-code", model.AutoRouteFeedbackRatingUp, nil, "")
+	assert.ErrorIs(t, err, ErrAutoFeedbackNotFound)
+	_, err = SubmitAutoFeedback(code, 0, nil, "")
+	assert.ErrorIs(t, err, ErrAutoFeedbackInvalid)
+}
+
+func TestResolveStrategyFeedbackURL(t *testing.T) {
+	for _, tt := range []struct {
+		name, endpoint, explicit, want string
+	}{
+		{"explicit endpoint wins", "http://svc:8310/custom/route", "http://elsewhere/fb", "http://elsewhere/fb"},
+		{"bare host derives the feedback path", "http://svc:8310", "", "http://svc:8310/v1/feedback"},
+		{"root path derives the feedback path", "http://svc:8310/", "", "http://svc:8310/v1/feedback"},
+		{"route path is replaced", "http://svc:8310/v1/route", "", "http://svc:8310/v1/feedback"},
+		{"custom path is not guessed", "http://svc:8310/custom/route", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, resolveStrategyFeedbackURL(autorouter_setting.StrategyConfig{
+				Endpoint:         tt.endpoint,
+				FeedbackEndpoint: tt.explicit,
+			}))
+		})
+	}
 }

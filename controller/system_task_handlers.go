@@ -286,7 +286,8 @@ func (autoRouteLogCleanupHandler) Type() string { return model.SystemTaskTypeAut
 
 func (autoRouteLogCleanupHandler) Enabled() bool {
 	retention := autorouter_setting.GetAutoRouterSetting().RouteLogRetention()
-	return model.HasAutoRouteLogsBefore(time.Now().Add(-retention).Unix())
+	before := time.Now().Add(-retention).Unix()
+	return model.HasAutoRouteLogsBefore(before) || model.HasAutoRouteFeedbacksBefore(before)
 }
 
 func (autoRouteLogCleanupHandler) Interval() time.Duration { return time.Hour }
@@ -295,10 +296,17 @@ func (autoRouteLogCleanupHandler) NewPayload() any { return nil }
 
 func (autoRouteLogCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	retention := autorouter_setting.GetAutoRouterSetting().RouteLogRetention()
-	deleted, err := model.CleanupAutoRouteLogs(ctx, time.Now().Add(-retention).Unix())
+	before := time.Now().Add(-retention).Unix()
+	deleted, err := model.CleanupAutoRouteLogs(ctx, before)
 	summary := map[string]any{"deleted": deleted}
 	if err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
+		return
+	}
+	feedbackDeleted, fbErr := model.CleanupAutoRouteFeedbacks(ctx, before)
+	summary["feedback_deleted"] = feedbackDeleted
+	if fbErr != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, fbErr)
 		return
 	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
