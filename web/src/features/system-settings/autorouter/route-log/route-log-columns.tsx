@@ -27,6 +27,9 @@ import { Button } from '@/components/ui/button'
 import { formatTimestampToDate } from '@/lib/format'
 
 import {
+  feedbackLabel,
+  feedbackNote,
+  feedbackTone,
   judgmentLabel,
   judgmentTone,
   outcomeLabel,
@@ -54,10 +57,19 @@ export function useRouteLogColumns(
       id: 'result',
       header: t('Result'),
       cell: (row) => (
-        <ToneBadge
-          tone={outcomeTone(row.outcome)}
-          label={outcomeLabel(t, row.outcome)}
-        />
+        <div className='flex flex-wrap items-center gap-1'>
+          <ToneBadge
+            tone={outcomeTone(row.outcome)}
+            label={outcomeLabel(t, row.outcome)}
+          />
+          {row.feedback ? (
+            <ToneBadge
+              tone={feedbackTone(row.feedback)}
+              label={feedbackLabel(t, row.feedback)}
+              title={feedbackNote(row.feedback) || undefined}
+            />
+          ) : null}
+        </div>
       ),
     },
   ]

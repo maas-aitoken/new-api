@@ -49,6 +49,8 @@ const baseSettings: AutoRouterSettings = {
   'autorouter_setting.traffic_policy': '{"active_strategy":"autorouter-v1"}',
   'autorouter_setting.route_log_mode': 'on',
   'autorouter_setting.route_log_retention_days': 7,
+  'autorouter_setting.feedback_base_url': '',
+  'autorouter_setting.feedback_cooldown_seconds': 60,
 }
 
 function Fixture(props: { values?: Partial<AutoRouterSettings> }) {
@@ -146,10 +148,64 @@ test('adding a strategy writes strategies and patches strategy_api_key when a ke
     key: 'autorouter_setting.strategies',
     value: expect.stringContaining('"id":"algo-team-b"'),
   })
+  // 没填反馈回调地址时不写这个字段，由网关从选路地址推导。
+  expect(api.put).toHaveBeenNthCalledWith(1, '/api/option/', {
+    key: 'autorouter_setting.strategies',
+    value: expect.not.stringContaining('feedback_endpoint'),
+  })
   expect(api.put).toHaveBeenNthCalledWith(2, '/api/option/', {
     key: 'autorouter_setting.strategy_api_key',
     value: '{"algo-team-b":"sk-b-1"}',
   })
+})
+
+test('a feedback endpoint entered for a strategy is saved with it', async () => {
+  const user = userEvent.setup()
+  mockStatus('option')
+  renderSection()
+
+  await user.click(await screen.findByRole('button', { name: 'Add strategy' }))
+  const dialog = await screen.findByRole('dialog')
+  await user.type(within(dialog).getByLabelText('Strategy ID'), 'algo-team-c')
+  await user.type(
+    within(dialog).getByLabelText('Route endpoint URL'),
+    'http://algo-c.internal:9000/v1/route'
+  )
+  await user.type(
+    within(dialog).getByLabelText('Feedback endpoint URL'),
+    'http://feedback.internal/ratings'
+  )
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'autorouter_setting.strategies',
+    value: expect.stringContaining(
+      '"feedback_endpoint":"http://feedback.internal/ratings"'
+    ),
+  })
+})
+
+test('a feedback endpoint that is not an http URL is refused and nothing is saved', async () => {
+  const user = userEvent.setup()
+  mockStatus('option')
+  renderSection()
+
+  await user.click(await screen.findByRole('button', { name: 'Add strategy' }))
+  const dialog = await screen.findByRole('dialog')
+  await user.type(within(dialog).getByLabelText('Strategy ID'), 'algo-team-d')
+  await user.type(
+    within(dialog).getByLabelText('Route endpoint URL'),
+    'http://algo-d.internal:9000/v1/route'
+  )
+  await user.type(
+    within(dialog).getByLabelText('Feedback endpoint URL'),
+    'feedback.internal/ratings'
+  )
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+  expect(await within(dialog).findByText('Must be an http or https URL')).toBeVisible()
+  expect(api.put).not.toHaveBeenCalled()
 })
 
 test('an auto retry limit above 100 is rejected on the field and nothing is saved', async () => {

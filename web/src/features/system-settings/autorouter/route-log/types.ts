@@ -25,6 +25,17 @@ export type RouteLogOutcome = 'routed' | 'failed'
  */
 export type RouteLogScope = 'all' | 'self'
 
+/** The user's rating of the routed answer, present once a feedback link was followed. */
+export type RouteFeedback = {
+  /** 1 is positive, -1 is negative. */
+  rating: number
+  tags?: string[]
+  comment?: string
+  answer_request_id?: string
+  /** Unix seconds. */
+  submitted_at: number
+}
+
 /** One row of the routing log list; the process itself is only in the detail. */
 export type RouteLogItem = {
   id: number
@@ -42,6 +53,7 @@ export type RouteLogItem = {
   effort: string
   preference: string
   jev_latency_ms: number
+  feedback?: RouteFeedback
 }
 
 export type RouteLogPage = {

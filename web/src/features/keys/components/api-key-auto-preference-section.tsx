@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 import {
   SideDrawerSection,
   SideDrawerSectionHeader,
+  sideDrawerSwitchItemClassName,
 } from '@/components/drawer-layout'
 import {
   FormControl,
@@ -39,6 +40,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 
 import type { ApiKeyFormValues } from '../lib'
 
@@ -131,6 +133,31 @@ export function ApiKeyAutoPreferenceSection(
               }
             </FormDescription>
             <FormMessage />
+          </FormItem>
+        )}
+      />
+
+      <FormField
+        control={props.form.control}
+        name='auto_feedback_enabled'
+        render={({ field }) => (
+          <FormItem className={sideDrawerSwitchItemClassName()}>
+            <div className='flex flex-col gap-0.5'>
+              <FormLabel className='text-sm'>
+                {t('Allow routing feedback')}
+              </FormLabel>
+              <FormDescription className='text-xs'>
+                {t(
+                  'When the routing service asks for it, a feedback link is appended to the final answer of this key, so users can rate the model auto picked.'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <Switch
+                checked={field.value}
+                onCheckedChange={field.onChange}
+              />
+            </FormControl>
           </FormItem>
         )}
       />

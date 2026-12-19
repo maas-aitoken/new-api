@@ -60,6 +60,7 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
 
   const [id, setId] = useState('')
   const [endpoint, setEndpoint] = useState('')
+  const [feedbackEndpoint, setFeedbackEndpoint] = useState('')
   const [timeoutMs, setTimeoutMs] = useState(
     String(DEFAULT_STRATEGY_TIMEOUT_MS)
   )
@@ -75,6 +76,7 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
     const init = props.initial
     setId(init?.id ?? '')
     setEndpoint(init?.endpoint ?? '')
+    setFeedbackEndpoint(init?.feedback_endpoint ?? '')
     setTimeoutMs(String(init?.timeout_ms ?? DEFAULT_STRATEGY_TIMEOUT_MS))
     setApiKeyEnv(init?.api_key_env ?? '')
     setApiKey('')
@@ -130,6 +132,11 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
       setError(t('Must not contain spaces or line breaks'))
       return
     }
+    const trimmedFeedbackEndpoint = feedbackEndpoint.trim()
+    if (trimmedFeedbackEndpoint && !isValidHttpUrl(trimmedFeedbackEndpoint)) {
+      setError(t('Must be an http or https URL'))
+      return
+    }
 
     const nextStrategy: AutoRouterStrategyConfig = {
       id: trimmedId,
@@ -137,6 +144,9 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
       endpoint: trimmedEndpoint,
       timeout_ms: parsedTimeout,
       ...(trimmedEnv ? { api_key_env: trimmedEnv } : {}),
+      ...(trimmedFeedbackEndpoint
+        ? { feedback_endpoint: trimmedFeedbackEndpoint }
+        : {}),
       ...(candidateModels.length > 0
         ? { candidate_models: candidateModels }
         : {}),
@@ -227,6 +237,24 @@ export function StrategyEditorDialog(props: StrategyEditorDialogProps) {
             placeholder='http://autorouterd:8310/v1/route'
             autoComplete='off'
           />
+        </div>
+
+        <div className='space-y-1.5'>
+          <Label htmlFor='autorouter-strategy-feedback-endpoint'>
+            {t('Feedback endpoint URL')}
+          </Label>
+          <Input
+            id='autorouter-strategy-feedback-endpoint'
+            value={feedbackEndpoint}
+            onChange={(e) => setFeedbackEndpoint(e.target.value)}
+            placeholder='http://autorouterd:8310/v1/feedback'
+            autoComplete='off'
+          />
+          <p className='text-muted-foreground text-xs'>
+            {t(
+              'Optional. Leave blank to derive it from the route endpoint: /v1/feedback on the same host.'
+            )}
+          </p>
         </div>
 
         <div className='grid gap-4 sm:grid-cols-2'>
