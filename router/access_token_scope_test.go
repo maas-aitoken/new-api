@@ -80,6 +80,10 @@ var accessTokenExemptRoutes = []string{
 	// The scheduler and autorouter catalogs use dedicated machine tokens.
 	"GET /api/scheduler/catalog",
 	"GET /api/autorouter/catalog",
+
+	// Short-code auto route feedback landing page & submission (authenticated by unguessable short code).
+	"GET /api/f",
+	"POST /api/f",
 }
 
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside

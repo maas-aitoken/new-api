@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -8,7 +9,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/autorouter"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 
 	"github.com/gin-gonic/gin"
@@ -175,4 +179,147 @@ func TestAutoRouteLogSelfStripsInternalGovernanceAndBlocksProbe(t *testing.T) {
 	assert.Contains(t, adminDetailRec.Body.String(), `"strategy_id":"autorouter_v1"`)
 	assert.Contains(t, adminDetailRec.Body.String(), `"shadow_x"`)
 	assert.Contains(t, adminDetailRec.Body.String(), `"secret_score"`)
+}
+
+// 从选路签发短码，到用户打开落地页、提交评价，再到选路日志上看到这条评价，走一遍完整链路。
+func TestAutoRouteFeedbackLandingPageSubmitAndRouteLogBadge(t *testing.T) {
+	db := setupAutoRouterControllerTest(t)
+	require.NoError(t, db.AutoMigrate(&model.AutoRouteFeedback{}))
+
+	// 一个每次都请求插入反馈链接的 mock 策略。
+	strategy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		raw, err := common.Marshal(autorouter.RouteResponse{
+			TaskType:  "code.build",
+			Reusable:  true,
+			Decisions: []autorouter.DecisionItem{{Model: "coder", EffortMode: autorouter.EffortModeSet, Effort: "xhigh"}},
+			Feedback:  &autorouter.RouteFeedbackDirective{Request: true, Meta: json.RawMessage(`{"arm":"trial"}`)},
+		})
+		require.NoError(t, err)
+		_, _ = w.Write(raw)
+	}))
+	t.Cleanup(strategy.Close)
+	setting := autorouter_setting.GetAutoRouterSetting()
+	setting.Enabled = true
+	setting.FeedbackBaseURL = "https://maas.example.com"
+	setting.FeedbackCooldownSeconds = 0
+	setting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "feedback_v1",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        strategy.URL,
+		TimeoutMs:       2000,
+		CandidateModels: []string{"coder"},
+	}}
+	setting.TrafficPolicy = autorouter_setting.TrafficPolicy{
+		ActiveStrategy:   "feedback_v1",
+		FallbackStrategy: autorouter_setting.FallbackDisabled,
+	}
+
+	// 真实选路一次并签发反馈短码。
+	body := `{"model":"auto","client_metadata":{"session_id":"ctl-feedback-session"},"messages":[{"role":"user","content":"把登录模块的单测补上"}]}`
+	routed, _ := gin.CreateTestContext(httptest.NewRecorder())
+	routed.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	storage, err := common.CreateBodyStorage([]byte(body))
+	require.NoError(t, err)
+	routed.Set(common.KeyBodyStorage, storage)
+	routed.Set(common.RequestIdKey, "ctl-feedback-route-1")
+	common.SetContextKey(routed, constant.ContextKeyTokenId, 9980)
+	common.SetContextKey(routed, constant.ContextKeyUserId, 42)
+	_, err = service.ResolveAutoModel(routed, service.AutoCandidates{
+		Serves:    func(string, bool) bool { return true },
+		Channels:  func(string) []int { return nil },
+		AllModels: func() []string { return []string{"coder", "coder-xhigh"} },
+	})
+	require.NoError(t, err)
+	footer := service.PrepareAutoFeedbackFooter(routed)
+	_, query, found := strings.Cut(footer, autorouter.FeedbackPathPrefix)
+	require.True(t, found, "footer has no feedback link: %q", footer)
+	code, _, _ := strings.Cut(query, "&v=")
+	require.NotEmpty(t, code)
+
+	engine := gin.New()
+	engine.GET("/api/f", GetAutoRouteFeedbackPage)
+	engine.POST("/api/f", PostAutoRouteFeedback)
+	engine.GET("/api/auto-route-logs/", func(c *gin.Context) { c.Set("id", 1); GetAutoRouteLogs(c) })
+	engine.GET("/api/auto-route-logs/:request_id", func(c *gin.Context) { c.Set("id", 1); GetAutoRouteLog(c) })
+	engine.GET("/api/auto-route-logs/self", func(c *gin.Context) { c.Set("id", 42); GetAutoRouteLogs(c) })
+	engine.GET("/api/auto-route-logs/self/:request_id", func(c *gin.Context) { c.Set("id", 42); GetAutoRouteLog(c) })
+	get := func(target string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		return rec
+	}
+
+	// 未知短码：404 的失效提示页。
+	missing := get("/api/f?c=no-such-code&v=1")
+	assert.Equal(t, http.StatusNotFound, missing.Code)
+	assert.Contains(t, missing.Body.String(), "反馈链接已失效")
+
+	// 落地页带上短码与初始评分，声明不被收录，而且打开它本身不写入任何评价。
+	landing := get("/api/f?c=" + code + "&v=-1")
+	require.Equal(t, http.StatusOK, landing.Code)
+	assert.Equal(t, "noindex, nofollow", landing.Header().Get("X-Robots-Tag"))
+	assert.Contains(t, landing.Header().Get("Content-Type"), "text/html")
+	assert.Contains(t, landing.Body.String(), "智能路由效果反馈")
+	assert.Contains(t, landing.Body.String(), code)
+	var before []model.AutoRouteFeedback
+	require.NoError(t, db.Find(&before).Error)
+	assert.Empty(t, before, "打开落地页不算提交，防止链接预览抓取误触")
+
+	submit := func(payload string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/f", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+	submitted := submit(`{"c":"` + code + `","v":-1,"tags":["slow"],"comment":"等了很久"}`)
+	require.Equal(t, http.StatusOK, submitted.Code)
+	assert.Contains(t, submitted.Body.String(), `"success":true`)
+
+	var rows []model.AutoRouteFeedback
+	require.NoError(t, db.Where("route_request_id = ?", "ctl-feedback-route-1").Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "ctl-feedback-route-1", rows[0].RouteRequestId)
+	assert.Equal(t, "ctl-feedback-route-1", rows[0].AnswerRequestId)
+	assert.Equal(t, -1, rows[0].Rating)
+	assert.JSONEq(t, `["slow"]`, rows[0].Tags)
+	assert.Equal(t, "等了很久", rows[0].Comment)
+	assert.Equal(t, "coder", rows[0].Model)
+	assert.Equal(t, "xhigh", rows[0].Effort)
+	assert.Equal(t, "feedback_v1", rows[0].StrategyId)
+	assert.Equal(t, 9980, rows[0].TokenId)
+	assert.Equal(t, 42, rows[0].UserId)
+	assert.JSONEq(t, `{"arm":"trial"}`, rows[0].Meta)
+
+	assert.Equal(t, http.StatusNotFound, submit(`{"c":"no-such-code","v":1}`).Code)
+	assert.Equal(t, http.StatusBadRequest, submit(`{"c":"`+code+`","v":0}`).Code)
+
+	// 选路日志按选路那次的 request_id 关联上这条评价。
+	require.NoError(t, db.Create(&model.AutoRouteLog{
+		CreatedAt: 1700000000,
+		RequestId: "ctl-feedback-route-1",
+		UserId:    42,
+		TokenId:   9980,
+		Outcome:   model.AutoRouteOutcomeRouted,
+		Model:     "coder",
+		Detail:    `{"result":{"model":"coder"}}`,
+	}).Error)
+
+	adminList := get("/api/auto-route-logs/")
+	require.Equal(t, http.StatusOK, adminList.Code)
+	assert.Contains(t, adminList.Body.String(), `"feedback":{"rating":-1`)
+	assert.Contains(t, adminList.Body.String(), `"arm":"trial"`, "管理员能看到策略附带的诊断信息")
+	adminDetail := get("/api/auto-route-logs/ctl-feedback-route-1")
+	require.Equal(t, http.StatusOK, adminDetail.Code)
+	assert.Contains(t, adminDetail.Body.String(), `"rating":-1`)
+	assert.Contains(t, adminDetail.Body.String(), "等了很久")
+
+	selfList := get("/api/auto-route-logs/self")
+	require.Equal(t, http.StatusOK, selfList.Code)
+	assert.Contains(t, selfList.Body.String(), `"feedback":{"rating":-1`, "用户看得到自己给出的评价")
+	assert.NotContains(t, selfList.Body.String(), "trial", "策略内部的诊断信息不对用户展示")
+	selfDetail := get("/api/auto-route-logs/self/ctl-feedback-route-1")
+	require.Equal(t, http.StatusOK, selfDetail.Code)
+	assert.Contains(t, selfDetail.Body.String(), `"rating":-1`)
+	assert.NotContains(t, selfDetail.Body.String(), "trial")
 }

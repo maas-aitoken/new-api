@@ -8,14 +8,21 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
 
+type autoRouteLogListItem struct {
+	model.AutoRouteLog
+	Feedback *service.AutoFeedbackView `json:"feedback,omitempty"`
+}
+
 // autoRouteLogView 是单条选路日志的响应：detail 是解码后的对象，而不是一段 JSON 文本。
 type autoRouteLogView struct {
 	model.AutoRouteLog
-	Detail map[string]any `json:"detail"`
+	Detail   map[string]any            `json:"detail"`
+	Feedback *service.AutoFeedbackView `json:"feedback,omitempty"`
 }
 
 // GetAutoRouteLogs 返回 auto 请求的选路日志列表，列表不带 detail。
@@ -75,8 +82,26 @@ func GetAutoRouteLogs(c *gin.Context) {
 			logs[i].RequestParams = stripInternalAutoParams(logs[i].RequestParams)
 		}
 	}
+	reqIDs := make([]string, 0, len(logs))
+	for _, item := range logs {
+		if item.RequestId != "" {
+			reqIDs = append(reqIDs, item.RequestId)
+		}
+	}
+	feedbackMap, fbErr := model.GetLatestAutoRouteFeedbacksByRouteRequestIds(reqIDs)
+	if fbErr != nil {
+		// 生产 CK 未建 auto_route_feedbacks 表前平滑降级，不影响选路日志正常浏览。
+		common.SysLog("failed to query auto route feedbacks for list: " + fbErr.Error())
+	}
+	items := make([]autoRouteLogListItem, len(logs))
+	for i, item := range logs {
+		items[i] = autoRouteLogListItem{AutoRouteLog: item}
+		if fb, ok := feedbackMap[item.RequestId]; ok {
+			items[i].Feedback = service.BuildAutoFeedbackView(fb, self)
+		}
+	}
 	common.ApiSuccess(c, gin.H{
-		"items":     logs,
+		"items":     items,
 		"total":     total,
 		"page":      pageInfo.GetPage(),
 		"page_size": pageInfo.GetPageSize(),
@@ -107,6 +132,11 @@ func GetAutoRouteLog(c *gin.Context) {
 		view.Detail = nil
 	} else if self && view.Detail != nil {
 		sanitizeSelfAutoRouteDetail(view.Detail)
+	}
+	if fb, fbFound, fbErr := model.GetLatestAutoRouteFeedbackByRequestId(log.RequestId); fbErr != nil {
+		common.SysLog("failed to query auto route feedback for detail: " + fbErr.Error())
+	} else if fbFound {
+		view.Feedback = service.BuildAutoFeedbackView(fb, self)
 	}
 	common.ApiSuccess(c, view)
 }
