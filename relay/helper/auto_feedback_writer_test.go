@@ -167,6 +167,23 @@ func TestAutoFeedbackWriterStreamOpenAIChat(t *testing.T) {
 		assert.Equal(t, "stop", frames[0].Get("choices.0.finish_reason").String())
 	})
 
+	t.Run("ignores the negative status gin Render passes", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Header("Content-Type", "text/event-stream")
+		w, finish := InstallAutoFeedbackWriter(c, types.RelayFormatOpenAI, func() string { return footer })
+		// helper.StringData 走 c.Render(-1, ...)，会先调 WriteHeader(-1)。
+		c.Writer.WriteHeader(-1)
+		_, _ = c.Writer.Write([]byte(`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}]}` + "\n\n"))
+		_, _ = c.Writer.Write([]byte(`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"))
+		_, _ = c.Writer.Write([]byte(`data: [DONE]` + "\n\n"))
+		finish(false)
+		require.True(t, w.Injected())
+		frames := decodedSSEFrames(t, rec.Body.String())
+		require.Len(t, frames, 3)
+		assert.Equal(t, footer, frames[1].Get("choices.0.delta.content").String())
+	})
+
 	t.Run("tool call turn is passed through untouched", func(t *testing.T) {
 		rec, w, write, finish := newStreamContext(t, types.RelayFormatOpenAI, footer)
 		write(`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"我来查一下"},"finish_reason":null}]}` + "\n\n")

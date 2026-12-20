@@ -114,6 +114,11 @@ func (w *AutoFeedbackWriter) Injected() bool {
 func (w *AutoFeedbackWriter) WriteHeader(code int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Gin 的 c.Render(-1, ...) 会先调 WriteHeader(-1)；gin 自己忽略非正状态码，
+	// 这里也必须忽略，否则模式判定会把 -1 当成非 2xx 并锁定为透传，整条流都不再插尾注。
+	if code <= 0 {
+		return
+	}
 	if w.wroteHead {
 		return
 	}
