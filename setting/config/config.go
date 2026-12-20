@@ -238,34 +238,23 @@ func updateConfigFromMap(config any, configMap map[string]string) error {
 			}
 			field.SetFloat(floatValue)
 		case reflect.Pointer:
-			// 处理指针类型
 			if strValue == "null" {
 				field.Set(reflect.Zero(field.Type()))
-			} else {
-				// 如果指针是 nil，需要先初始化
-				if field.IsNil() {
-					field.Set(reflect.New(field.Type().Elem()))
-				}
-				// 反序列化到指针指向的值
-				err := json.Unmarshal([]byte(strValue), field.Interface())
-				if err != nil {
-					continue
-				}
+				continue
 			}
-		case reflect.Map:
-			// json.Unmarshal merges into existing maps (keeps old keys that are
-			// absent from the new JSON). Allocate a fresh map so removed keys
-			// are properly cleared.
+			fresh := reflect.New(field.Type().Elem())
+			if err := json.Unmarshal([]byte(strValue), fresh.Interface()); err != nil {
+				continue
+			}
+			field.Set(fresh)
+		case reflect.Map, reflect.Slice, reflect.Struct:
+			// JSON 选项是整块替换语义：解码到全新的零值。直接解码到现有值会合并，
+			// 新 JSON 里删掉的字段（如关闭后的 traffic_policy.experiment）会留在内存里。
 			fresh := reflect.New(field.Type())
 			if err := json.Unmarshal([]byte(strValue), fresh.Interface()); err != nil {
 				continue
 			}
 			field.Set(fresh.Elem())
-		case reflect.Slice, reflect.Struct:
-			err := json.Unmarshal([]byte(strValue), field.Addr().Interface())
-			if err != nil {
-				continue
-			}
 		}
 	}
 
