@@ -246,7 +246,19 @@ func updateConfigFromMap(config any, configMap map[string]string) error {
 			if err := json.Unmarshal([]byte(strValue), fresh.Interface()); err != nil {
 				continue
 			}
-			field.Set(fresh)
+			if field.IsNil() {
+				field.Set(fresh)
+				continue
+			}
+			// 保留已有指针身份：配置对象可能被包级变量别名引用（如 groupRatioMap 与
+			// GroupRatioSetting.GroupRatio 是同一个 *RWMap），换指针会让别名读不到新值。
+			if _, custom := field.Interface().(json.Unmarshaler); custom {
+				_ = json.Unmarshal([]byte(strValue), field.Interface())
+				continue
+			}
+			// 普通指针元素按整块替换语义清零后再解码，省略字段不会残留旧值。
+			field.Elem().Set(reflect.Zero(field.Type().Elem()))
+			_ = json.Unmarshal([]byte(strValue), field.Interface())
 		case reflect.Map, reflect.Slice, reflect.Struct:
 			// JSON 选项是整块替换语义：解码到全新的零值。直接解码到现有值会合并，
 			// 新 JSON 里删掉的字段（如关闭后的 traffic_policy.experiment）会留在内存里。

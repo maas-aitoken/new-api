@@ -128,3 +128,23 @@ func TestUpdateConfigFromMap_ObjectReplacement(t *testing.T) {
 	assert.Empty(t, cfg.TrafficPolicy.Allowlist)
 	assert.Equal(t, "s1", cfg.TrafficPolicy.ActiveStrategy)
 }
+
+type testPointerTarget struct {
+	A string `json:"a"`
+	B string `json:"b"`
+}
+
+type testConfigWithPointer struct {
+	Target *testPointerTarget `json:"target"`
+}
+
+func TestUpdateConfigFromMap_PointerIdentityAndReplacement(t *testing.T) {
+	target := &testPointerTarget{A: "a", B: "b"}
+	cfg := &testConfigWithPointer{Target: target}
+	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{
+		"target": `{"a":"next"}`,
+	}))
+	assert.Same(t, target, cfg.Target, "已有指针身份必须保留，包级别名才能读到新值")
+	assert.Equal(t, "next", target.A)
+	assert.Empty(t, target.B, "新 JSON 省略的字段不能残留旧值")
+}
