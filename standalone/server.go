@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"slices"
@@ -62,6 +63,8 @@ type Config struct {
 	PreferenceWeights      autorouter.PreferenceWeights
 	Ranking                *Ranking
 	TopK                   int
+	// FeedbackSampleRate 控制对满足条件的请求按概率要求网关插入效果反馈链接（0 关闭，1 全量，默认 0）。
+	FeedbackSampleRate float64
 
 	HTTPClient *http.Client
 	// Logger 接收每个请求的选路摘要和 jev 失败，默认是写 stdout 的 JSON 日志。
@@ -261,7 +264,7 @@ func (s *Service) healthSnapshot(ok bool) HealthStatus {
 	return out
 }
 
-// Handler 返回标准 HTTP 路由处理器（GET /healthz、GET /readyz 与 POST /v1/route）。
+// Handler 返回标准 HTTP 路由处理器（GET /healthz、GET /readyz、POST /v1/route 与 POST /v1/feedback）。
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -282,7 +285,20 @@ func (s *Service) Handler() http.Handler {
 		_, _ = w.Write(raw)
 	})
 	mux.HandleFunc("/v1/route", s.handleRouteHTTP)
+	mux.HandleFunc("/v1/feedback", s.handleFeedbackHTTP)
 	return mux
+}
+
+func (s *Service) authorizeRequest(r *http.Request) bool {
+	expected := strings.TrimSpace(s.cfg.ServerAPIKey)
+	if expected == "" {
+		return true
+	}
+	provided, ok := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+	provided = strings.TrimSpace(provided)
+	expSum := sha256.Sum256([]byte(expected))
+	prvSum := sha256.Sum256([]byte(provided))
+	return ok && provided != "" && subtle.ConstantTimeCompare(prvSum[:], expSum[:]) == 1
 }
 
 func (s *Service) handleRouteHTTP(w http.ResponseWriter, r *http.Request) {
@@ -290,15 +306,9 @@ func (s *Service) handleRouteHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
 		return
 	}
-	if expected := strings.TrimSpace(s.cfg.ServerAPIKey); expected != "" {
-		provided, ok := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
-		provided = strings.TrimSpace(provided)
-		expSum := sha256.Sum256([]byte(expected))
-		prvSum := sha256.Sum256([]byte(provided))
-		if !ok || provided == "" || subtle.ConstantTimeCompare(prvSum[:], expSum[:]) != 1 {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
+	if !s.authorizeRequest(r) {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxInboundRequestBytes))
 	if err != nil {
@@ -310,6 +320,10 @@ func (s *Service) handleRouteHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid JSON request"}`, http.StatusBadRequest)
 		return
 	}
+	// v2.2 协议仅通过 X-Request-Id 请求头传递 request_id，body 中省略时从请求头回填，保证 trace 与日志同源。
+	if strings.TrimSpace(req.RequestID) == "" {
+		req.RequestID = strings.TrimSpace(r.Header.Get("X-Request-Id"))
+	}
 	resp := s.Route(r.Context(), &req)
 	encoded, err := jsonx.Marshal(resp)
 	if err != nil {
@@ -319,6 +333,59 @@ func (s *Service) handleRouteHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(encoded)
+}
+
+func (s *Service) handleFeedbackHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authorizeRequest(r) {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxInboundRequestBytes))
+	if err != nil {
+		http.Error(w, `{"error":"failed to read request"}`, http.StatusBadRequest)
+		return
+	}
+	var payload autorouter.FeedbackWebhookPayload
+	if err := jsonx.Unmarshal(body, &payload); err != nil {
+		http.Error(w, `{"error":"invalid JSON request"}`, http.StatusBadRequest)
+		return
+	}
+	if payload.RouteRequestID == "" {
+		payload.RouteRequestID = strings.TrimSpace(r.Header.Get("X-Request-Id"))
+	}
+	s.cfg.Logger.Info("auto feedback received",
+		"route_request_id", payload.RouteRequestID,
+		"answer_request_id", payload.AnswerRequestID,
+		"strategy_id", payload.StrategyID,
+		"experiment_id", payload.ExperimentID,
+		"variant", payload.Variant,
+		"token_id", payload.TokenID,
+		"model", payload.Model,
+		"effort", payload.Effort,
+		"task_type", payload.TaskType,
+		"rating", payload.Rating,
+		"tags", payload.Tags,
+		"comment", payload.Comment,
+		"meta", string(payload.Meta),
+		"submitted_at", payload.SubmittedAt,
+	)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+func (s *Service) shouldRequestFeedback(req *autorouter.RouteRequest) bool {
+	if req == nil || !req.Caller.FeedbackEligible || s.cfg.FeedbackSampleRate <= 0 {
+		return false
+	}
+	if s.cfg.FeedbackSampleRate >= 1 {
+		return true
+	}
+	return rand.Float64() < s.cfg.FeedbackSampleRate
 }
 
 // Route 基于 V2.1 请求与本地同步的 Catalog 快照执行完整内置选路算法。
@@ -474,7 +541,8 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 		}
 
 		effPrev := previous
-		if effPrev != nil && !previousClassified && decision.Classified() {
+		dislikedPrevious := req.SessionContext != nil && req.SessionContext.LastTurn != nil && req.SessionContext.LastTurn.UserRating < 0
+		if effPrev != nil && (dislikedPrevious || (!previousClassified && decision.Classified())) {
 			effPrev = nil
 			previousRecord.Ignored = true
 		}
@@ -638,12 +706,27 @@ func (s *Service) Route(ctx context.Context, req *autorouter.RouteRequest) autor
 	}
 	logRoute(s.cfg.Logger, record)
 
+	var feedback *autorouter.RouteFeedbackDirective
+	if s.shouldRequestFeedback(req) {
+		metaBytes, _ := jsonx.Marshal(map[string]any{
+			"engine":   traceEngine,
+			"judgment": judgment,
+			"source":   source,
+			"profile":  route.Profile,
+		})
+		feedback = &autorouter.RouteFeedbackDirective{
+			Request: true,
+			Meta:    metaBytes,
+		}
+	}
+
 	return autorouter.RouteResponse{
 		Decisions:   decisions,
 		TaskType:    taskType,
 		Reusable:    reusable,
 		SessionMemo: memoBytes,
 		Trace:       traceBytes,
+		Feedback:    feedback,
 	}
 }
 

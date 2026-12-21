@@ -629,3 +629,83 @@ func TestRouteTraceKeepsJevErrorBodiesOut(t *testing.T) {
 	assert.NotContains(t, string(resp.Trace), req.Instruction.Text, "jev 回显的指令不能进留痕")
 	assert.NotContains(t, logs.String(), req.Instruction.Text, "jev 回显的指令不能进日志")
 }
+
+func TestHandlerReadsXRequestIDAndSupportsFeedbackLoop(t *testing.T) {
+	catalogURL, jevURL := newCatalogAndJev(t)
+	logger, logs := newBufferLogger()
+	svc := NewService(Config{
+		GatewayBaseURL:     catalogURL,
+		CatalogToken:       "cat-tok-xyz",
+		ServerAPIKey:       "route-rpc-secret",
+		JevEndpoint:        jevURL,
+		FeedbackSampleRate: 1.0,
+		Logger:             logger,
+	})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+	srv := httptest.NewServer(svc.Handler())
+	t.Cleanup(srv.Close)
+
+	// 1. body 不带 request_id 时必须从 X-Request-Id 头读取并写入 trace；feedback_eligible=true 时返回 feedback.request=true。
+	reqPayload := newTestRequest()
+	reqPayload.RequestID = ""
+	reqPayload.Caller.FeedbackEligible = true
+	raw, err := jsonx.Marshal(reqPayload)
+	require.NoError(t, err)
+
+	httpReq, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/route", strings.NewReader(string(raw)))
+	require.NoError(t, err)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer route-rpc-secret")
+	httpReq.Header.Set("X-Request-Id", "hdr-req-20261219")
+	respHTTP, err := http.DefaultClient.Do(httpReq)
+	require.NoError(t, err)
+	defer respHTTP.Body.Close()
+	require.Equal(t, http.StatusOK, respHTTP.StatusCode)
+
+	var routeResp autorouter.RouteResponse
+	require.NoError(t, jsonx.Unmarshal(readAll(t, respHTTP.Body), &routeResp))
+	trace := decodeTrace(t, routeResp)
+	assert.Equal(t, "hdr-req-20261219", trace.RequestID, "v2.2 协议通过 X-Request-Id 头传递 request_id")
+	require.NotNil(t, routeResp.Feedback)
+	assert.True(t, routeResp.Feedback.Request)
+
+	// 2. feedback_eligible=false 时不下发 feedback.request。
+	ineligible := newTestRequest()
+	ineligible.Caller.FeedbackEligible = false
+	assert.Nil(t, svc.Route(context.Background(), ineligible).Feedback)
+
+	// 3. POST /v1/feedback 校验 Bearer 密钥并记录结构化评价日志。
+	fbBody := `{"version":"v2.2","route_request_id":"hdr-req-20261219","answer_request_id":"ans-1","strategy_id":"autorouterd","model":"coder-pro","rating":-1,"tags":["slow"],"comment":"太慢"}`
+	unauth, err := http.Post(srv.URL+"/v1/feedback", "application/json", strings.NewReader(fbBody))
+	require.NoError(t, err)
+	defer unauth.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, unauth.StatusCode)
+
+	fbReq, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/feedback", strings.NewReader(fbBody))
+	require.NoError(t, err)
+	fbReq.Header.Set("Content-Type", "application/json")
+	fbReq.Header.Set("Authorization", "Bearer route-rpc-secret")
+	fbResp, err := http.DefaultClient.Do(fbReq)
+	require.NoError(t, err)
+	defer fbResp.Body.Close()
+	require.Equal(t, http.StatusOK, fbResp.StatusCode)
+	assert.Contains(t, logs.String(), "auto feedback received")
+	assert.Contains(t, logs.String(), "hdr-req-20261219")
+
+	// 4. last_turn.user_rating < 0 时打断同任务延续，不再沿用被点踩的上一轮模型。
+	rerouteReq := newTestRequest()
+	rerouteReq.Instruction.Previous = "上一条任务"
+	rerouteReq.SessionContext = &autorouter.SessionContext{
+		LastTurn: &autorouter.LastTurnLedger{
+			Model:      "coder-lite",
+			TaskType:   "code.build",
+			Effort:     "high",
+			Classified: true,
+			UserRating: -1,
+		},
+	}
+	rerouteResp := svc.Route(context.Background(), rerouteReq)
+	rerouteTrace := decodeTrace(t, rerouteResp)
+	require.NotNil(t, rerouteTrace.Input.Previous)
+	assert.True(t, rerouteTrace.Input.Previous.Ignored, "负反馈应忽略上一轮延续，交给榜单重选")
+}

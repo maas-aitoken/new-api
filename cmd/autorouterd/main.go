@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -65,6 +66,7 @@ func resolveStartupConfig(args []string, lookupEnv func(string) (string, bool)) 
 	jevModel := fs.String("jev-model", "", "JEV classifier model (or JEV_MODEL)")
 	jevAPIKey := fs.String("jev-api-key", "", "JEV classifier API key (or JEV_API_KEY)")
 	jevTimeout := fs.Duration("jev-timeout", 4*time.Second, "JEV classify timeout (or JEV_TIMEOUT)")
+	feedbackSampleRate := fs.Float64("feedback-sample-rate", 0, "Probability (0..1) to request feedback links on eligible replies (or AUTOROUTER_FEEDBACK_SAMPLE_RATE)")
 	if err := fs.Parse(args); err != nil {
 		return standalone.Config{}, err
 	}
@@ -124,6 +126,13 @@ func resolveStartupConfig(args []string, lookupEnv func(string) (string, bool)) 
 	} else if ok {
 		cfg.JevTimeout = d
 	}
+	if raw, ok := lookupNonEmpty(lookupEnv, "AUTOROUTER_FEEDBACK_SAMPLE_RATE"); ok {
+		rate, err := strconv.ParseFloat(raw, 64)
+		if err != nil || rate < 0 || rate > 1 {
+			return standalone.Config{}, fmt.Errorf("invalid AUTOROUTER_FEEDBACK_SAMPLE_RATE: %q (must be between 0 and 1)", raw)
+		}
+		cfg.FeedbackSampleRate = rate
+	}
 
 	if explicit["listen"] {
 		cfg.ListenAddr = strings.TrimSpace(*listenAddr)
@@ -151,6 +160,12 @@ func resolveStartupConfig(args []string, lookupEnv func(string) (string, bool)) 
 	}
 	if explicit["jev-timeout"] {
 		cfg.JevTimeout = *jevTimeout
+	}
+	if explicit["feedback-sample-rate"] {
+		if *feedbackSampleRate < 0 || *feedbackSampleRate > 1 {
+			return standalone.Config{}, fmt.Errorf("invalid -feedback-sample-rate: %v (must be between 0 and 1)", *feedbackSampleRate)
+		}
+		cfg.FeedbackSampleRate = *feedbackSampleRate
 	}
 
 	return cfg, nil
