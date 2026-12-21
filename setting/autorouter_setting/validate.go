@@ -47,6 +47,13 @@ func ValidateOption(key, value string) error {
 		return validateStrategiesOption(value)
 	case "traffic_policy":
 		return validateTrafficPolicyOption(value)
+	case "feedback_base_url":
+		if strings.TrimSpace(value) == "" {
+			return nil
+		}
+		return validateHTTPURL(value)
+	case "feedback_cooldown_seconds":
+		return integerInRange(value, 0, MaxFeedbackCooldownSeconds)
 	}
 	return nil
 }

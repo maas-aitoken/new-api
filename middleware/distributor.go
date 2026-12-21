@@ -130,6 +130,22 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
 			return
 		}
+		// 仅对 auto 路由请求执行历史 assistant 反馈尾注剥离（先做零分配子串快检），
+		// 放在能力门控、前缀哈希与选路之前，还原上游原始字节且不影响任何非 auto 流量。
+		if autoRouting {
+			if protocol, ok := service.AutoRouterProtocol(c.Request.URL.Path); ok {
+				if storage, err := common.GetBodyStorage(c); err == nil {
+					if raw, err := storage.Bytes(); err == nil {
+						if stripped, changed := autorouter.StripFeedbackFooters(raw, protocol); changed {
+							if newStorage, err := common.CreateBodyStorage(stripped); err == nil {
+								_ = storage.Close()
+								c.Set(common.KeyBodyStorage, newStorage)
+							}
+						}
+					}
+				}
+			}
+		}
 		// auto_enforce 打开时 auto 路由请求在全局 shadow 下也按 enforce 处置；
 		// 此刻 autoRouting 已含智能路由 key 改写的 auto。
 		capabilityGate := service.BuildCapabilityGate(c, autoRouting)

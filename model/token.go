@@ -40,8 +40,10 @@ type Token struct {
 	// 只取排序模式用 Get/SetRoutingPreferenceMode。
 	RoutingPreference string `json:"-" gorm:"type:text"`
 	// auto 选模型时能力与价格的偏好，空为平台默认；与 Scheduler 路由倾向无关
-	AutoPreference string         `json:"auto_preference" gorm:"type:varchar(16)"`
-	DeletedAt      gorm.DeletedAt `gorm:"index"`
+	AutoPreference string `json:"auto_preference" gorm:"type:varchar(16)"`
+	// 智能路由响应末尾反馈链接开关：存反向标志以便零值 false = 默认开启，避免各数据库 gorm:"default:true" 迁移差异。
+	AutoFeedbackDisabled bool           `json:"-"`
+	DeletedAt            gorm.DeletedAt `gorm:"index"`
 	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
 	AllowUserQuotaQuery bool   `json:"allow_user_quota_query"`
 	CacheExpiresAt      int64  `json:"-" gorm:"-"`
@@ -218,7 +220,7 @@ func (token *Token) AdminUpdateConfig() error {
 		"model_limits", "model_limits_enabled", "model_channels",
 		"remain_quota", "unlimited_quota", "monthly_quota_limit", "daily_spend_alert",
 		"user_rpm", "user_tpm",
-		"config_locked", "granted_groups", "auto_groups", "cross_group_retry",
+		"config_locked", "granted_groups", "auto_groups", "cross_group_retry", "auto_feedback_disabled",
 	).Updates(token).Error
 }
 
@@ -670,7 +672,7 @@ func (token *Token) Update() (err error) {
 	}
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
-		"allow_user_quota_query", "auto_preference", "scene", "description",
+		"allow_user_quota_query", "auto_preference", "auto_feedback_disabled", "scene", "description",
 		"routing_mode", "project_members", "project_editors", "model_channels",
 		"user_id").Updates(token).Error
 }

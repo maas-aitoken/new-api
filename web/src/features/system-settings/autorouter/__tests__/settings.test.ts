@@ -65,6 +65,29 @@ describe('parseStrategies and serializeStrategies', () => {
     ])
     expect(parseStrategies(serializeStrategies(parsed))).toEqual(parsed)
   })
+
+  test('keeps a feedback endpoint only when one is configured', () => {
+    const parsed = parseStrategies(
+      JSON.stringify([
+        {
+          id: 'with-feedback',
+          endpoint: 'http://127.0.0.1:8310',
+          feedback_endpoint: ' http://127.0.0.1:8310/v1/feedback ',
+        },
+        {
+          id: 'derived',
+          endpoint: 'http://127.0.0.1:8311',
+          feedback_endpoint: '   ',
+        },
+      ])
+    )
+
+    expect(parsed[0].feedback_endpoint).toBe(
+      'http://127.0.0.1:8310/v1/feedback'
+    )
+    expect(parsed[1]).not.toHaveProperty('feedback_endpoint')
+    expect(parseStrategies(serializeStrategies(parsed))).toEqual(parsed)
+  })
 })
 
 describe('parseTrafficPolicy and findStrategyPolicyUsages', () => {

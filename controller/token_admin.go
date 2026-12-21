@@ -254,20 +254,21 @@ func AdminUpdateTokenQuotaLimit(c *gin.Context) {
 }
 
 type adminTokenConfigRequest struct {
-	UserId        int               `json:"user_id"`
-	Name          string            `json:"name"`
-	Group         string            `json:"group"`
-	Scene         *string           `json:"scene"`
-	RoutingMode   *string           `json:"routing_mode"`
-	Description   *string           `json:"description"`
-	ExpiredTime   *int64            `json:"expired_time"`
-	ModelLimits   *string           `json:"model_limits"`
-	ModelChannels *map[string][]int `json:"model_channels"`
-	QuotaMode     *string           `json:"quota_mode"`
-	QuotaAmount   *int              `json:"quota_amount"`
-	ConfigLocked  *bool             `json:"config_locked"`
-	GrantedGroups *[]string         `json:"granted_groups"`
-	AutoGroups    *[]string         `json:"auto_groups"`
+	UserId              int               `json:"user_id"`
+	Name                string            `json:"name"`
+	Group               string            `json:"group"`
+	Scene               *string           `json:"scene"`
+	RoutingMode         *string           `json:"routing_mode"`
+	AutoFeedbackEnabled *bool             `json:"auto_feedback_enabled"`
+	Description         *string           `json:"description"`
+	ExpiredTime         *int64            `json:"expired_time"`
+	ModelLimits         *string           `json:"model_limits"`
+	ModelChannels       *map[string][]int `json:"model_channels"`
+	QuotaMode           *string           `json:"quota_mode"`
+	QuotaAmount         *int              `json:"quota_amount"`
+	ConfigLocked        *bool             `json:"config_locked"`
+	GrantedGroups       *[]string         `json:"granted_groups"`
+	AutoGroups          *[]string         `json:"auto_groups"`
 	// 单日消费提醒阈值：0 用平台默认，-1 关闭提醒，正数为自定义阈值。
 	DailySpendAlert *int `json:"daily_spend_alert"`
 	// 拥有者自设的 RPM / TPM 上限（0 表示不额外限制）。管理员可以代拥有者设，
@@ -337,6 +338,9 @@ func (r adminTokenConfigRequest) applyConfig(c *gin.Context, token *model.Token)
 	}
 	if token.Scene == common.TokenSceneBusiness {
 		token.RoutingMode = common.TokenRoutingModeFixed
+	}
+	if r.AutoFeedbackEnabled != nil {
+		token.AutoFeedbackDisabled = !*r.AutoFeedbackEnabled
 	}
 	if r.Description != nil {
 		token.Description = *r.Description

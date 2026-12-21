@@ -201,12 +201,16 @@ type autoRouteSession struct {
 
 	// routeDecision 是当前落地的决策，queuedDecisions 是同组里还没试过的备选；
 	// 两者连同 routeTaskType、routeReusable 记为同轮路由。
-	routeDecision   autorouter.DecisionItem
-	routeTaskType   string
-	routeReusable   bool
-	queuedDecisions []autorouter.DecisionItem
-	pendingMemo     json.RawMessage
-	strategyTrace   json.RawMessage
+	routeDecision     autorouter.DecisionItem
+	routeTaskType     string
+	routeReusable     bool
+	routeRequestID    string
+	feedbackRequested bool
+	feedbackMeta      json.RawMessage
+	feedbackEmitted   bool
+	queuedDecisions   []autorouter.DecisionItem
+	pendingMemo       json.RawMessage
+	strategyTrace     json.RawMessage
 }
 
 func getAutoRouteSession(c *gin.Context) *autoRouteSession {
@@ -542,6 +546,7 @@ func (s *autoRouteSession) buildRouteRequest(
 			TokenID:             tokenID,
 			EffectiveGroupRatio: effectiveGroupRatio,
 			AutoPreference:      setting.EffectivePreference(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference)),
+			FeedbackEligible:    isAutoFeedbackRequestEligible(c, s),
 		},
 		Instruction:    s.instructionPayload(),
 		TurnSignals:    autorouter.TurnSignals{EstimatedInputTokensByFamily: RoutingInputTokensByFamily(c)},
@@ -1013,6 +1018,14 @@ func (s *autoRouteSession) finalizeRemotePick(
 	}
 	s.queuedDecisions = validated[1:]
 	s.routeReusable = resp.Reusable
+	s.routeRequestID = c.GetString(common.RequestIdKey)
+	s.feedbackRequested = resp.Feedback != nil && resp.Feedback.Request
+	if s.feedbackRequested {
+		s.feedbackMeta = trimFeedbackMeta(resp.Feedback.Meta)
+	} else {
+		s.feedbackMeta = nil
+	}
+	s.feedbackEmitted = false
 	s.pendingMemo = resp.SessionMemo
 	s.strategyTrace = resp.Trace
 
@@ -1249,6 +1262,12 @@ func (s *autoRouteSession) resolveRemoteRetry(c *gin.Context, candidates AutoCan
 	}
 	s.queuedDecisions = validated[1:]
 	s.routeReusable = resp.Reusable
+	s.routeRequestID = c.GetString(common.RequestIdKey)
+	if resp.Feedback != nil && resp.Feedback.Request {
+		s.feedbackRequested = true
+		s.feedbackMeta = trimFeedbackMeta(resp.Feedback.Meta)
+		s.feedbackEmitted = false
+	}
 	if len(resp.SessionMemo) > 0 {
 		s.pendingMemo = resp.SessionMemo
 	}

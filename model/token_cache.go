@@ -119,6 +119,7 @@ redis.call('HSET', KEYS[1],
   'UserRPM', ARGV[28], 'UserTPM', ARGV[29],
   'MonthlyQuotaLimit', ARGV[30],
   'ConfigLocked', ARGV[31], 'GrantedGroups', ARGV[32],
+  'AutoFeedbackDisabled', ARGV[33],
   'CacheExpiresAt', ARGV[24], 'CacheMAC', ARGV[25])
 for _, counter in ipairs({{'AccessedTime', ARGV[6]}, {'RemainQuota', ARGV[15]}, {'UsedQuota', ARGV[16]}}) do
   if not string.match(redis.call('HGET', KEYS[1], counter[1]) or '', '^-?%d+$') then
@@ -152,6 +153,7 @@ return 1`
 		token.UserRPM, token.UserTPM,
 		token.MonthlyQuotaLimit,
 		strconv.FormatBool(token.ConfigLocked), token.GrantedGroups,
+		strconv.FormatBool(token.AutoFeedbackDisabled),
 	).Int()
 }
 

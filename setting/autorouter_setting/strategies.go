@@ -39,6 +39,7 @@ type StrategyConfig struct {
 	ID                   string   `json:"id"`
 	Type                 string   `json:"type"`
 	Endpoint             string   `json:"endpoint,omitempty"`
+	FeedbackEndpoint     string   `json:"feedback_endpoint,omitempty"`
 	APIKeyEnv            string   `json:"api_key_env,omitempty"`
 	TimeoutMs            int      `json:"timeout_ms,omitempty"`
 	CandidateModels      []string `json:"candidate_models,omitempty"`
@@ -245,6 +246,11 @@ func validateStrategiesOption(raw string) error {
 		}
 		if err := validateHTTPURL(item.Endpoint); err != nil {
 			return err
+		}
+		if strings.TrimSpace(item.FeedbackEndpoint) != "" {
+			if err := validateHTTPURL(item.FeedbackEndpoint); err != nil {
+				return err
+			}
 		}
 		if item.APIKeyEnv != "" {
 			if err := plainText(item.APIKeyEnv, 128); err != nil {

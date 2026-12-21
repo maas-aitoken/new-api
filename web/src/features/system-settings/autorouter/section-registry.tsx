@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createSectionRegistry } from '../utils/section-registry'
 import { ConnectionSection } from './connection-section'
+import { FeedbackSettings } from './feedback-settings'
 import { RouteLogSection } from './route-log/route-log-section'
 import { TrafficSection } from './traffic-section'
 import type { AutoRouterSettings } from './types'
@@ -27,7 +28,10 @@ const AUTOROUTER_SECTIONS = [
     id: 'basics',
     titleKey: 'Basics and strategies',
     build: (settings: AutoRouterSettings) => (
-      <ConnectionSection settings={settings} />
+      <>
+        <ConnectionSection settings={settings} />
+        <FeedbackSettings settings={settings} />
+      </>
     ),
   },
   {

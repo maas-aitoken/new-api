@@ -58,6 +58,43 @@ type SelectSettingFieldProps<TFieldValues extends FieldValues> =
     options: ReadonlyArray<{ value: string; label: string }>
   }
 
+type TextSettingFieldProps<TFieldValues extends FieldValues> =
+  SettingFieldProps<TFieldValues> & {
+    placeholder?: string
+  }
+
+/** A free-text option input. */
+export function TextSettingField<TFieldValues extends FieldValues>(
+  props: TextSettingFieldProps<TFieldValues>
+) {
+  return (
+    <FormField
+      control={props.control}
+      name={props.name}
+      render={({ field }) => (
+        <FormItem>
+          <div className='flex items-center gap-2'>
+            <FormLabel>{props.label}</FormLabel>
+            {props.helpText ? <LearnMore>{props.helpText}</LearnMore> : null}
+          </div>
+          <FormControl>
+            <Input
+              value={field.value ?? ''}
+              onChange={field.onChange}
+              placeholder={props.placeholder}
+              autoComplete='off'
+            />
+          </FormControl>
+          {props.description ? (
+            <FormDescription>{props.description}</FormDescription>
+          ) : null}
+          <FormMessage />
+        </FormItem>
+      )}
+    />
+  )
+}
+
 /** A numeric option input; the value stays a finite number or the previous one. */
 export function NumberSettingField<TFieldValues extends FieldValues>(
   props: NumberSettingFieldProps<TFieldValues>

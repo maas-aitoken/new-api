@@ -152,6 +152,38 @@ test('the first page is requested without filters and its rows show the outcome 
   expect(within(failedRow).getByText('No model available')).toBeVisible()
 })
 
+test('a row shows the user feedback beside the outcome, with the notes as its tooltip', async () => {
+  mockApi([
+    item(1, {
+      feedback: {
+        rating: -1,
+        tags: ['slow'],
+        comment: '等了很久',
+        submitted_at: 1700000000,
+      },
+    }),
+    item(2, { feedback: { rating: 1, submitted_at: 1700000000 } }),
+    item(3),
+  ])
+  renderList()
+
+  await screen.findByText('model-3')
+  const [, negativeRow, positiveRow, unratedRow] = screen.getAllByRole('row')
+  const negative = within(negativeRow).getByText('Negative feedback')
+  expect(negative).toBeVisible()
+  expect(negative.closest('span[title]')).toHaveAttribute(
+    'title',
+    'slow · 等了很久'
+  )
+  const positive = within(positiveRow).getByText('Positive feedback')
+  expect(positive).toBeVisible()
+  expect(positive.closest('span[title]')).toHaveAttribute(
+    'title',
+    'Positive feedback'
+  )
+  expect(within(unratedRow).queryByText(/feedback/)).toBeNull()
+})
+
 test('the list shows only the final succeeded model after retries, and shows dashes when every attempt failed', async () => {
   mockApi([
     item(1, {

@@ -195,6 +195,7 @@ func main() {
 	service.StartCapabilityGateEventWriter()
 	// Routing logs of auto requests go through the same kind of batched writer.
 	service.StartAutoRouteLogWriter()
+	service.StartAutoRouteFeedbackWriter()
 	// 资源池页的容量池：主节点每分钟按账号数与余量重算动态额度。
 	service.StartCapacityPoolPoller()
 	// TV-Watch 纯度检测自动送检协调器（默认关闭，开启后仅主节点扫描差集并发起提测）。
@@ -297,6 +298,7 @@ func main() {
 	// 在数据库关闭之前把队列里剩余的门控事件写完。
 	service.StopCapabilityGateEventWriter()
 	service.StopAutoRouteLogWriter()
+	service.StopAutoRouteFeedbackWriter()
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
