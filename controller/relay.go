@@ -254,11 +254,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	autoRouted := common.GetContextKeyBool(c, constant.ContextKeyAutoRouted)
+	_, schedulerSelected := common.GetContextKeyType[service.SchedulerChannelSelection](c, constant.ContextKeySchedulerChannelSelection)
+	// A Scheduler decision is scoped to the chosen model and channel.
+	canRerouteAutoModel := autoRouted && !schedulerSelected
 	// retryParam is reset when an auto group runs out of channels, so the auto
 	// retry limit counts its own retries.
 	autoRetries := 0
 
-	for ; retryParam.GetRetry() <= common.RetryTimes || common.GetContextKeyBool(c, constant.ContextKeyAutoRouted); retryParam.IncreaseRetry() {
+	for ; retryParam.GetRetry() <= common.RetryTimes || autoRouted; retryParam.IncreaseRetry() {
 		// 取消可能发生在预扣之后或两次尝试之间。已有错误保留给最终退款和日志；
 		// 尚无错误时补上取消错误，确保预扣按失败请求退回。
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -277,7 +281,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.RetryIndex = retryParam.GetRetry()
-		if retryParam.GetRetry() > 0 && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
+		if retryParam.GetRetry() > 0 && canRerouteAutoModel {
 			nextModel, routeErr := middleware.NextAutoRetryModel(c)
 			if routeErr != nil {
 				newAPIError = routeErr
@@ -474,19 +478,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		retryTimes := common.RetryTimes - retryParam.GetRetry()
-		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
-			// The ordinary budget applies to channels of one model. Auto retries
-			// instead continue until every eligible model has had one attempt or
-			// the auto retry limit is used up.
+		if autoRouted {
+			// Auto requests have their own retry limit.
 			retryTimes = max(retryTimes, 1)
 		}
 		decision := service.DecideRelayRetry(c, newAPIError, retryTimes)
-		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && decision.Action == "retry" {
+		if autoRouted && decision.Action == "retry" {
 			if autoRetries >= autorouter_setting.GetAutoRouterSetting().MaxRetries {
 				decision = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
 			} else {
 				autoRetries++
-				service.ExcludeAutoModel(c, relayInfo.OriginModelName)
+				if canRerouteAutoModel {
+					service.ExcludeAutoModel(c, relayInfo.OriginModelName)
+				}
 			}
 		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
@@ -613,7 +617,8 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
-	if info.ChannelMeta == nil {
+	_, schedulerSelected := common.GetContextKeyType[service.SchedulerChannelSelection](c, constant.ContextKeySchedulerChannelSelection)
+	if info.ChannelMeta == nil && (retryParam.GetRetry() == 0 || !schedulerSelected) {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
 		if !autoBan {

@@ -50,6 +50,133 @@ func disableRelayTestPerfMetrics(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
 }
 
+func TestRelayRetriesOnSchedulerSelectedChannel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	disableRelayTestPerfMetrics(t)
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	initModelListColumnNames(t)
+	database, err := gorm.Open(sqlite.Open(t.TempDir()+"/relay.db"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Channel{}, &model.Ability{}, &model.ChannelModelStatus{}, &model.ChannelModelCapability{}, &model.User{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.QuotaData{}, &model.Log{}, &model.Token{}))
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	previousRetryTimes := common.RetryTimes
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	previousCompletions := ratio_setting.CompletionRatio2JSONString()
+	autoSetting := autorouter_setting.GetAutoRouterSetting()
+	previousAutoSetting := *autoSetting
+	t.Cleanup(func() {
+		service.ReloadSchedulerClient()
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		common.RetryTimes = previousRetryTimes
+		*autoSetting = previousAutoSetting
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(previousCompletions))
+	})
+	model.DB, model.LOG_DB = database, database
+	common.MemoryCacheEnabled, common.RedisEnabled = false, false
+	common.RetryTimes = 1
+	t.Setenv("JEV_ENDPOINT", "")
+	autoSetting.Enabled = true
+	autoSetting.JevEndpoint = ""
+	autoSetting.MaxRetries = 1
+	autoSetting.DefaultModels = []string{"retry-primary", "retry-alternative"}
+	autoSetting.TaskModels = nil
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"retry-primary":1,"retry-alternative":1}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"retry-primary":1,"retry-alternative":1}`))
+	require.NoError(t, database.Create(&model.User{Id: 1, Username: "scheduler-retry-user", Quota: 1_000_000}).Error)
+	require.NoError(t, i18n.Init())
+
+	var upstreamMu sync.Mutex
+	var upstreamKeys []string
+	var disableOnFailure atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		upstreamMu.Lock()
+		upstreamKeys = append(upstreamKeys, key)
+		upstreamMu.Unlock()
+		if key == "primary-first" {
+			if disableOnFailure.Load() {
+				assert.NoError(t, database.Model(&model.Channel{}).Where("id = ?", 27).Update("status", common.ChannelStatusManuallyDisabled).Error)
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"ok","object":"chat.completion","created":1,"model":"retry-primary","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	primary := model.Channel{
+		Id: 27, Type: constant.ChannelTypeOpenAI, BaseURL: common.GetPointer(upstream.URL),
+		Status: common.ChannelStatusEnabled, Models: "retry-primary", Group: "default", Priority: common.GetPointer(int64(100)),
+		Key: "primary-first\nprimary-second", ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling},
+	}
+	backup := model.Channel{
+		Id: 48, Type: constant.ChannelTypeOpenAI, BaseURL: common.GetPointer(upstream.URL),
+		Status: common.ChannelStatusEnabled, Models: "retry-primary,retry-alternative", Group: "default", Priority: common.GetPointer(int64(1)), Key: "backup",
+	}
+	for _, channel := range []*model.Channel{&primary, &backup} {
+		require.NoError(t, database.Create(channel).Error)
+		require.NoError(t, channel.AddAbilities(database))
+	}
+	var scheduleCalls atomic.Int32
+	scheduler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/schedule" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		scheduleCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"decision_id":"retry","catalog_version":"v1","candidates":[{"endpoint_id":"new-api-ch-27","channel_id":27,"model":"retry-primary","reason":["available"]},{"endpoint_id":"new-api-ch-48","channel_id":48,"model":"retry-primary","reason":["same_model_fallback"]}]}`)
+	}))
+	t.Cleanup(scheduler.Close)
+
+	for _, tc := range []struct {
+		name           string
+		schedulerMode  string
+		model          string
+		disableChannel bool
+		wantStatus     int
+		wantKeys       []string
+	}{
+		{"enforced", "enforced", "retry-primary", false, http.StatusOK, []string{"primary-first", "primary-second"}},
+		{"shadow", "shadow", "retry-primary", false, http.StatusOK, []string{"primary-first", "backup"}},
+		{"auto keeps the scheduled model", "enforced", "auto", false, http.StatusOK, []string{"primary-first", "primary-second"}},
+		{"disabled channel stops retry", "enforced", "retry-primary", true, http.StatusInternalServerError, []string{"primary-first"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, database.Model(&primary).Update("channel_info", primary.ChannelInfo).Error)
+			upstreamMu.Lock()
+			upstreamKeys = nil
+			upstreamMu.Unlock()
+			disableOnFailure.Store(tc.disableChannel)
+			scheduleCalls.Store(0)
+			service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{Enabled: true, Mode: tc.schedulerMode, BaseURL: scheduler.URL, Token: "scheduler-test", Timeout: time.Second})
+
+			router := gin.New()
+			router.POST("/v1/chat/completions", func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUserId, 1)
+				c.Set("id", 1)
+			}, middleware.Distribute(), func(c *gin.Context) { Relay(c, types.RelayFormatOpenAI) })
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+tc.model+`","messages":[{"role":"user","content":"hello"}]}`))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			assert.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			assert.EqualValues(t, 1, scheduleCalls.Load(), "only the first attempt asks Scheduler to choose a channel")
+			upstreamMu.Lock()
+			assert.Equal(t, tc.wantKeys, upstreamKeys)
+			upstreamMu.Unlock()
+		})
+	}
+}
+
 func TestRelayAutoRetriesNextModelBeyondChannelRetryBudget(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	disableRelayTestPerfMetrics(t)

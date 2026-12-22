@@ -412,6 +412,10 @@ func Distribute() func(c *gin.Context) {
 						selectGroup = usingGroup
 					}
 					channel = candidateChannel
+					common.SetContextKey(c, constant.ContextKeySchedulerChannelSelection, service.SchedulerChannelSelection{
+						ChannelID: channel.Id,
+						Group:     selectGroup,
+					})
 				}
 			}
 		}

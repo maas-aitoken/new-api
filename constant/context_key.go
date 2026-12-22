@@ -84,6 +84,7 @@ const (
 
 	// 调度器的决策结果：candidates 是排好序的渠道，其余是审计用的版本号。
 	ContextKeySchedulerCandidates        ContextKey = "scheduler_candidates"
+	ContextKeySchedulerChannelSelection  ContextKey = "scheduler_channel_selection"
 	ContextKeySchedulerDecisionID        ContextKey = "scheduler_decision_id"
 	ContextKeySchedulerScoreVersion      ContextKey = "scheduler_score_version"
 	ContextKeySchedulerPreferenceVersion ContextKey = "scheduler_preference_version"
