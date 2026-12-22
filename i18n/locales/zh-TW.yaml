@@ -154,6 +154,9 @@ channel.notify_scheduled_subject: "渠道「{{.Name}}」(#{{.Id}}) 外掛通知"
 
 # Usage API (GET /api/usage/analytics) errors returned to scripts
 usage_api.invalid_user: "無效的使用者"
+usage_api.invalid_token: "權杖不存在或無權存取"
+usage_api.key_selector: "請提供正整數 token_id 或非空的 token_name，二選一且只能傳一次"
+usage_api.ambiguous_token: "有多個同名權杖，請使用 token_id 查詢"
 usage_api.invalid_scope: "scope 參數只能是 self 或 team"
 usage_api.invalid_start: "start_timestamp 參數無效，需要秒級 Unix 時間戳"
 usage_api.invalid_end: "end_timestamp 參數無效，需要秒級 Unix 時間戳"
