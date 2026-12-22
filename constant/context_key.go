@@ -32,6 +32,8 @@ const (
 	// ContextKeyTokenAutoPreference holds the token's capability/price preference for the "auto" model.
 	// It has nothing to do with the Scheduler's routing preference above.
 	ContextKeyTokenAutoPreference ContextKey = "token_auto_preference"
+	// ContextKeyTokenAutoFeedbackDisabled 为 true 时禁止在这把 Key 的 auto 响应末尾插入反馈链接（默认 false = 允许）。
+	ContextKeyTokenAutoFeedbackDisabled ContextKey = "token_auto_feedback_disabled"
 	// ContextKeyAutoRouted is true once the "auto" model has been resolved to a concrete model
 	// for this request, so the usage log can tell it apart from one that asked for that model.
 	ContextKeyAutoRouted ContextKey = "auto_routed"
@@ -44,6 +46,19 @@ const (
 	// ContextKeyTokenRPM holds the token's per-minute request limit; 0 means unlimited.
 	// TokenRateLimit reads it from the context so it does not repeat the token lookup.
 	ContextKeyTokenRPM ContextKey = "token_rpm"
+	// ContextKeyTokenUserRPM holds the ceiling the key's owner set for themselves;
+	// 0 means they set none. TokenRateLimit applies it on top of ContextKeyTokenRPM,
+	// never above it.
+	ContextKeyTokenUserRPM ContextKey = "token_user_rpm"
+	// ContextKeyTokenUserTPM holds the per-minute token ceiling the key's owner set;
+	// 0 means none. TokenRateLimit admits a request while the TPM bucket is not in
+	// debt, and settlement charges the request's actual usage afterwards.
+	ContextKeyTokenUserTPM ContextKey = "token_user_tpm"
+	// ContextKeyTokenMonthlyQuotaLimit holds the monthly spend cap an administrator set
+	// for the key, in quota units; 0 means none. PreConsumeTokenQuota compares it with
+	// the quota already billed to the key this month.
+	ContextKeyTokenMonthlyQuotaLimit ContextKey = "token_monthly_quota_limit"
+	ContextKeyTokenGrantedGroups     ContextKey = "token_granted_groups"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"
@@ -77,6 +92,9 @@ const (
 	// the attempt they are part of without threading a parameter through every
 	// relay handler signature.
 	ContextKeyRelayAttempt ContextKey = "relay_attempt"
+	// ContextKeyProviderPlugin holds the jsplugin.PinnedPlugin whose relay
+	// routes serve this request on a task plugin channel.
+	ContextKeyProviderPlugin ContextKey = "provider_plugin"
 
 	// ContextKeyFinishReason stores the terminal finish/stop reason reported by
 	// the upstream model, extracted where the response is already being parsed.
@@ -148,6 +166,9 @@ const (
 	// 已发给客户端的心跳（": PING"）字节数，值是 *atomic.Int64。重试判断用写出的总字节数减去它，
 	// 判断客户端是否已经收到响应正文：只发过心跳还能重试，收到过正文就不能再重试。
 	ContextKeyStreamHeartbeatBytes ContextKey = "stream_heartbeat_bytes"
+	// ContextKeyConsumeLog holds the *model.RecordConsumeLogParams of the
+	// request's last consume log, which request plugin report hooks read.
+	ContextKeyConsumeLog ContextKey = "consume_log"
 
 	// ContextKeyAuditLogged marks that the current request has already recorded
 	// a manage/operation audit log inside the handler. When set, the admin-audit

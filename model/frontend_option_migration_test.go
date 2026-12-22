@@ -243,12 +243,12 @@ func TestModernQuotaDisplayTypeOverridesLegacyCurrencySwitch(t *testing.T) {
 		{Key: "DisplayInCurrencyEnabled", Value: "true"},
 	}).Error)
 
-	loadOptionsFromDatabase()
+	require.NoError(t, LoadOptionsFromDatabase())
 	assert.Equal(t, "CNY", operation_setting.GetQuotaDisplayType())
 	require.NoError(t, UpdateOption("DisplayInCurrencyEnabled", "false"))
 	assert.Equal(t, "CNY", operation_setting.GetQuotaDisplayType())
 
 	require.NoError(t, db.Delete(&Option{}, "key = ?", quotaDisplayTypeOptionKey).Error)
-	loadOptionsFromDatabase()
+	require.NoError(t, LoadOptionsFromDatabase())
 	assert.Equal(t, "TOKENS", operation_setting.GetQuotaDisplayType())
 }

@@ -87,6 +87,7 @@ func runUsageAnalyticsDialectSuite(t *testing.T, dbType common.DatabaseType, mai
 		"iself cache tokens":         TestGetIselfUsageAnalyticsCacheTokens,
 		"iself attribution":          TestIselfUsageIsAttributedToTheEmailAccount,
 		"iself cached hours":         TestIselfAttributionAcrossCachedAndLiveHours,
+		"iself hourly split":         TestIselfHourlyUsageSplitsByPerson,
 		"external platform":          TestGetUsageAnalyticsForExternalPlatform,
 		"external pricing":           TestPriceExternalUsageChargesListPriceOnce,
 	} {
@@ -165,6 +166,7 @@ func TestUsageAnalyticsClickHouseLogDB(t *testing.T) {
 		"iself formats merge": TestIselfUsageMergesBothLogFormatsPerApplicant,
 		"iself attribution":   TestIselfUsageIsAttributedToTheEmailAccount,
 		"iself cached hours":  TestIselfAttributionAcrossCachedAndLiveHours,
+		"iself hourly split":  TestIselfHourlyUsageSplitsByPerson,
 	} {
 		t.Run(name, func(t *testing.T) {
 			clearDialectTestLogs(t)

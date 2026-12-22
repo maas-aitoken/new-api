@@ -33,6 +33,10 @@ export const ALERT_PROVIDERS = [
 
 /** 与后端 DefaultResourcePoolAlertThreshold 等默认值一致。 */
 const DEFAULT_THRESHOLD = 80
+/** 与后端 DefaultResourcePoolClaudeRemaining 一致：分组剩余用量低于它时告警。 */
+export const DEFAULT_CLAUDE_REMAINING = 2000
+/** 与后端 resourcePoolAlertMaxRemaining 一致。 */
+const MAX_CLAUDE_REMAINING = 1e9
 const DEFAULT_NOTIFY_START = '09:00'
 const DEFAULT_NOTIFY_END = '21:00'
 /** 与后端 resourcePoolAlertMaxMention 一致。 */
@@ -65,6 +69,18 @@ const ruleSchema = z.object({
     .max(100, 'Enter a percentage between 0 and 100'),
 })
 
+/** Claude 的阈值是剩余用量，不是百分比。 */
+const remainingRuleSchema = z.object({
+  enabled: z.boolean(),
+  threshold: z.coerce
+    .number<string | number>()
+    .gt(0, 'Enter a remaining credits threshold greater than 0')
+    .max(
+      MAX_CLAUDE_REMAINING,
+      'Enter a remaining credits threshold greater than 0'
+    ),
+})
+
 export const waterLevelAlertFormSchema = z
   .object({
     enabled: z.boolean(),
@@ -82,13 +98,11 @@ export const waterLevelAlertFormSchema = z
     notify_start: clock,
     notify_end: clock,
     rules: z.object({
-      claude: ruleSchema,
+      claude: remainingRuleSchema,
       gpt: ruleSchema,
       gemini: ruleSchema,
       grok: ruleSchema,
     }),
-    /** 是否还单独检测每个 Claude 渠道；关闭时 Claude 只检测整体和分组。 */
-    claude_source_enabled: z.boolean(),
   })
   .superRefine((values, ctx) => {
     if (!values.enabled) return
@@ -120,7 +134,9 @@ export function waterLevelAlertFormDefaults(
 ): WaterLevelAlertFormValues {
   const rule = (provider: ResourcePoolProvider) => ({
     enabled: config?.rules?.[provider]?.enabled ?? false,
-    threshold: config?.rules?.[provider]?.threshold ?? DEFAULT_THRESHOLD,
+    threshold:
+      config?.rules?.[provider]?.threshold ??
+      (provider === 'claude' ? DEFAULT_CLAUDE_REMAINING : DEFAULT_THRESHOLD),
   })
   return {
     enabled: config?.enabled ?? false,
@@ -135,7 +151,6 @@ export function waterLevelAlertFormDefaults(
       gemini: rule('gemini'),
       grok: rule('grok'),
     },
-    claude_source_enabled: config?.claude_source_enabled ?? false,
   }
 }
 
@@ -150,6 +165,5 @@ export function waterLevelAlertInputFromForm(
     notify_start: values.notify_start,
     notify_end: values.notify_end,
     rules: values.rules,
-    claude_source_enabled: values.claude_source_enabled,
   }
 }

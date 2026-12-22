@@ -1,9 +1,11 @@
 package service
 
 import (
+	"encoding/json"
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -70,7 +72,27 @@ func marshalAutoRouteDetailWithinLimit(detail autoRouteDetail) (string, bool, er
 
 // encodeAutoRouteDetail 保留完整选路结果；确需压缩时只修改日志副本，并明确记录省略内容。
 func encodeAutoRouteDetail(result *autorouter.Result, resolveErr error, langfuseTraceURL string) string {
-	detail := autoRouteDetail{Result: result, Trace: result.Trace, LangfuseTraceURL: langfuseTraceURL}
+	var trace *autorouter.Trace
+	if result != nil {
+		trace = result.Trace
+	}
+	return encodeAutoRouteDetailWithAttempts(result, trace, nil, resolveErr, langfuseTraceURL)
+}
+
+func encodeAutoRouteDetailWithAttempts(result *autorouter.Result, trace *autorouter.Trace, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string) string {
+	return encodeAutoRouteDetailFull(result, trace, nil, attempts, resolveErr, langfuseTraceURL, nil, nil)
+}
+
+func encodeAutoRouteDetailFull(result *autorouter.Result, trace *autorouter.Trace, decisions []autorouter.DecisionItem, attempts []AutoRouteAttempt, resolveErr error, langfuseTraceURL string, strategyTrace json.RawMessage, shadows []AutoShadowSummary) string {
+	detail := autoRouteDetail{
+		Result:           result,
+		Trace:            trace,
+		Decisions:        decisions,
+		Attempts:         attempts,
+		StrategyTrace:    strategyTrace,
+		Shadows:          shadows,
+		LangfuseTraceURL: langfuseTraceURL,
+	}
 	if resolveErr != nil {
 		detail.Error = resolveErr.Error()
 	}
@@ -84,6 +106,25 @@ func encodeAutoRouteDetail(result *autorouter.Result, resolveErr error, langfuse
 
 	working := cloneAutoRouteDetail(detail)
 	working.Truncated = &autoRouteTruncation{}
+	// 超出 32KB 时优先去掉外部策略附带的自由诊断 JSON，尽量保留标准候选与重试轨迹。
+	if len(working.StrategyTrace) > 0 {
+		working.StrategyTrace = nil
+		working.Truncated.markField("strategy_trace")
+	}
+	if working.Shadow != nil && len(working.Shadow.StrategyTrace) > 0 {
+		working.Shadow.StrategyTrace = nil
+		working.Truncated.markField("shadow.strategy_trace")
+	}
+	strippedShadowTrace := false
+	for i := range working.Shadows {
+		if len(working.Shadows[i].StrategyTrace) > 0 {
+			working.Shadows[i].StrategyTrace = nil
+			strippedShadowTrace = true
+		}
+	}
+	if strippedShadowTrace {
+		working.Truncated.markField("shadows.strategy_trace")
+	}
 	var fullBand []autorouter.Candidate
 	if working.Result != nil && working.Result.Pick != nil {
 		fullBand = slices.Clone(working.Result.Pick.Band)
@@ -125,7 +166,6 @@ func encodeAutoRouteDetail(result *autorouter.Result, resolveErr error, langfuse
 		return encoded
 	}
 	return `{"truncated":{"reason":"size_limit","fields":["result","trace"]}}`
-
 }
 
 // cloneAutoRouteDetail 复制所有会被压缩的集合，避免日志编码改写请求后续使用的 Result。
@@ -182,6 +222,42 @@ func cloneAutoRouteDetail(detail autoRouteDetail) autoRouteDetail {
 			trace.Ladder[i].Skipped = slices.Clone(trace.Ladder[i].Skipped)
 		}
 		clone.Trace = &trace
+	}
+	if len(detail.Decisions) > 0 {
+		clone.Decisions = slices.Clone(detail.Decisions)
+	}
+	if len(detail.Attempts) > 0 {
+		attempts := slices.Clone(detail.Attempts)
+		for i := range attempts {
+			if len(attempts[i].Ladder) > 0 {
+				attempts[i].Ladder = slices.Clone(attempts[i].Ladder)
+				for j := range attempts[i].Ladder {
+					attempts[i].Ladder[j].Skipped = slices.Clone(attempts[i].Ladder[j].Skipped)
+				}
+			}
+			attempts[i].Failures = slices.Clone(attempts[i].Failures)
+		}
+		clone.Attempts = attempts
+	}
+	if len(detail.StrategyTrace) > 0 {
+		clone.StrategyTrace = append(json.RawMessage(nil), detail.StrategyTrace...)
+	}
+	if detail.Shadow != nil {
+		sh := *detail.Shadow
+		if len(detail.Shadow.StrategyTrace) > 0 {
+			sh.StrategyTrace = append(json.RawMessage(nil), detail.Shadow.StrategyTrace...)
+		}
+		clone.Shadow = &sh
+	}
+	if len(detail.Shadows) > 0 {
+		clonedShadows := make([]AutoShadowSummary, len(detail.Shadows))
+		for i, item := range detail.Shadows {
+			clonedShadows[i] = item
+			if len(item.StrategyTrace) > 0 {
+				clonedShadows[i].StrategyTrace = append(json.RawMessage(nil), item.StrategyTrace...)
+			}
+		}
+		clone.Shadows = clonedShadows
 	}
 	return clone
 }
@@ -323,11 +399,12 @@ var autoRouteCollectionLimits = []struct {
 	skipped       int
 	reasons       int
 	examples      int
+	failures      int
 }{
-	{probabilities: 16, ladder: 8, skipped: 8, reasons: 8, examples: 5},
-	{probabilities: 8, ladder: 3, skipped: 3, reasons: 3, examples: 2},
-	{probabilities: 3, ladder: 3, skipped: 1, reasons: 3, examples: 1},
-	{probabilities: 1, ladder: 1, skipped: 0, reasons: 1, examples: 0},
+	{probabilities: 16, ladder: 8, skipped: 8, reasons: 8, examples: 5, failures: 8},
+	{probabilities: 8, ladder: 3, skipped: 3, reasons: 3, examples: 2, failures: 3},
+	{probabilities: 3, ladder: 3, skipped: 1, reasons: 3, examples: 1, failures: 1},
+	{probabilities: 1, ladder: 1, skipped: 0, reasons: 1, examples: 0, failures: 1},
 }
 
 func compactAutoRouteCollections(detail *autoRouteDetail, level int) {
@@ -340,10 +417,27 @@ func compactAutoRouteCollections(detail *autoRouteDetail, level int) {
 		}
 		decision.TaskTypeProbabilities = compactAutoRouteProbabilityMap(decision.TaskTypeProbabilities, limits.probabilities, priority, "result.decision.task_type_probabilities", detail.Truncated)
 	}
+	for i := range detail.Attempts {
+		attempt := &detail.Attempts[i]
+		if len(attempt.Ladder) > 0 {
+			prefix := "attempts." + strconv.Itoa(i) + ".ladder"
+			attempt.Ladder = compactAutoRouteLadderSteps(attempt.Ladder, "", limits.ladder, limits.skipped, prefix, detail.Truncated)
+		}
+		if len(attempt.Failures) > limits.failures {
+			// 留下最先发生的失败，它通常是根因；其余并入计数。
+			detail.Truncated.recordCollection("attempts."+strconv.Itoa(i)+".failures", len(attempt.Failures)+attempt.FailuresMore, limits.failures)
+			attempt.FailuresMore += len(attempt.Failures) - limits.failures
+			attempt.Failures = slices.Clone(attempt.Failures[:limits.failures])
+		}
+	}
 	if detail.Trace == nil {
 		return
 	}
-	compactAutoRouteLadder(detail, limits)
+	chosen := ""
+	if detail.Result != nil && detail.Result.Pick != nil {
+		chosen = detail.Result.Pick.Chosen
+	}
+	detail.Trace.Ladder = compactAutoRouteLadderSteps(detail.Trace.Ladder, chosen, limits.ladder, limits.skipped, "trace.ladder", detail.Truncated)
 	if detail.Trace.Unroutable != nil {
 		unroutable := detail.Trace.Unroutable
 		totalExamples := 0
@@ -403,34 +497,23 @@ func compactAutoRouteProbabilityMap(values map[string]float64, limit int, priori
 	return compacted
 }
 
-func compactAutoRouteLadder(detail *autoRouteDetail, limits struct {
-	probabilities int
-	ladder        int
-	skipped       int
-	reasons       int
-	examples      int
-}) {
-	trace := detail.Trace
+func compactAutoRouteLadderSteps(source []autorouter.LadderStep, chosen string, ladderLimit, skippedLimit int, path string, truncated *autoRouteTruncation) []autorouter.LadderStep {
 	totalSkipped := 0
-	for _, step := range trace.Ladder {
+	for _, step := range source {
 		totalSkipped += len(step.Skipped)
 	}
-	keep := min(limits.ladder, len(trace.Ladder))
-	selected := make([]bool, len(trace.Ladder))
+	keep := min(ladderLimit, len(source))
+	selected := make([]bool, len(source))
 	remaining := keep
 	add := func(index int) {
-		if index < 0 || index >= len(trace.Ladder) || selected[index] || remaining == 0 {
+		if index < 0 || index >= len(source) || selected[index] || remaining == 0 {
 			return
 		}
 		selected[index] = true
 		remaining--
 	}
 	compared := -1
-	chosen := ""
-	if detail.Result != nil && detail.Result.Pick != nil {
-		chosen = detail.Result.Pick.Chosen
-	}
-	for i, step := range trace.Ladder {
+	for i, step := range source {
 		if step.Outcome == autorouter.OutcomeCompared && (chosen == "" || step.Model == chosen) {
 			compared = i
 			break
@@ -438,25 +521,25 @@ func compactAutoRouteLadder(detail *autoRouteDetail, limits struct {
 	}
 	add(compared)
 	add(0)
-	add(len(trace.Ladder) - 1)
-	for i := range trace.Ladder {
+	add(len(source) - 1)
+	for i := range source {
 		add(i)
 	}
 	ladder := make([]autorouter.LadderStep, 0, keep)
 	keptSkipped := 0
-	for i, step := range trace.Ladder {
+	for i, step := range source {
 		if !selected[i] {
 			continue
 		}
-		kept := min(limits.skipped, len(step.Skipped))
+		kept := min(skippedLimit, len(step.Skipped))
 		step.SkippedMore += len(step.Skipped) - kept
 		step.Skipped = slices.Clone(step.Skipped[:kept])
 		keptSkipped += len(step.Skipped)
 		ladder = append(ladder, step)
 	}
-	detail.Truncated.recordCollection("trace.ladder", len(trace.Ladder), len(ladder))
-	detail.Truncated.recordCollection("trace.ladder.skipped", totalSkipped, keptSkipped)
-	trace.Ladder = ladder
+	truncated.recordCollection(path, len(source), len(ladder))
+	truncated.recordCollection(path+".skipped", totalSkipped, keptSkipped)
+	return ladder
 }
 
 func truncateAutoRouteField(value *string, path string, limit int, truncated *autoRouteTruncation) {
@@ -496,6 +579,26 @@ func truncateAutoRouteDetailStrings(detail *autoRouteDetail) {
 		if result.Jev != nil {
 			truncate(&result.Jev.Endpoint, "result.jev.endpoint", 512)
 			truncate(&result.Jev.Error, "result.jev.error", 1024)
+		}
+	}
+	for i := range detail.Attempts {
+		attempt := &detail.Attempts[i]
+		truncate(&attempt.ResolvedModel, "attempts.resolved_model", 256)
+		truncate(&attempt.Route.Profile, "attempts.profile", 256)
+		truncate(&attempt.Route.Model, "attempts.model", 256)
+		truncate(&attempt.Route.Effort, "attempts.effort", 64)
+		for j := range attempt.Failures {
+			truncate(&attempt.Failures[j].Error, "attempts.failures.error", 256)
+			truncate(&attempt.Failures[j].Code, "attempts.failures.code", 64)
+		}
+		for j := range attempt.Ladder {
+			step := &attempt.Ladder[j]
+			truncate(&step.Profile, "attempts.ladder.profile", 256)
+			truncate(&step.Model, "attempts.ladder.model", 256)
+			for k := range step.Skipped {
+				truncate(&step.Skipped[k].Model, "attempts.ladder.skipped.model", 256)
+				truncate(&step.Skipped[k].Reason, "attempts.ladder.skipped.reason", 128)
+			}
 		}
 	}
 	if detail.Trace != nil {
@@ -549,7 +652,7 @@ func autoRouteUTF8Prefix(value string, limit int) string {
 	return value[:end]
 }
 
-// minimalAutoRouteDetail 是极端输入下的最后降级，仍保留核心路由、判断和真实错误。
+// minimalAutoRouteDetail 是极端输入下的最后降级，仍保留核心路由、每次尝试状态与真实错误。
 func minimalAutoRouteDetail(detail autoRouteDetail) autoRouteDetail {
 	minimal := autoRouteDetail{Error: detail.Error, Truncated: detail.Truncated, LangfuseTraceURL: detail.LangfuseTraceURL}
 	if minimal.Truncated == nil {
@@ -588,6 +691,39 @@ func minimalAutoRouteDetail(detail autoRouteDetail) autoRouteDetail {
 		truncateAutoRouteField(&minimal.Result.ResolvedModel, "result.resolved_model", 128, minimal.Truncated)
 		truncateAutoRouteField(&minimal.Result.AppliedEffort, "result.applied_effort", 32, minimal.Truncated)
 	}
+	if len(detail.Decisions) > 0 {
+		minimal.Truncated.markField("decisions")
+	}
+	if len(detail.Attempts) > 0 {
+		keep := min(16, len(detail.Attempts))
+		minimal.Truncated.recordCollection("attempts", len(detail.Attempts), keep)
+		minimal.Attempts = make([]AutoRouteAttempt, 0, keep)
+		for i := range keep {
+			index := i
+			if i == keep-1 && len(detail.Attempts) > keep {
+				index = len(detail.Attempts) - 1
+			}
+			src := detail.Attempts[index]
+			if len(src.Ladder) > 0 {
+				minimal.Truncated.markField("attempts.ladder")
+			}
+			item := AutoRouteAttempt{
+				RetryIndex:    src.RetryIndex,
+				Route:         src.Route,
+				ResolvedModel: src.ResolvedModel,
+				Status:        src.Status,
+				FailuresMore:  len(src.Failures) + src.FailuresMore,
+			}
+			if len(src.Failures) > 0 {
+				minimal.Truncated.markField("attempts.failures")
+			}
+			truncateAutoRouteField(&item.Route.Profile, "attempts.profile", 128, minimal.Truncated)
+			truncateAutoRouteField(&item.Route.Model, "attempts.model", 128, minimal.Truncated)
+			truncateAutoRouteField(&item.Route.Effort, "attempts.effort", 32, minimal.Truncated)
+			truncateAutoRouteField(&item.ResolvedModel, "attempts.resolved_model", 128, minimal.Truncated)
+			minimal.Attempts = append(minimal.Attempts, item)
+		}
+	}
 	if detail.Trace != nil {
 		trace := detail.Trace
 		for _, omitted := range []struct {
@@ -622,6 +758,12 @@ func encodeAutoRouteDetailEncodingError(detail autoRouteDetail) string {
 		if working.Result.Decision != nil {
 			working.Truncated.markField("result.decision")
 			working.Result.Decision = nil
+		}
+	}
+	for i := range working.Attempts {
+		if len(working.Attempts[i].Ladder) > 0 {
+			working.Truncated.markField("attempts.ladder")
+			working.Attempts[i].Ladder = nil
 		}
 	}
 	if working.Trace != nil {

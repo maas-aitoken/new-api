@@ -33,7 +33,9 @@ import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
+import { ROLE } from '@/lib/roles'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   EMPTY_ROUTE_LOG_FILTERS,
@@ -61,20 +63,26 @@ function secondsOf(date?: Date) {
   return date ? String(Math.floor(date.getTime() / 1000)) : ''
 }
 const JUDGMENTS = [
+  'remote',
+  'remote_failed',
   'live',
   'live_failed',
   'cache',
   'recent_failure',
   'session',
-  'auxiliary',
+  'compaction',
   'no_instruction',
   'unroutable',
 ]
 
-/** The routing logs, newest first; a row opens the process of its request. */
-export function RouteLogList(props: { scope?: RouteLogScope }) {
+/**
+ * The routing logs, newest first; a row opens the process of its request.
+ * Admins see every user's logs in full, other users only their own.
+ */
+export function RouteLogList() {
   const { t } = useTranslation()
-  const scope = props.scope ?? 'all'
+  const role = useAuthStore((state) => state.auth.user?.role ?? ROLE.GUEST)
+  const scope: RouteLogScope = role >= ROLE.ADMIN ? 'all' : 'self'
   const [draft, setDraft] = useState<RouteLogFilters>(EMPTY_ROUTE_LOG_FILTERS)
   const [filters, setFilters] = useState<RouteLogFilters>(
     EMPTY_ROUTE_LOG_FILTERS
@@ -82,7 +90,7 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
   const [pageIndex, setPageIndex] = useState(0)
   const [viewing, setViewing] = useState('')
   const logsQuery = useRouteLogs(filters, pageIndex, scope)
-  const columns = useRouteLogColumns(setViewing)
+  const columns = useRouteLogColumns(setViewing, scope)
 
   const items = logsQuery.data?.items ?? EMPTY_ITEMS
   const { table } = useDataTable({
@@ -109,6 +117,8 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
       ...draft,
       request_id: draft.request_id.trim(),
       request_params: draft.request_params.trim(),
+      strategy: draft.strategy.trim(),
+      experiment: draft.experiment.trim(),
     })
   }
   const reset = () => {
@@ -134,7 +144,7 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
       <div>
         <h4 className='text-sm font-medium'>{t('Routing logs')}</h4>
         <p className='text-muted-foreground mt-0.5 text-xs'>
-          {t('How each auto request got to its model, newest first.')}
+          {t('How each request routed afresh got to its model, newest first.')}
         </p>
       </div>
       <DataTableToolbar
@@ -177,6 +187,8 @@ export function RouteLogList(props: { scope?: RouteLogScope }) {
               }
             />
             {field('request_id', t('Request ID'))}
+            {scope === 'all' && field('strategy', t('Strategy'))}
+            {scope === 'all' && field('experiment', t('Experiment'))}
             {field('request_params', t('Request parameters'))}
             {scope === 'all' && field('user_id', t('User ID'))}
             {field('model', t('Model'))}

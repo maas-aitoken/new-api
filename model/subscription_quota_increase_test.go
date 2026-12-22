@@ -45,7 +45,13 @@ func TestIncreaseUserSubscriptionQuota(t *testing.T) {
 				db = openDialectAnalyticsDB(t, dialect.dbType, dsn)
 			}
 			useDialectAnalyticsDB(t, db, db, dialect.dbType)
-			require.NoError(t, db.AutoMigrate(&SubscriptionPlan{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &SubscriptionUsageAlert{}))
+			require.NoError(t, db.AutoMigrate(&SubscriptionPlan{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &SubscriptionUsageAlert{},
+				&UserDataScope{}, &UserDataScopeOrg{}, &UserQuotaManagerUser{}, &UserQuotaManagerOrg{}, &UserQuotaPolicy{}, &SubscriptionTierLockAlert{},
+				&SubscriptionTierDropNotice{}))
+			t.Cleanup(func() {
+				operation_setting.SetQuotaManagerSettings(false, 0, "")
+				operation_setting.SetQuotaLockedResetMaxAmount(0)
+			})
 			operation_setting.SetQuotaTierEnabled(true)
 			t.Cleanup(func() { operation_setting.SetQuotaTierEnabled(false) })
 			for name, run := range map[string]func(*testing.T){
@@ -56,12 +62,20 @@ func TestIncreaseUserSubscriptionQuota(t *testing.T) {
 				"raises a used-up tier":           testQuotaTierRaisesUsedUpTier,
 				"admin changes the plan in place": testAdminChangesSubscriptionPlanInPlace,
 				"usage alert once per crossing":   testSubscriptionUsageAlertOncePerCrossing,
+				"resolves quota managers":         testQuotaManagerResolution,
+				"lock pauses until the manager":   testQuotaLockPausesUntilTheManagerActs,
+				"locked tier drops at the reset":  testLockedQuotaTierDropsAtTheReset,
 			} {
 				operation_setting.SetQuotaTierEnabled(true)
+				operation_setting.SetQuotaManagerSettings(false, 0, "")
+				operation_setting.SetQuotaLockedResetMaxAmount(0)
 				// Plans of one case would join the tier ladder of the next.
-				for _, table := range []string{"users", "tokens", "logs", "quota_data", "subscription_plans", "user_subscriptions", "subscription_pre_consume_records", "subscription_usage_alerts"} {
+				for _, table := range []string{"users", "tokens", "logs", "quota_data", "subscription_plans", "user_subscriptions", "subscription_pre_consume_records", "subscription_usage_alerts",
+					"user_data_scopes", "user_data_scope_orgs", "user_quota_manager_users", "user_quota_manager_orgs", "user_quota_policies", "subscription_tier_lock_alerts",
+					"subscription_tier_drop_notices"} {
 					require.NoError(t, db.Exec("DELETE FROM "+table).Error)
 				}
+				InvalidateQuotaManagerCache()
 				t.Run(name, run)
 			}
 		})
@@ -306,12 +320,12 @@ func testQuotaTierRaisesUsedUpTier(t *testing.T) {
 	require.NoError(t, DB.Create(&UserSubscription{UserId: other.Id, PlanId: v1.Id, AmountTotal: 100, AmountUsed: 150, Status: "active",
 		StartTime: GetDBTimestamp() - 3600, EndTime: GetDBTimestamp() + 86400, NextResetTime: GetDBTimestamp() - 60, Source: SubscriptionSourceQuotaTier}).Error)
 	assert.Equal(t, []int{user.Id}, usedUp())
-	raise, err := AutoIncreaseUserSubscriptionQuota(other.Id)
+	raise, _, err := AutoIncreaseUserSubscriptionQuota(other.Id)
 	require.NoError(t, err)
 	assert.Nil(t, raise)
 
 	// 175 of 100 moves straight to the smallest tier above 175, in place.
-	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	raise, _, err = AutoIncreaseUserSubscriptionQuota(user.Id)
 	require.NoError(t, err)
 	require.NotNil(t, raise)
 	assert.Equal(t, v2.Id, raise.Plan.Id)
@@ -323,19 +337,19 @@ func testQuotaTierRaisesUsedUpTier(t *testing.T) {
 	assert.EqualValues(t, 300, subs[0].AmountTotal)
 	assert.EqualValues(t, 175, subs[0].AmountUsed)
 	assert.Empty(t, usedUp())
-	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	raise, _, err = AutoIncreaseUserSubscriptionQuota(user.Id)
 	require.NoError(t, err)
 	assert.Nil(t, raise)
 
 	// No tier covers 5000: the largest one, and nothing more after that.
 	require.NoError(t, DB.Model(&sub).Update("amount_used", 5000).Error)
-	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	raise, _, err = AutoIncreaseUserSubscriptionQuota(user.Id)
 	require.NoError(t, err)
 	require.NotNil(t, raise)
 	assert.Equal(t, v3.Id, raise.Plan.Id)
 	assert.EqualValues(t, 300, raise.PreviousTotal)
 	assert.Equal(t, []int{user.Id}, usedUp())
-	raise, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	raise, _, err = AutoIncreaseUserSubscriptionQuota(user.Id)
 	require.NoError(t, err)
 	assert.Nil(t, raise)
 
@@ -442,4 +456,289 @@ func testSubscriptionUsageAlertOncePerCrossing(t *testing.T) {
 	assert.Zero(t, alerts())
 	require.NoError(t, DB.Model(&heavy).Update("amount_used", 1000).Error)
 	assert.Equal(t, []int{heavy.Id}, due())
+}
+
+func seedQuotaManagerPerson(t *testing.T, name, orgPath, leaderEmail string) User {
+	t.Helper()
+	user := User{Username: name, Password: "unused-password-hash", AffCode: "aff-" + name, Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+		Group: "default", Email: name + "@example.com", OrgStr: orgPath, StraightLineManagerEmail: leaderEmail}
+	require.NoError(t, DB.Create(&user).Error)
+	return user
+}
+
+func quotaManagerIds(t *testing.T, userId int) ([]int, string) {
+	t.Helper()
+	InvalidateQuotaManagerCache()
+	resolution, err := ResolveQuotaManagers(userId)
+	require.NoError(t, err)
+	ids := make([]int, 0, len(resolution.Managers))
+	for _, manager := range resolution.Managers {
+		ids = append(ids, manager.Id)
+	}
+	return ids, resolution.Source
+}
+
+func testQuotaManagerResolution(t *testing.T) {
+	leader := seedQuotaManagerPerson(t, "qm-leader", "BU/RD", "")
+	member := seedQuotaManagerPerson(t, "qm-member", "BU/RD/Backend", " QM-Leader@Example.com ")
+	peer := seedQuotaManagerPerson(t, "qm-peer", "BU/RD/Web", "qm-leader@example.com")
+	department := seedQuotaManagerPerson(t, "qm-dept", "BU/Ops", "")
+	team := seedQuotaManagerPerson(t, "qm-team", "BU/Ops", "")
+	person := seedQuotaManagerPerson(t, "qm-person", "BU/Ops", "")
+	lonely := seedQuotaManagerPerson(t, "qm-lonely", "", "nobody@example.com")
+
+	// Default: the straight-line manager, matched case-insensitively; nobody else has one.
+	ids, source := quotaManagerIds(t, member.Id)
+	assert.Equal(t, []int{leader.Id}, ids)
+	assert.Equal(t, QuotaManagerSourceLeader, source)
+	ids, source = quotaManagerIds(t, lonely.Id)
+	assert.Empty(t, ids)
+	assert.Equal(t, QuotaManagerSourceNone, source)
+
+	// A business unit is granted for viewing only.
+	_, _, err := QuotaManagerGrant.Replace(department.Id, nil, []string{"BU"}, 1)
+	require.EqualError(t, err, "A business unit can only be granted for viewing data")
+
+	// A department grant replaces the straight-line manager; the deepest grant wins.
+	_, _, err = QuotaManagerGrant.Replace(department.Id, nil, []string{"BU/RD"}, 1)
+	require.NoError(t, err)
+	ids, source = quotaManagerIds(t, member.Id)
+	assert.Equal(t, []int{department.Id}, ids)
+	assert.Equal(t, QuotaManagerSourceOrg, source)
+	_, _, err = QuotaManagerGrant.Replace(team.Id, nil, []string{"BU/RD/Backend"}, 1)
+	require.NoError(t, err)
+	ids, _ = quotaManagerIds(t, member.Id)
+	assert.Equal(t, []int{team.Id}, ids)
+	ids, _ = quotaManagerIds(t, peer.Id)
+	assert.Equal(t, []int{department.Id}, ids)
+
+	// A person grant comes first; a disabled or excluded manager falls through to the next level.
+	_, _, err = QuotaManagerGrant.Replace(person.Id, []int{member.Id, person.Id}, nil, 1)
+	require.NoError(t, err)
+	ids, source = quotaManagerIds(t, member.Id)
+	assert.Equal(t, []int{person.Id}, ids)
+	assert.Equal(t, QuotaManagerSourceUser, source)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", person.Id).Update("status", common.UserStatusDisabled).Error)
+	ids, _ = quotaManagerIds(t, member.Id)
+	assert.Equal(t, []int{team.Id}, ids)
+	operation_setting.SetQuotaManagerSettings(false, 0, "qm-team@example.com")
+	ids, _ = quotaManagerIds(t, member.Id)
+	assert.Equal(t, []int{department.Id}, ids)
+	operation_setting.SetQuotaManagerSettings(false, 0, "")
+
+	// The department head of BU/RD is in it too; the backend member is the team's.
+	managed, err := ListQuotaManagedMemberIds(department.Id)
+	require.NoError(t, err)
+	assert.Equal(t, []int{leader.Id, peer.Id}, managed)
+
+	// Removing the department grant hands its people back to their straight-line manager.
+	changes, err := PreviewQuotaManagerGrant(department.Id, nil, nil)
+	require.NoError(t, err)
+	changed := map[int][]QuotaManagerContact{}
+	for _, change := range changes {
+		changed[change.UserId] = change.To
+	}
+	assert.Len(t, changes, 2)
+	assert.Empty(t, changed[leader.Id])
+	require.Len(t, changed[peer.Id], 1)
+	assert.Equal(t, leader.Id, changed[peer.Id][0].Id)
+	require.NoError(t, QuotaManagerGrant.Delete(department.Id))
+	ids, _ = quotaManagerIds(t, peer.Id)
+	assert.Equal(t, []int{leader.Id}, ids)
+
+	// A quota grant includes viewing the same people.
+	scope, err := GetUsageViewerScope(team.Id)
+	require.NoError(t, err)
+	assert.Contains(t, scope.UserIDs, member.Id)
+}
+
+func testQuotaLockPausesUntilTheManagerActs(t *testing.T) {
+	operation_setting.SetQuotaManagerSettings(true, 0, "")
+	v1 := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v1", TotalAmount: 100, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	v2 := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v2", TotalAmount: 300, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	v3 := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v3", TotalAmount: 1000, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	v4 := seedQuotaIncreasePlan(t, SubscriptionPlan{Title: "v4", TotalAmount: 2000, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	user := seedQuotaIncreaseUser(t, "quota-lock-user")
+	free := seedQuotaIncreaseUser(t, "quota-lock-default")
+	now := GetDBTimestamp()
+	seedSub := func(userId int) UserSubscription {
+		sub := UserSubscription{UserId: userId, PlanId: v1.Id, AmountTotal: 100, AmountUsed: 150, Status: "active",
+			StartTime: now - 3600, EndTime: now + 86400*30, Source: SubscriptionSourceQuotaTier}
+		require.NoError(t, DB.Create(&sub).Error)
+		return sub
+	}
+	sub := seedSub(user.Id)
+	seedSub(free.Id)
+	setUsed := func(used int64) {
+		require.NoError(t, DB.Model(&UserSubscription{}).Where("id = ?", sub.Id).Update("amount_used", used).Error)
+	}
+	preConsume := func(requestId string) error {
+		_, err := PreConsumeUserSubscription(requestId, user.Id, "m", 0, 1)
+		return err
+	}
+
+	// Not locked (the default): 150 of 100 rises to v2 as before.
+	raise, lock, err := AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, raise)
+	assert.Equal(t, v2.Id, raise.Plan.Id)
+	assert.Nil(t, lock)
+
+	// Locked at v2: it keeps working while quota is left, then stops; the lock is told once.
+	_, err = SetUserQuotaByManager(user.Id, 0, true, 99)
+	require.NoError(t, err)
+	require.NoError(t, preConsume("quota-left"))
+	setUsed(400)
+	raise, lock, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	assert.Nil(t, raise, "a locked quota never rises by itself")
+	require.NotNil(t, lock)
+	assert.Equal(t, QuotaTierLock{UserId: user.Id, SubscriptionId: sub.Id, PlanTitle: "v2", AmountTotal: 300, AmountUsed: 400}, *lock)
+	var lockErr *QuotaTierLockError
+	require.ErrorAs(t, preConsume("locked"), &lockErr)
+	assert.EqualValues(t, 300, lockErr.Lock.AmountTotal)
+	claimed, err := ClaimQuotaTierLockAlert(sub.Id, 300)
+	require.NoError(t, err)
+	assert.True(t, claimed)
+	claimed, err = ClaimQuotaTierLockAlert(sub.Id, 300)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+
+	// A self-service increase becomes a request to the managers.
+	needs, err := QuotaIncreaseNeedsManager(user.Id)
+	require.NoError(t, err)
+	assert.True(t, needs)
+	_, _, err = IncreaseUserSubscriptionQuota(user.Id)
+	var needsManager *QuotaIncreaseNeedsManagerError
+	require.ErrorAs(t, err, &needsManager)
+	assert.Equal(t, QuotaIncreaseNeedsManagerError{AmountUsed: 400, AmountTotal: 300}, *needsManager)
+
+	// Quota managers off: every lock is ignored and usage continues past the quota.
+	_, lock, err = AutoIncreaseUserSubscriptionQuota(free.Id)
+	require.NoError(t, err)
+	assert.Nil(t, lock)
+	operation_setting.SetQuotaManagerSettings(false, 0, "")
+	require.NoError(t, preConsume("managers-off"))
+	operation_setting.SetQuotaManagerSettings(true, 0, "")
+
+	// The manager moves the user to v3 in place, still locked: the used amount stays, the
+	// lock lifts and its record is dropped, so the next lock notifies again.
+	change, err := SetUserQuotaByManager(user.Id, v3.Id, true, 99)
+	require.NoError(t, err)
+	assert.EqualValues(t, 300, change.PreviousTotal)
+	subs := activeQuotaIncreaseSubs(t, user.Id)
+	require.Len(t, subs, 1)
+	assert.Equal(t, sub.Id, subs[0].Id)
+	assert.Equal(t, v3.Id, subs[0].PlanId)
+	assert.EqualValues(t, 1000, subs[0].AmountTotal)
+	assert.EqualValues(t, 401, subs[0].AmountUsed, "the request let through with managers off is billed")
+	require.NoError(t, preConsume("after-change"))
+	require.NoError(t, ClearLiftedQuotaTierLockAlerts())
+	var alerts int64
+	require.NoError(t, DB.Model(&SubscriptionTierLockAlert{}).Count(&alerts).Error)
+	assert.Zero(t, alerts)
+
+	// Used up at v3: locked again; unlocking lets it rise to v4.
+	setUsed(1000)
+	_, lock, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, lock)
+	require.ErrorAs(t, preConsume("locked-again"), &lockErr)
+	_, err = SetUserQuotaByManager(user.Id, 0, false, 99)
+	require.NoError(t, err)
+	raise, lock, err = AutoIncreaseUserSubscriptionQuota(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, raise)
+	assert.Equal(t, v4.Id, raise.Plan.Id)
+	assert.Nil(t, lock)
+}
+
+// The monthly reset moves a locked member down to the smallest tier covering last month's spend,
+// at most the configured quota, and never up; members not locked keep their tier.
+func testLockedQuotaTierDropsAtTheReset(t *testing.T) {
+	operation_setting.SetQuotaManagerSettings(true, 0, "")
+	operation_setting.SetQuotaLockedResetMaxAmount(3000)
+	tiers := map[int64]SubscriptionPlan{}
+	for _, amount := range []int64{200, 500, 1000, 2000, 3000, 5000, 10000} {
+		tiers[amount] = seedQuotaIncreasePlan(t, SubscriptionPlan{Title: fmt.Sprintf("tier-%d", amount), TotalAmount: amount, QuotaResetPeriod: SubscriptionResetMonthly}, true)
+	}
+	now := GetDBTimestamp()
+	member := func(name string, tier int64, used int64, locked bool) (User, UserSubscription) {
+		user := seedQuotaIncreaseUser(t, name)
+		// Last period started a month ago and is due now.
+		sub := UserSubscription{UserId: user.Id, PlanId: tiers[tier].Id, AmountTotal: tier, AmountUsed: used, Status: "active",
+			StartTime: now - 86400*40, EndTime: now + 86400*90, LastResetTime: now - 86400*31, NextResetTime: now - 60, Source: SubscriptionSourceQuotaTier}
+		require.NoError(t, DB.Create(&sub).Error)
+		if locked {
+			_, err := SetUserQuotaByManager(user.Id, 0, true, 99)
+			require.NoError(t, err)
+		}
+		return user, sub
+	}
+	billed, _ := member("reset-billed", 5000, 1500, true)
+	cases := []struct {
+		name   string
+		tier   int64
+		used   int64
+		locked bool
+		want   int64
+	}{
+		{"reset-heavy", 10000, 50000, true, 3000},
+		{"reset-exact", 5000, 3000, true, 3000},
+		{"reset-light", 3000, 450, true, 500},
+		{"reset-idle", 3000, 0, true, 200},
+		// Locked at 2000 with spend past it: the reset never raises.
+		{"reset-low", 2000, 2500, true, 2000},
+		{"reset-unlocked", 10000, 50000, false, 10000},
+	}
+	subs := make([]UserSubscription, len(cases))
+	for i, tc := range cases {
+		_, subs[i] = member(tc.name, tc.tier, tc.used, tc.locked)
+	}
+
+	// A request at the reset bills the new tier.
+	result, err := PreConsumeUserSubscription("reset-billed-request", billed.Id, "m", 0, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2000, result.AmountTotal)
+	assert.EqualValues(t, 1, result.AmountUsedAfter)
+	billedSubs := activeQuotaIncreaseSubs(t, billed.Id)
+	require.Len(t, billedSubs, 1)
+	assert.Equal(t, tiers[2000].Id, billedSubs[0].PlanId)
+
+	_, err = ResetDueSubscriptions(100)
+	require.NoError(t, err)
+	for i, tc := range cases {
+		var stored UserSubscription
+		require.NoError(t, DB.First(&stored, subs[i].Id).Error)
+		assert.EqualValues(t, tc.want, stored.AmountTotal, tc.name)
+		assert.Equal(t, tiers[tc.want].Id, stored.PlanId, tc.name)
+		assert.Zero(t, stored.AmountUsed, tc.name)
+		assert.Greater(t, stored.NextResetTime, now, tc.name)
+	}
+	// Each drop waits to be told, with last period's spend; a kept tier has none.
+	drops, err := ListSubscriptionTierDropNotices(100)
+	require.NoError(t, err)
+	told := make([][4]int64, 0, len(drops))
+	for _, drop := range drops {
+		require.Equal(t, tiers[drop.ToAmount].Id, drop.PlanId)
+		told = append(told, [4]int64{int64(drop.UserSubscriptionId), drop.FromAmount, drop.ToAmount, drop.LastUsed})
+	}
+	billedSub := activeQuotaIncreaseSubs(t, billed.Id)[0]
+	assert.ElementsMatch(t, [][4]int64{
+		{int64(billedSub.Id), 5000, 2000, 1500},
+		{int64(subs[0].Id), 10000, 3000, 50000},
+		{int64(subs[1].Id), 5000, 3000, 3000},
+		{int64(subs[2].Id), 3000, 500, 450},
+		{int64(subs[3].Id), 3000, 200, 0},
+	}, told)
+
+	// Without a configured quota (0) a locked member keeps the tier.
+	operation_setting.SetQuotaLockedResetMaxAmount(0)
+	_, kept := member("reset-off", 10000, 50000, true)
+	_, err = ResetDueSubscriptions(100)
+	require.NoError(t, err)
+	var stored UserSubscription
+	require.NoError(t, DB.First(&stored, kept.Id).Error)
+	assert.EqualValues(t, 10000, stored.AmountTotal)
+	assert.Zero(t, stored.AmountUsed)
 }

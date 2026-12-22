@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,6 +134,8 @@ func subscriptionPlanCacheKey(id int) string {
 	return strconv.Itoa(id)
 }
 
+// InvalidateSubscriptionPlanCache drops a plan written on this node from the
+// cache and tells the other nodes to drop their copies.
 func InvalidateSubscriptionPlanCache(planId int) {
 	if planId <= 0 {
 		return
@@ -141,6 +144,16 @@ func InvalidateSubscriptionPlanCache(planId int) {
 	_, _ = cache.DeleteMany([]string{subscriptionPlanCacheKey(planId)})
 	infoCache := getSubscriptionPlanInfoCache()
 	_ = infoCache.Purge()
+	BumpSyncTopic(SyncTopicSubscriptionPlans)
+}
+
+// PurgeSubscriptionPlanCache drops every cached plan, so the next reads load
+// them from the database.
+func PurgeSubscriptionPlanCache() error {
+	if err := getSubscriptionPlanCache().Purge(); err != nil {
+		return err
+	}
+	return getSubscriptionPlanInfoCache().Purge()
 }
 
 // CreateSubscriptionPlan writes Enabled=false explicitly: gorm:"default:true" omits it from the INSERT.
@@ -1378,15 +1391,17 @@ func (r *SubscriptionPreConsumeRecord) BeforeUpdate(tx *gorm.DB) error {
 	return nil
 }
 
-func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, plan *SubscriptionPlan, now int64) error {
+// maybeResetUserSubscriptionWithPlanTx starts the due period; true when a locked member moved
+// to another plan (call forgetSwitchedSubscriptions after the commit).
+func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, plan *SubscriptionPlan, now int64) (bool, error) {
 	if tx == nil || sub == nil || plan == nil {
-		return errors.New("invalid reset args")
+		return false, errors.New("invalid reset args")
 	}
 	if sub.NextResetTime > 0 && sub.NextResetTime > now {
-		return nil
+		return false, nil
 	}
 	if NormalizeResetPeriod(plan.QuotaResetPeriod) == SubscriptionResetNever {
-		return nil
+		return false, nil
 	}
 	baseUnix := sub.LastResetTime
 	if baseUnix <= 0 {
@@ -1404,14 +1419,32 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 		if sub.NextResetTime == 0 && next > 0 {
 			sub.NextResetTime = next
 			sub.LastResetTime = base.Unix()
-			return tx.Save(sub).Error
+			return false, tx.Save(sub).Error
 		}
-		return nil
+		return false, nil
 	}
+	lastUsed := sub.AmountUsed
 	sub.AmountUsed = 0
 	sub.LastResetTime = base.Unix()
 	sub.NextResetTime = next
-	return tx.Save(sub).Error
+	if err := tx.Save(sub).Error; err != nil {
+		return false, err
+	}
+	return resetLockedQuotaTierTx(tx, sub, plan, lastUsed)
+}
+
+// forgetSwitchedSubscriptions drops the cached plan and group of subscriptions whose plan a
+// committed transaction changed.
+func forgetSwitchedSubscriptions(userId int, subscriptionIds []int, operation string) {
+	if len(subscriptionIds) == 0 {
+		return
+	}
+	keys := make([]string, len(subscriptionIds))
+	for i, id := range subscriptionIds {
+		keys[i] = subscriptionPlanInfoCacheKey(id)
+	}
+	_, _ = getSubscriptionPlanInfoCache().DeleteMany(keys)
+	refreshSubscriptionUserGroupCache(userId, operation)
 }
 
 // PreConsumeUserSubscription pre-consumes from any active subscription total quota.
@@ -1429,6 +1462,8 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	now := GetDBTimestamp()
 
 	returnValue := &SubscriptionPreConsumeResult{}
+	// Subscriptions the period reset moved to another plan.
+	var switched []int
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var existing SubscriptionPreConsumeRecord
@@ -1470,8 +1505,12 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			if err != nil {
 				return err
 			}
-			if err := maybeResetUserSubscriptionWithPlanTx(tx, &subs[i], plan, now); err != nil {
+			moved, err := maybeResetUserSubscriptionWithPlanTx(tx, &subs[i], plan, now)
+			if err != nil {
 				return err
+			}
+			if moved {
+				switched = append(switched, subs[i].Id)
 			}
 			remain := subs[i].AmountTotal - subs[i].AmountUsed
 			if subs[i].AmountTotal <= 0 || remain >= amount {
@@ -1485,6 +1524,14 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 		if chosen == nil && tiers {
 			chosen = crossing
 			if chosen == nil {
+				// Every tier is used up: its policy may stop requests here instead.
+				lock, err := quotaTierLockTx(tx, userId, subs, now)
+				if err != nil {
+					return err
+				}
+				if lock != nil {
+					return &QuotaTierLockError{Lock: *lock}
+				}
 				chosen = &subs[0]
 			}
 		}
@@ -1529,6 +1576,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	if err != nil {
 		return nil, err
 	}
+	forgetSwitchedSubscriptions(userId, switched, common.LogText("locked quota reset"))
 	return returnValue, nil
 }
 
@@ -1581,6 +1629,7 @@ func ResetDueSubscriptions(limit int) (int, error) {
 		if err != nil || plan == nil {
 			continue
 		}
+		moved := false
 		err = DB.Transaction(func(tx *gorm.DB) error {
 			var locked UserSubscription
 			if err := lockForUpdate(tx).
@@ -1588,7 +1637,8 @@ func ResetDueSubscriptions(limit int) (int, error) {
 				First(&locked).Error; err != nil {
 				return nil
 			}
-			if err := maybeResetUserSubscriptionWithPlanTx(tx, &locked, plan, now); err != nil {
+			var err error
+			if moved, err = maybeResetUserSubscriptionWithPlanTx(tx, &locked, plan, now); err != nil {
 				return err
 			}
 			resetCount++
@@ -1596,6 +1646,9 @@ func ResetDueSubscriptions(limit int) (int, error) {
 		})
 		if err != nil {
 			return resetCount, err
+		}
+		if moved {
+			forgetSwitchedSubscriptions(subCopy.UserId, []int{subCopy.Id}, common.LogText("locked quota reset"))
 		}
 	}
 	return resetCount, nil
@@ -1668,4 +1721,48 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 		sub.AmountUsed = newUsed
 		return tx.Save(&sub).Error
 	})
+}
+
+// SettleUserSubscriptionDelta applies a post-request settlement delta and
+// returns the amount actually applied to AmountUsed. Unlike
+// PostConsumeUserSubscriptionDelta, which refuses overruns during reservation,
+// a positive delta that exceeds the remaining allowance fills the subscription
+// to AmountTotal and logs the uncovered part so subsequent requests do not keep
+// passing small pre-consumes on an unexhausted plan.
+func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+	if userSubscriptionId <= 0 {
+		return 0, errors.New("invalid userSubscriptionId")
+	}
+	if delta == 0 {
+		return 0, nil
+	}
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var sub UserSubscription
+		if err := lockForUpdate(tx).
+			Where("id = ?", userSubscriptionId).
+			First(&sub).Error; err != nil {
+			return err
+		}
+		charge := delta
+		// Quota tiers may pass the quota until the tier is raised, so the
+		// charge is recorded in full.
+		if charge > 0 && !operation_setting.IsQuotaTierEnabled() {
+			limit := int64(math.MaxInt64)
+			if sub.AmountTotal > 0 {
+				limit = sub.AmountTotal
+			}
+			charge = min(charge, max(limit-max(sub.AmountUsed, 0), 0))
+		}
+		newUsed := max(sub.AmountUsed+charge, 0)
+		applied = newUsed - sub.AmountUsed
+		sub.AmountUsed = newUsed
+		return tx.Save(&sub).Error
+	})
+	if err != nil {
+		return 0, err
+	}
+	if delta > 0 && applied < delta {
+		common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", userSubscriptionId, delta-applied))
+	}
+	return applied, nil
 }

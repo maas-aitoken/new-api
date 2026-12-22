@@ -233,6 +233,39 @@ func TestGetUsageAnalyticsForExternalPlatform(t *testing.T) {
 		require.NoError(t, err)
 		assert.ElementsMatch(t, tt.want, platforms, "users %v", tt.userIDs)
 	}
+
+	// User rows carry the local account's organization.
+	byUser, err := GetUsageAnalytics(UsageAnalyticsParams{Start: analyticsH1, End: analyticsH3, GroupBy: UsageAnalyticsGroupUserModel, Platform: "us"})
+	require.NoError(t, err)
+	for _, row := range byUser.Rows {
+		if *row.Username == "bob" {
+			assert.Equal(t, []string{"BU-B", "Core", "Web"}, []string{*row.BusinessUnit, *row.Department, *row.Team})
+		}
+	}
+
+	// Across platforms alice is one person with her models; people are counted once per model.
+	require.NoError(t, DB.Create(&QuotaData{UserID: 11, Username: "alice", ModelName: "model-a", CreatedAt: analyticsH1, Count: 1, Quota: 10}).Error)
+	platforms := []string{"local", "us", "jp"}
+	report, err := GetUsageReport(UsageAnalyticsParams{Start: analyticsH1, End: analyticsH3}, platforms)
+	require.NoError(t, err)
+	assert.Equal(t, []any{int64(16), int64(1359), int64(2), int64(2)},
+		[]any{report.Summary.RequestCount, report.Summary.Quota, report.Summary.ActiveUsers, report.Summary.ModelCount})
+	require.Len(t, report.Models, 2)
+	assert.Equal(t, []any{"model-a", int64(1309), int64(2)}, []any{*report.Models[0].ModelName, report.Models[0].Quota, *report.Models[0].UserCount})
+	assert.Equal(t, []any{"model-b", int64(50), int64(1)}, []any{*report.Models[1].ModelName, report.Models[1].Quota, *report.Models[1].UserCount})
+	require.Len(t, report.Users, 2)
+	alice := report.Users[0]
+	assert.Equal(t, []any{"alice", int64(13), int64(1159), "BU-A"}, []any{*alice.Username, alice.RequestCount, alice.Quota, *alice.BusinessUnit})
+	assert.Nil(t, alice.ModelName)
+	require.Len(t, alice.Models, 2)
+	assert.Equal(t, []any{"model-a", int64(1109)}, []any{*alice.Models[0].ModelName, alice.Models[0].Quota})
+	assert.Equal(t, []any{"model-b", int64(50)}, []any{*alice.Models[1].ModelName, alice.Models[1].Quota})
+
+	unit, err := GetUsageReport(UsageAnalyticsParams{Start: analyticsH1, End: analyticsH3, Org: UsageOrgFilter{BusinessUnit: "BU-A"}}, platforms)
+	require.NoError(t, err)
+	require.Len(t, unit.Users, 1)
+	require.Len(t, unit.Models, 2)
+	assert.Equal(t, []any{"model-a", int64(1109), int64(1)}, []any{*unit.Models[0].ModelName, unit.Models[0].Quota, *unit.Models[0].UserCount})
 }
 
 // External usage recorded at list price is charged once at the platform's channel model multipliers.

@@ -97,30 +97,37 @@ func alertRules(enabled map[string]float64) map[string]operation_setting.Resourc
 		threshold, ok := enabled[provider]
 		if !ok {
 			threshold = operation_setting.DefaultResourcePoolAlertThreshold
+			if provider == model.ResourcePoolClaude {
+				threshold = operation_setting.DefaultResourcePoolClaudeRemaining
+			}
 		}
 		rules[provider] = operation_setting.ResourcePoolAlertRule{Enabled: ok, Threshold: threshold}
 	}
 	return rules
 }
 
-// Claude is judged as a whole and per account group on used / limit credits,
-// and per source only while channel monitoring is switched on. The first
-// check above the threshold notifies once, later checks stay silent, and
-// dropping back below it sends one recovery notice.
+// Claude is judged per account group of every channel on remaining credits:
+// the unused credits of the enabled accounts, where a disabled account has
+// used up its quota. The first check below the threshold notifies once,
+// later checks stay silent, and rising back to it sends one recovery notice.
 func TestCheckResourcePoolWaterLevelsNotifiesOnceAndOnRecovery(t *testing.T) {
 	sent, failNext := setupResourcePoolAlertTest(t)
 	upstream := seedResourcePoolAlertSource(t, model.ResourcePoolClaude, "anthropic1")
 	require.NoError(t, SaveResourcePoolAlertConfig(ResourcePoolAlertConfig{
 		Enabled: true, WebhookURL: testWeComWebhook, Mentions: "13800000000, zhangsan,@all",
 		NotifyStart: "09:00", NotifyEnd: "21:00",
-		Rules: alertRules(map[string]float64{model.ResourcePoolClaude: 80}),
+		Rules: alertRules(map[string]float64{model.ResourcePoolClaude: 2000}),
 	}))
-	high := `{"accounts":[
-		{"id":"a1","enabled":true,"groups":["aws1"],"usage_current":900,"usage_limit":1000},
-		{"id":"a2","enabled":true,"groups":["aws2"],"usage_current":800,"usage_limit":1000},
-		{"id":"a3","enabled":true,"groups":["aws2"],"usage_current":400,"usage_limit":1000}
+	// aws1: one account, 1500 of 10000 left. aws2: four accounts, 40000 in
+	// total, 2500 + 10000 + 10000 left and one disabled.
+	low := `{"accounts":[
+		{"id":"a1","enabled":true,"groups":["aws1"],"usage_current":8500,"usage_limit":10000},
+		{"id":"a2","enabled":true,"groups":["aws2"],"usage_current":7500,"usage_limit":10000},
+		{"id":"a3","enabled":true,"groups":["aws2"],"usage_current":0,"usage_limit":10000},
+		{"id":"a4","enabled":true,"groups":["aws2"],"usage_current":0,"usage_limit":10000},
+		{"id":"a5","enabled":false,"groups":["aws2"]}
 	]}`
-	upstream.Store(high)
+	upstream.Store(low)
 
 	// A rejected send leaves the state unsaved, so the next check retries.
 	failNext.Store(1)
@@ -132,75 +139,148 @@ func TestCheckResourcePoolWaterLevelsNotifiesOnceAndOnRecovery(t *testing.T) {
 	_, err = CheckResourcePoolWaterLevels(context.Background())
 	require.NoError(t, err)
 	require.Len(t, *sent, 1)
-	// aws1 is 900/1000 = 90%; aws2 is 1200/2000 = 60%; the whole pool is 2100/3000 = 70%.
 	lines := strings.Split((*sent)[0].Text.Content, "\n")
 	require.Len(t, lines, 2)
 	assert.True(t, strings.HasPrefix(lines[0], "【资源池水位告警】MaaS 20"), lines[0])
-	assert.Equal(t, "[告警] Claude 分组 aws1 水位 90.0%，已达到阈值 80%", lines[1])
+	assert.Equal(t, "[告警] Claude 渠道 anthropic1 分组 aws1 剩余用量 1500，总量 10000（1 个账号，0 个已禁用），已低于阈值 2000", lines[1])
 	assert.Equal(t, []string{"zhangsan", "@all"}, (*sent)[0].Text.MentionedList)
 	assert.Equal(t, []string{"13800000000"}, (*sent)[0].Text.MentionedMobileList)
 	alerting := GetResourcePoolAlertConfig().Alerting
 	require.Len(t, alerting, 1)
-	assert.Equal(t, "aws1", alerting[0].Name)
+	assert.Equal(t, "anthropic1", alerting[0].Name)
+	assert.Equal(t, "aws1", alerting[0].Group)
+	assert.Equal(t, 1500.0, alerting[0].Remaining)
+	assert.Equal(t, 85.0, alerting[0].Level)
 
-	// Still above the threshold: silent. An upstream outage keeps the state.
+	// Still below the threshold: silent, though the console sees the latest
+	// numbers. An upstream outage keeps the state.
+	upstream.Store(strings.Replace(low, `"usage_current":8500`, `"usage_current":9000`, 1))
 	_, err = CheckResourcePoolWaterLevels(context.Background())
 	require.NoError(t, err)
+	assert.Equal(t, 1000.0, GetResourcePoolAlertConfig().Alerting[0].Remaining)
 	upstream.Store("")
 	_, err = CheckResourcePoolWaterLevels(context.Background())
 	require.NoError(t, err)
 	assert.Len(t, *sent, 1)
 	assert.Len(t, GetResourcePoolAlertConfig().Alerting, 1)
 
-	// The whole pool rises above the threshold while aws1 recovers. The
-	// source is at the same level, but channels are not monitored by default.
+	// aws2 drops below the threshold while aws1 recovers. Disabled accounts
+	// without a quota count as 10000 used up.
 	upstream.Store(`{"accounts":[
-		{"id":"a1","enabled":true,"groups":["aws1"],"usage_current":100,"usage_limit":1000},
-		{"id":"a2","enabled":true,"groups":["aws2"],"usage_current":1000,"usage_limit":1000},
-		{"id":"a3","enabled":false,"groups":["aws2"]}
+		{"id":"a1","enabled":true,"groups":["aws1"],"usage_current":100,"usage_limit":10000},
+		{"id":"a2","enabled":true,"groups":["aws2"],"usage_current":8200.5,"usage_limit":10000},
+		{"id":"a3","enabled":false,"groups":["aws2"]},
+		{"id":"a4","enabled":false,"groups":["aws2"]},
+		{"id":"a5","enabled":false,"groups":["aws2"]}
 	]}`)
 	_, err = CheckResourcePoolWaterLevels(context.Background())
 	require.NoError(t, err)
 	require.Len(t, *sent, 2)
-	// A disabled account without a quota counts as 10000/10000 used up.
 	assert.Equal(t, []string{
-		"[告警] Claude 分组 aws2 水位 100.0%，已达到阈值 80%",
-		"[告警] Claude 整体 水位 92.5%，已达到阈值 80%",
-		"[恢复] Claude 分组 aws1 水位 10.0%，已回落到阈值 80% 以下",
+		"[告警] Claude 渠道 anthropic1 分组 aws2 剩余用量 1799.5，总量 40000（4 个账号，3 个已禁用），已低于阈值 2000",
+		"[恢复] Claude 渠道 anthropic1 分组 aws1 剩余用量 9900，总量 10000（1 个账号，0 个已禁用），已回到阈值 2000 及以上",
 	}, strings.Split((*sent)[1].Text.Content, "\n")[1:])
-	assert.Len(t, GetResourcePoolAlertConfig().Alerting, 2)
+	alerting = GetResourcePoolAlertConfig().Alerting
+	require.Len(t, alerting, 1)
+	assert.Equal(t, "aws2", alerting[0].Group)
 
-	// Switching channel monitoring on reports the source as well.
+	// Lowering the threshold below the remaining credits recovers the group.
 	config := GetResourcePoolAlertConfig()
-	assert.False(t, config.ClaudeSourceEnabled)
-	config.ClaudeSourceEnabled = true
+	assert.Equal(t, 2000.0, config.Rules[model.ResourcePoolClaude].Threshold)
+	config.Rules[model.ResourcePoolClaude] = operation_setting.ResourcePoolAlertRule{Enabled: true, Threshold: 1000}
 	require.NoError(t, SaveResourcePoolAlertConfig(config))
 	_, err = CheckResourcePoolWaterLevels(context.Background())
 	require.NoError(t, err)
 	require.Len(t, *sent, 3)
-	assert.Equal(t, []string{"[告警] Claude 渠道 anthropic1 水位 92.5%，已达到阈值 80%"},
-		strings.Split((*sent)[2].Text.Content, "\n")[1:])
-	assert.Len(t, GetResourcePoolAlertConfig().Alerting, 3)
-
-	// Switching it back off drops the source without a recovery notice, even
-	// when the upstream cannot be polled at that moment.
-	config = GetResourcePoolAlertConfig()
-	assert.True(t, config.ClaudeSourceEnabled)
-	config.ClaudeSourceEnabled = false
-	require.NoError(t, SaveResourcePoolAlertConfig(config))
-	upstream.Store("")
-	_, err = CheckResourcePoolWaterLevels(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, *sent, 3)
-	alerting = GetResourcePoolAlertConfig().Alerting
-	require.Len(t, alerting, 2)
-	assert.Equal(t, []string{"group", "pool"}, []string{alerting[0].Kind, alerting[1].Kind})
+	assert.Empty(t, GetResourcePoolAlertConfig().Alerting)
 
 	// Turning alerts off forgets what was reported.
+	config = GetResourcePoolAlertConfig()
+	config.Rules[model.ResourcePoolClaude] = operation_setting.ResourcePoolAlertRule{Enabled: true, Threshold: 2000}
+	require.NoError(t, SaveResourcePoolAlertConfig(config))
+	_, err = CheckResourcePoolWaterLevels(context.Background())
+	require.NoError(t, err)
+	require.Len(t, GetResourcePoolAlertConfig().Alerting, 1)
 	config = GetResourcePoolAlertConfig()
 	config.Enabled = false
 	require.NoError(t, SaveResourcePoolAlertConfig(config))
 	assert.Empty(t, GetResourcePoolAlertConfig().Alerting)
+}
+
+// The same group name in two Claude channels is two targets.
+func TestCheckResourcePoolWaterLevelsSplitsClaudeGroupsByChannel(t *testing.T) {
+	sent, _ := setupResourcePoolAlertTest(t)
+	first := seedResourcePoolAlertSource(t, model.ResourcePoolClaude, "kiro1")
+	require.NoError(t, SaveResourcePoolAlertConfig(ResourcePoolAlertConfig{
+		Enabled: true, WebhookURL: testWeComWebhook, NotifyStart: "00:00", NotifyEnd: "00:00",
+		Rules: alertRules(map[string]float64{model.ResourcePoolClaude: 2000}),
+	}))
+	sources, err := model.GetResourcePoolSources(model.ResourcePoolClaude)
+	require.NoError(t, err)
+	require.Len(t, sources, 1)
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"accounts":[{"id":"b1","enabled":false,"groups":["aws1"]}]}`))
+	}))
+	t.Cleanup(second.Close)
+	require.NoError(t, model.SaveResourcePoolSources(model.ResourcePoolClaude, []*model.ResourcePoolSource{
+		sources[0], {Name: "kiro2", Endpoint: second.URL, Enabled: true},
+	}))
+	first.Store(`{"accounts":[{"id":"a1","enabled":true,"groups":["aws1"],"usage_current":1000,"usage_limit":10000}]}`)
+
+	_, err = CheckResourcePoolWaterLevels(context.Background())
+	require.NoError(t, err)
+	require.Len(t, *sent, 1)
+	assert.Equal(t, []string{"[告警] Claude 渠道 kiro2 分组 aws1 剩余用量 0，总量 10000（1 个账号，1 个已禁用），已低于阈值 2000"},
+		strings.Split((*sent)[0].Text.Content, "\n")[1:])
+}
+
+// A muted Claude channel group is skipped: muting drops its alert without a
+// recovery notice, and unmuting reports it again if it is still low.
+func TestCheckResourcePoolWaterLevelsSkipsMutedClaudeGroups(t *testing.T) {
+	sent, _ := setupResourcePoolAlertTest(t)
+	upstream := seedResourcePoolAlertSource(t, model.ResourcePoolClaude, "kiro1")
+	require.NoError(t, SaveResourcePoolAlertConfig(ResourcePoolAlertConfig{
+		Enabled: true, WebhookURL: testWeComWebhook, NotifyStart: "00:00", NotifyEnd: "00:00",
+		Rules: alertRules(map[string]float64{model.ResourcePoolClaude: 2000}),
+	}))
+	sources, err := model.GetResourcePoolSources(model.ResourcePoolClaude)
+	require.NoError(t, err)
+	sourceId := sources[0].Id
+	upstream.Store(`{"accounts":[
+		{"id":"a1","enabled":true,"groups":["aws1"],"usage_current":9000,"usage_limit":10000},
+		{"id":"a2","enabled":true,"groups":["aws2"],"usage_current":9000,"usage_limit":10000}
+	]}`)
+
+	_, err = CheckResourcePoolWaterLevels(context.Background())
+	require.NoError(t, err)
+	require.Len(t, *sent, 1)
+	require.Len(t, GetResourcePoolAlertConfig().Alerting, 2)
+
+	// Invalid targets are rejected.
+	assert.Error(t, SetResourcePoolAlertMute(0, "aws1", true))
+	assert.Error(t, SetResourcePoolAlertMute(sourceId+100, "aws1", true))
+
+	require.NoError(t, SetResourcePoolAlertMute(sourceId, " aws1 ", true))
+	require.NoError(t, SetResourcePoolAlertMute(sourceId, "aws1", true))
+	config := GetResourcePoolAlertConfig()
+	assert.Equal(t, []operation_setting.ResourcePoolAlertMute{{SourceId: sourceId, Group: "aws1"}}, config.Muted)
+	require.Len(t, config.Alerting, 1)
+	assert.Equal(t, "aws2", config.Alerting[0].Group)
+
+	// Saving the form keeps the mute list.
+	require.NoError(t, SaveResourcePoolAlertConfig(config))
+	_, err = CheckResourcePoolWaterLevels(context.Background())
+	require.NoError(t, err)
+	assert.Len(t, *sent, 1)
+	assert.Len(t, GetResourcePoolAlertConfig().Alerting, 1)
+
+	require.NoError(t, SetResourcePoolAlertMute(sourceId, "aws1", false))
+	assert.Empty(t, GetResourcePoolAlertConfig().Muted)
+	_, err = CheckResourcePoolWaterLevels(context.Background())
+	require.NoError(t, err)
+	require.Len(t, *sent, 2)
+	assert.Equal(t, []string{"[告警] Claude 渠道 kiro1 分组 aws1 剩余用量 1000，总量 10000（1 个账号，0 个已禁用），已低于阈值 2000"},
+		strings.Split((*sent)[1].Text.Content, "\n")[1:])
 }
 
 // GPT / Gemini / Grok are judged per source on the average 7d usage of the
@@ -298,6 +378,9 @@ func TestSaveResourcePoolAlertConfigValidatesAndKeepsWebhook(t *testing.T) {
 		"threshold too big": func(c *ResourcePoolAlertConfig) {
 			c.Rules[model.ResourcePoolGPT] = operation_setting.ResourcePoolAlertRule{Threshold: 101}
 		},
+		"zero remaining": func(c *ResourcePoolAlertConfig) {
+			c.Rules[model.ResourcePoolClaude] = operation_setting.ResourcePoolAlertRule{Enabled: true}
+		},
 	} {
 		config := valid
 		config.Rules = alertRules(map[string]float64{model.ResourcePoolGPT: 90})
@@ -310,7 +393,8 @@ func TestSaveResourcePoolAlertConfigValidatesAndKeepsWebhook(t *testing.T) {
 	assert.Equal(t, "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****5678", saved.WebhookURL)
 	assert.True(t, saved.WebhookConfigured)
 	assert.Equal(t, operation_setting.ResourcePoolAlertRule{Enabled: true, Threshold: 90}, saved.Rules[model.ResourcePoolGPT])
-	assert.Equal(t, operation_setting.ResourcePoolAlertRule{Threshold: 80}, saved.Rules[model.ResourcePoolClaude])
+	// Claude's threshold is remaining credits, 2000 by default.
+	assert.Equal(t, operation_setting.ResourcePoolAlertRule{Threshold: 2000}, saved.Rules[model.ResourcePoolClaude])
 
 	// An empty URL or the echoed mask keeps the stored webhook.
 	for _, echoed := range []string{"", saved.WebhookURL} {

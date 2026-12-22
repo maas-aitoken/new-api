@@ -89,6 +89,8 @@ type Attempt struct {
 	firstChunkTime   time.Time
 	firstContentTime time.Time
 	sawUnknownChunk  bool
+	ttftMs           int64
+	hasTtft          bool
 
 	// annotated by NoteUsage, from the billing layer (already scaled by channel cost multiplier)
 	usageKnown      bool
@@ -98,6 +100,8 @@ type Attempt struct {
 	reasoningTokens int
 	costActual      int
 
+	// set by Finish
+	elapsed  time.Duration
 	finished bool
 }
 
@@ -142,6 +146,27 @@ func (a *Attempt) AttemptId() string {
 		return ""
 	}
 	return a.attemptId
+}
+
+// TTFTMs returns this attempt's time to first generated content after Finish.
+// A missing value means the attempt produced no measurable content.
+func (a *Attempt) TTFTMs() (int64, bool) {
+	if a == nil {
+		return 0, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ttftMs, a.hasTtft
+}
+
+// Elapsed returns how long the attempt ran, from BeginAttempt to Finish.
+func (a *Attempt) Elapsed() time.Duration {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.elapsed
 }
 
 func fromContext(c *gin.Context) *Attempt {

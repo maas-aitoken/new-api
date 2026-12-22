@@ -387,7 +387,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 		return hosttypes.PriceData{}, err
 	}
 
-	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info)
+	requestInput, err := ResolveIncomingBillingExprRequestInput(c, info, usedVars["param"])
 	if err != nil {
 		return hosttypes.PriceData{}, err
 	}
@@ -504,7 +504,7 @@ type RoutingPricer struct {
 // 估算为 0（请求体不可用、超限等）时按最小档估价。estimateInput 不能为 nil。
 func NewRoutingPricer(c *gin.Context, estimateInput func(originModel string) int64, acceptUnsetRatio bool) *RoutingPricer {
 	// 读不到请求体时表达式里的 param() 取不到值，按没有该参数估价，不让选路因此失败。
-	input, _ := ResolveIncomingBillingExprRequestInput(c, nil)
+	input, _ := ResolveIncomingBillingExprRequestInput(c, nil, true)
 	input.Headers = relaycommon.CloneRequestHeaders(c)
 	return &RoutingPricer{
 		input:            input,

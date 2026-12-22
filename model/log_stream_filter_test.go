@@ -34,8 +34,9 @@ func useSQLiteLogTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	// User logs read users to find their iSelf logs.
-	require.NoError(t, db.AutoMigrate(&Log{}, &User{}))
+	// User logs read users to find their iSelf logs, and tokens to find the
+	// business keys the user takes part in as a member.
+	require.NoError(t, db.AutoMigrate(&Log{}, &User{}, &Token{}))
 
 	previousDB, previousLogDB := DB, LOG_DB
 	previousLogDatabaseType := common.LogDatabaseType()

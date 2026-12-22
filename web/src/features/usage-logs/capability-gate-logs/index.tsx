@@ -32,7 +32,7 @@ export function CapabilityGateLogs() {
       </SectionPageLayout.Title>
       <SectionPageLayout.Content>
         <div className='flex h-full min-h-0 flex-col'>
-          <div className='min-h-0 flex-1'>
+          <div className='min-h-0 flex-1 overflow-y-auto'>
             <CapabilityGateEventLogs scope='self' />
           </div>
         </div>

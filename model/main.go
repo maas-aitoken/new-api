@@ -364,6 +364,7 @@ func migrateDB() error {
 		&ChannelModelEvent{},
 		&CapabilityGateEvent{},
 		&AutoRouteLog{},
+		&AutoRouteFeedback{},
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
@@ -373,6 +374,8 @@ func migrateDB() error {
 		&ExternalPeakTPM{},
 		&ExternalChannelCapability{},
 		&ExternalFlowData{},
+		&IselfHourlyUsage{},
+		&IselfHourlyFill{},
 		&Task{},
 		&TaskPlugin{},
 		&Model{},
@@ -405,15 +408,18 @@ func migrateDB() error {
 		&UserDataScope{},
 		&UserDataScopeOrg{},
 		&UserLeader{},
+		&UserQuotaManagerUser{},
+		&UserQuotaManagerOrg{},
+		&UserQuotaPolicy{},
+		&SubscriptionTierLockAlert{},
+		&SubscriptionTierDropNotice{},
 		&TvWatchSubmission{},
 	)
 	if err != nil {
 		return err
 	}
-	if DB.Migrator().HasIndex(&Supplier{}, "uk_supplier_name_deleted") {
-		if err := DB.Migrator().DropIndex(&Supplier{}, "uk_supplier_name_deleted"); err != nil {
-			return err
-		}
+	if err := dropReplacedUniqueIndexes(); err != nil {
+		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
@@ -462,6 +468,7 @@ func migrateDBFast() error {
 		{&ChannelModelEvent{}, "ChannelModelEvent"},
 		{&CapabilityGateEvent{}, "CapabilityGateEvent"},
 		{&AutoRouteLog{}, "AutoRouteLog"},
+		{&AutoRouteFeedback{}, "AutoRouteFeedback"},
 		{&Log{}, "Log"},
 		{&Midjourney{}, "Midjourney"},
 		{&TopUp{}, "TopUp"},
@@ -471,6 +478,8 @@ func migrateDBFast() error {
 		{&ExternalPeakTPM{}, "ExternalPeakTPM"},
 		{&ExternalChannelCapability{}, "ExternalChannelCapability"},
 		{&ExternalFlowData{}, "ExternalFlowData"},
+		{&IselfHourlyUsage{}, "IselfHourlyUsage"},
+		{&IselfHourlyFill{}, "IselfHourlyFill"},
 		{&Task{}, "Task"},
 		{&Model{}, "Model"},
 		{&Vendor{}, "Vendor"},
@@ -499,6 +508,11 @@ func migrateDBFast() error {
 		{&UserDataScope{}, "UserDataScope"},
 		{&UserDataScopeOrg{}, "UserDataScopeOrg"},
 		{&UserLeader{}, "UserLeader"},
+		{&UserQuotaManagerUser{}, "UserQuotaManagerUser"},
+		{&UserQuotaManagerOrg{}, "UserQuotaManagerOrg"},
+		{&UserQuotaPolicy{}, "UserQuotaPolicy"},
+		{&SubscriptionTierLockAlert{}, "SubscriptionTierLockAlert"},
+		{&SubscriptionTierDropNotice{}, "SubscriptionTierDropNotice"},
 		{&TvWatchSubmission{}, "TvWatchSubmission"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
@@ -524,10 +538,8 @@ func migrateDBFast() error {
 			return err
 		}
 	}
-	if DB.Migrator().HasIndex(&Supplier{}, "uk_supplier_name_deleted") {
-		if err := DB.Migrator().DropIndex(&Supplier{}, "uk_supplier_name_deleted"); err != nil {
-			return err
-		}
+	if err := dropReplacedUniqueIndexes(); err != nil {
+		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
@@ -555,7 +567,7 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{}, &RelayAttempt{}, &CapabilityGateEvent{}, &AutoRouteLog{})
+	return LOG_DB.AutoMigrate(&Log{}, &RelayAttempt{}, &CapabilityGateEvent{}, &AutoRouteLog{}, &AutoRouteFeedback{})
 }
 
 func migrateClickHouseLogDB() error {
@@ -585,6 +597,9 @@ func migrateClickHouseLogDB() error {
 		return err
 	}
 	if err := LOG_DB.Exec("ALTER TABLE auto_route_logs ADD COLUMN IF NOT EXISTS request_params String DEFAULT '' AFTER request_id").Error; err != nil {
+		return err
+	}
+	if err := LOG_DB.Exec(clickHouseAutoRouteFeedbackCreateTableSQL()).Error; err != nil {
 		return err
 	}
 	return nil
@@ -745,6 +760,36 @@ CREATE TABLE IF NOT EXISTS auto_route_logs (
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(toDateTime(created_at))
 ORDER BY (created_at, request_id)`
+}
+
+// clickHouseAutoRouteFeedbackCreateTableSQL mirrors the AutoRouteFeedback struct;
+// keep in sync by hand because AutoMigrate is bypassed for ClickHouse.
+func clickHouseAutoRouteFeedbackCreateTableSQL() string {
+	return `
+CREATE TABLE IF NOT EXISTS auto_route_feedbacks (
+	id Int64 DEFAULT 0,
+	created_at Int64 DEFAULT 0,
+	route_request_id String DEFAULT '',
+	answer_request_id String DEFAULT '',
+	short_code String DEFAULT '',
+	user_id Int32 DEFAULT 0,
+	token_id Int32 DEFAULT 0,
+	using_group String DEFAULT '',
+	strategy_id String DEFAULT '',
+	experiment_id String DEFAULT '',
+	variant String DEFAULT '',
+	` + "`model`" + ` String DEFAULT '',
+	effort String DEFAULT '',
+	task_type String DEFAULT '',
+	preference String DEFAULT '',
+	rating Int32 DEFAULT 0,
+	tags String DEFAULT '',
+	comment String DEFAULT '',
+	meta String DEFAULT ''
+)
+ENGINE = MergeTree()
+PARTITION BY toYYYYMM(toDateTime(created_at))
+ORDER BY (route_request_id, created_at)`
 }
 
 type sqliteColumnDef struct {

@@ -2,6 +2,7 @@ package operation_setting
 
 import (
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,7 +16,14 @@ const (
 	DefaultResourcePoolAlertThreshold   = 80.0
 	DefaultResourcePoolAlertNotifyStart = "09:00"
 	DefaultResourcePoolAlertNotifyEnd   = "21:00"
+	// DefaultResourcePoolClaudeRemaining is the default Claude threshold: a
+	// channel group is reported once its remaining credits drop below it.
+	DefaultResourcePoolClaudeRemaining = 2000.0
 )
+
+// resourcePoolAlertClaude matches model.ResourcePoolClaude, which this
+// package cannot import.
+const resourcePoolAlertClaude = "claude"
 
 // ResourcePoolAlertRule is the water level threshold of one provider.
 type ResourcePoolAlertRule struct {
@@ -23,14 +31,23 @@ type ResourcePoolAlertRule struct {
 	Threshold float64 `json:"threshold"`
 }
 
-// ResourcePoolAlertState is one target that was reported as above its
-// threshold and has not been reported as recovered yet.
+// ResourcePoolAlertState is one target that was reported as past its
+// threshold and has not been reported as recovered yet. SourceId / Name are
+// the channel. Claude targets are one account group of one channel: Group is
+// the account group, and Remaining / Total / Accounts / Disabled its credits
+// and accounts.
 type ResourcePoolAlertState struct {
-	Provider string  `json:"provider"`
-	Kind     string  `json:"kind"`
-	Name     string  `json:"name"`
-	Level    float64 `json:"level"`
-	Since    int64   `json:"since"`
+	Provider  string  `json:"provider"`
+	Kind      string  `json:"kind"`
+	SourceId  int64   `json:"source_id,omitempty"`
+	Name      string  `json:"name"`
+	Group     string  `json:"group,omitempty"`
+	Level     float64 `json:"level"`
+	Remaining float64 `json:"remaining,omitempty"`
+	Total     float64 `json:"total,omitempty"`
+	Accounts  int     `json:"accounts,omitempty"`
+	Disabled  int     `json:"disabled,omitempty"`
+	Since     int64   `json:"since"`
 }
 
 // ResourcePoolAlertSetting configures the hourly water level check of the
@@ -44,13 +61,31 @@ type ResourcePoolAlertSetting struct {
 	Mentions string `json:"mentions"`
 	// NotifyStart / NotifyEnd bound the daily period ("HH:MM", server time
 	// zone) in which the check runs. Equal values mean all day.
-	NotifyStart string                           `json:"notify_start"`
-	NotifyEnd   string                           `json:"notify_end"`
-	Rules       map[string]ResourcePoolAlertRule `json:"rules"`
-	// ClaudeSourceEnabled also checks every Claude channel on its own. Off
-	// by default: Claude is checked as a whole and per account group.
-	ClaudeSourceEnabled bool                              `json:"claude_source_enabled"`
-	State               map[string]ResourcePoolAlertState `json:"state"`
+	NotifyStart string `json:"notify_start"`
+	NotifyEnd   string `json:"notify_end"`
+	// Rules holds the water level percentage of GPT / Gemini / Grok. The
+	// Claude entry is not read: Claude uses ClaudeRemaining.
+	Rules map[string]ResourcePoolAlertRule `json:"rules"`
+	// ClaudeRemaining is the Claude threshold in credits: every account
+	// group of every Claude channel is reported once its remaining credits
+	// drop below it. Disabled accounts count as fully used.
+	ClaudeRemaining float64                           `json:"claude_remaining"`
+	State           map[string]ResourcePoolAlertState `json:"state"`
+	// Muted lists the Claude channel groups the check skips. It is written
+	// by the mute toggle, not by the configuration form.
+	Muted []ResourcePoolAlertMute `json:"muted"`
+}
+
+// ResourcePoolAlertMute is one account group of one Claude channel whose
+// notifications are switched off.
+type ResourcePoolAlertMute struct {
+	SourceId int64  `json:"source_id"`
+	Group    string `json:"group"`
+}
+
+// IsMuted reports whether the group of the Claude channel is muted.
+func (s ResourcePoolAlertSetting) IsMuted(sourceId int64, group string) bool {
+	return slices.Contains(s.Muted, ResourcePoolAlertMute{SourceId: sourceId, Group: group})
 }
 
 var resourcePoolAlertSetting = ResourcePoolAlertSetting{
@@ -72,6 +107,7 @@ func GetResourcePoolAlertSetting() ResourcePoolAlertSetting {
 	setting := resourcePoolAlertSetting
 	setting.Rules = maps.Clone(setting.Rules)
 	setting.State = maps.Clone(setting.State)
+	setting.Muted = slices.Clone(setting.Muted)
 	if _, ok := ParseResourcePoolAlertClock(setting.NotifyStart); !ok {
 		setting.NotifyStart = DefaultResourcePoolAlertNotifyStart
 	}
@@ -82,9 +118,16 @@ func GetResourcePoolAlertSetting() ResourcePoolAlertSetting {
 }
 
 // Rule returns the provider's rule, with the default threshold when none or
-// an invalid one is stored.
+// an invalid one is stored. Claude's threshold is ClaudeRemaining, in credits.
 func (s ResourcePoolAlertSetting) Rule(provider string) ResourcePoolAlertRule {
 	rule := s.Rules[provider]
+	if provider == resourcePoolAlertClaude {
+		rule.Threshold = s.ClaudeRemaining
+		if rule.Threshold <= 0 {
+			rule.Threshold = DefaultResourcePoolClaudeRemaining
+		}
+		return rule
+	}
 	if rule.Threshold <= 0 || rule.Threshold > 100 {
 		rule.Threshold = DefaultResourcePoolAlertThreshold
 	}

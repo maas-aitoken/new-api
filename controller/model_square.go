@@ -12,9 +12,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/capability"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 )
 
 // modelSquarePricing 是模型级 token 单价，单位为美元/百万 token，由倍率换算得到。
@@ -194,13 +196,30 @@ func modelSquareItemFromModel(
 	return item
 }
 
-// loadModelSquareRoutes 返回所有启用的"模型 → 渠道"路由。
-func loadModelSquareRoutes() ([]modelSquareRoute, error) {
+// loadModelSquareRoutes 返回当前访问者可用分组内所有启用的"模型 → 渠道"路由。
+func loadModelSquareRoutes(usableGroup map[string]string) ([]modelSquareRoute, error) {
+	if len(usableGroup) == 0 {
+		return []modelSquareRoute{}, nil
+	}
+	groupNames := make([]string, 0, len(usableGroup)+1)
+	for group := range usableGroup {
+		groupNames = append(groupNames, group)
+	}
+	if _, hasAll := usableGroup["all"]; !hasAll {
+		groupNames = append(groupNames, "all")
+	}
+	slices.Sort(groupNames)
+	groupValues := make([]any, len(groupNames))
+	for i, name := range groupNames {
+		groupValues[i] = name
+	}
+
 	var routes []modelSquareRoute
 	err := model.DB.Table("abilities").
 		Select("abilities.model as model, channels.id as channel_id, channels.setting as setting").
 		Joins("JOIN channels ON channels.id = abilities.channel_id").
 		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
+		Where(clause.IN{Column: clause.Column{Table: "abilities", Name: "group"}, Values: groupValues}).
 		Distinct().
 		Order("abilities.model, channels.id").
 		Scan(&routes).Error
@@ -244,11 +263,8 @@ func buildModelSquareItems(
 	resolved map[string]*model.Model,
 	names []string,
 	routes []modelSquareRoute,
+	pricingByName map[string]model.Pricing,
 ) ([]modelSquareItem, error) {
-	pricingByName := make(map[string]model.Pricing)
-	for _, pricing := range model.GetPricing() {
-		pricingByName[pricing.ModelName] = pricing
-	}
 	snapshot, err := model.GetModelPricingSnapshot(append([]string(nil), names...))
 	if err != nil {
 		return nil, err
@@ -295,17 +311,18 @@ func buildModelSquareItems(
 	return items, nil
 }
 
-// getModelSquareItems 从启用路由出发构建模型广场列表。
-// 只要模型能被任意声明行（精确/前缀/后缀/包含）命中、有价格、有启用渠道，
+// getModelSquareItems 从当前访问者可见的启用路由出发构建模型广场列表。
+// 只要模型能被任意声明行命中、在访问者可用分组内有价格和启用渠道，
 // 就出现在广场里；元数据取命中行的描述、厂商与能力声明。
-func getModelSquareItems(offset, limit int) ([]modelSquareItem, int64, error) {
-	pricingByName := make(map[string]model.Pricing)
-	for _, pricing := range model.GetPricing() {
+func getModelSquareItems(usableGroup map[string]string, offset, limit int) ([]modelSquareItem, int64, *service.ModelSquareOrder, error) {
+	filteredPricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	pricingByName := make(map[string]model.Pricing, len(filteredPricing))
+	for _, pricing := range filteredPricing {
 		pricingByName[pricing.ModelName] = pricing
 	}
-	routes, err := loadModelSquareRoutes()
+	routes, err := loadModelSquareRoutes(usableGroup)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	names := make([]string, 0, len(routes))
 	seen := make(map[string]struct{}, len(routes))
@@ -320,11 +337,16 @@ func getModelSquareItems(offset, limit int) ([]modelSquareItem, int64, error) {
 		names = append(names, route.Model)
 	}
 	if len(names) == 0 {
-		return []modelSquareItem{}, 0, nil
+		var order *service.ModelSquareOrder
+		if offset == 0 {
+			emptyOrder := service.BuildModelSquareOrder(nil)
+			order = &emptyOrder
+		}
+		return []modelSquareItem{}, 0, order, nil
 	}
 	resolved, err := model.ResolveModelMetadataByName(names)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	visible := make([]string, 0, len(names))
 	for _, name := range names {
@@ -333,28 +355,42 @@ func getModelSquareItems(offset, limit int) ([]modelSquareItem, int64, error) {
 		}
 	}
 	sort.Strings(visible)
+	var order *service.ModelSquareOrder
+	if offset == 0 {
+		visiblePricing := make([]model.Pricing, len(visible))
+		for i, name := range visible {
+			visiblePricing[i] = pricingByName[name]
+		}
+		builtOrder := service.BuildModelSquareOrder(visiblePricing)
+		order = &builtOrder
+	}
 	total := len(visible)
 	if offset > 0 {
 		if offset >= total {
-			return []modelSquareItem{}, int64(total), nil
+			return []modelSquareItem{}, int64(total), nil, nil
 		}
 		visible = visible[offset:]
 	}
 	if limit > 0 && limit < len(visible) {
 		visible = visible[:limit]
 	}
-	items, err := buildModelSquareItems(resolved, visible, routes)
-	return items, int64(total), err
+	items, err := buildModelSquareItems(resolved, visible, routes, pricingByName)
+	return items, int64(total), order, err
 }
 
 // getModelSquareItemByCatalogKey 按广场路由键取详情。
 // 数值键保持旧链接兼容（元数据行 ID，仅精确声明）；非数值键是具体模型名。
-func getModelSquareItemByCatalogKey(key string) (*modelSquareItem, error) {
+func getModelSquareItemByCatalogKey(key string, usableGroup map[string]string) (*modelSquareItem, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil, errors.New("model not found")
 	}
-	routes, err := loadModelSquareRoutes()
+	filteredPricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	pricingByName := make(map[string]model.Pricing, len(filteredPricing))
+	for _, pricing := range filteredPricing {
+		pricingByName[pricing.ModelName] = pricing
+	}
+	routes, err := loadModelSquareRoutes(usableGroup)
 	if err != nil {
 		return nil, err
 	}
@@ -384,13 +420,16 @@ func getModelSquareItemByCatalogKey(key string) (*modelSquareItem, error) {
 		}
 		modelName = decoded
 	}
+	if _, hasPricing := pricingByName[modelName]; !hasPricing {
+		return nil, errors.New("model not found")
+	}
 	hasRoute := slices.ContainsFunc(routes, func(route modelSquareRoute) bool {
 		return route.Model == modelName
 	})
 	if !hasRoute {
 		return nil, errors.New("model not found")
 	}
-	items, err := buildModelSquareItems(map[string]*model.Model{modelName: meta}, []string{modelName}, routes)
+	items, err := buildModelSquareItems(map[string]*model.Model{modelName: meta}, []string{modelName}, routes, pricingByName)
 	if err != nil {
 		return nil, err
 	}
@@ -451,21 +490,29 @@ func GetModelSquare(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	items, total, err := getModelSquareItems(offset, limit)
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	usableGroup := service.GetUserUsableGroups(userGroup)
+	items, total, modelOrder, err := getModelSquareItems(usableGroup, offset, limit)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
+	data := gin.H{
 		"items":  items,
 		"total":  total,
 		"offset": offset,
 		"limit":  limit,
-	}})
+	}
+	if modelOrder != nil {
+		data["model_order"] = modelOrder
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
 }
 
 func GetModelSquareDetail(c *gin.Context) {
-	item, err := getModelSquareItemByCatalogKey(c.Param("id"))
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	usableGroup := service.GetUserUsableGroups(userGroup)
+	item, err := getModelSquareItemByCatalogKey(c.Param("id"), usableGroup)
 	if err != nil {
 		common.ApiErrorMsg(c, "model not found")
 		return

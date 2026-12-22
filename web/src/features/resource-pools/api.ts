@@ -314,18 +314,28 @@ export async function getCapacityPoolCapacity(
   return requireServerSuccess(response.data).data;
 }
 
-/** 一个 provider 的水位告警规则：阈值是百分比，范围 (0, 100]。 */
+/** 一个 provider 的告警规则：Claude 的阈值是分组剩余用量（低于时告警），其余是水位百分比，范围 (0, 100]。 */
 export type ResourcePoolAlertRule = {
   enabled: boolean;
   threshold: number;
 };
 
-/** 正处于告警中的目标：某个渠道（来源）；Claude 是整体（pool，name 为空）、分组，开启渠道监控后还有渠道。 */
+/** 正处于告警中的目标：GPT / Gemini / Grok 是渠道（source），Claude 是某个渠道下的某个分组（group）。 */
 export type ResourcePoolAlertTarget = {
   provider: ResourcePoolProvider;
-  kind: "source" | "group" | "pool";
+  kind: "source" | "group";
+  source_id?: number;
+  /** 渠道名。 */
   name: string;
+  /** Claude：账号分组。 */
+  group?: string;
+  /** 水位百分比；Claude 为已用占比（禁用账号计为用完）。 */
   level: number;
+  /** Claude：剩余用量、总量、账号数、禁用账号数。 */
+  remaining?: number;
+  total?: number;
+  accounts?: number;
+  disabled?: number;
   /** 首次超过阈值的时间，Unix 秒。 */
   since: number;
 };
@@ -340,11 +350,17 @@ export type ResourcePoolAlertConfig = {
   notify_start: string;
   notify_end: string;
   rules: Record<ResourcePoolProvider, ResourcePoolAlertRule>;
-  /** 是否还单独检测每个 Claude 渠道；默认关闭，只检测整体和分组。 */
-  claude_source_enabled: boolean;
+  /** 关闭了通知的 Claude 渠道分组；只能通过 muteResourcePoolAlert 修改。 */
+  muted?: ResourcePoolAlertMute[] | null;
   alerting: ResourcePoolAlertTarget[];
   /** 服务器时区相对 UTC 的偏移，例如 "+08:00"。 */
   utc_offset: string;
+};
+
+/** 某个 Claude 渠道下的某个账号分组。 */
+export type ResourcePoolAlertMute = {
+  source_id: number;
+  group: string;
 };
 
 export type ResourcePoolAlertInput = Pick<
@@ -355,7 +371,6 @@ export type ResourcePoolAlertInput = Pick<
   | "notify_start"
   | "notify_end"
   | "rules"
-  | "claude_source_enabled"
 >;
 
 const RESOURCE_POOL_ALERT_URL = "/api/channel/resource_pools/alert";
@@ -376,6 +391,18 @@ export async function saveResourcePoolAlert(
     success: boolean;
     data: ResourcePoolAlertConfig;
   }>(RESOURCE_POOL_ALERT_URL, config);
+  return requireServerSuccess(response.data).data;
+}
+
+/** 关闭或恢复某个 Claude 渠道分组的告警通知，返回更新后的配置。 */
+export async function muteResourcePoolAlert(
+  target: ResourcePoolAlertMute,
+  muted: boolean,
+): Promise<ResourcePoolAlertConfig> {
+  const response = await api.post<{
+    success: boolean;
+    data: ResourcePoolAlertConfig;
+  }>(`${RESOURCE_POOL_ALERT_URL}/mute`, { ...target, muted });
   return requireServerSuccess(response.data).data;
 }
 

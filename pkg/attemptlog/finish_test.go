@@ -198,6 +198,22 @@ func TestBuildRecordTtftFromContentTime(t *testing.T) {
 	assert.InDelta(t, 26.31, *record.TpsActual, 0.01)
 }
 
+func TestFinishExposesTtftForRuntimeMetricsWhenTelemetryIsInactive(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 8, 27, 10, 0, 0, 0, time.UTC)
+	attempt := &Attempt{
+		startTime:        start,
+		firstContentTime: start.Add(1200 * time.Millisecond),
+		features:         RequestFeatures{IsStream: true},
+	}
+
+	assert.Equal(t, OutcomeOK, attempt.Finish(nil, FinishInput{}))
+	ttftMs, ok := attempt.TTFTMs()
+	require.True(t, ok)
+	assert.Equal(t, int64(1200), ttftMs)
+}
+
 func TestBuildRecordOmitsTtftForContentFreeStream(t *testing.T) {
 	t.Parallel()
 

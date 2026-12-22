@@ -3,6 +3,7 @@ package model
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
@@ -435,6 +436,113 @@ func testIselfUsageAttribution(t *testing.T, swap func(i int) bool) {
 }
 
 // Finished whole hours are cached; partial and unfinished hours are read live.
+// One hour of iSelf requests the account "gateway" forwarded: recorded per person, token, channel,
+// model and group from this platform's logs, read the same way from an external platform's logs,
+// and moved off the forwarding account's synced rows to the people with an account here.
+func TestIselfHourlyUsageSplitsByPerson(t *testing.T) {
+	resetUsageAnalyticsState(t)
+	require.NoError(t, DB.AutoMigrate(&IselfHourlyUsage{}, &IselfHourlyFill{}))
+	clean := func() {
+		require.NoError(t, DB.Exec("DELETE FROM iself_hourly_usage").Error)
+		require.NoError(t, DB.Exec("DELETE FROM iself_hourly_fills").Error)
+	}
+	clean()
+	t.Cleanup(clean)
+	for _, user := range []User{
+		{Id: 10, Username: "gateway", Password: "password-g", AffCode: "aff-g", Status: common.UserStatusEnabled},
+		{Id: 11, Username: "alice", Password: "password-a", AffCode: "aff-a", Email: "alice@example.com", Status: common.UserStatusEnabled},
+		{Id: 13, Username: "twin1", Password: "password-t1", AffCode: "aff-t1", Email: "shared@example.com", Status: common.UserStatusEnabled},
+		{Id: 14, Username: "twin2", Password: "password-t2", AffCode: "aff-t2", Email: "shared@example.com", Status: common.UserStatusEnabled},
+	} {
+		require.NoError(t, DB.Create(&user).Error)
+	}
+	monthStart := time.Date(2026, 10, 1, 0, 0, 0, 0, time.Local).Unix()
+	hour := monthStart + 3600
+	forwarded := func(username, iselfEmail string, quota, prompt, completion int, other string) Log {
+		return Log{UserId: 10, Username: username, IselfEmail: iselfEmail, TokenId: 3, ChannelId: 5, Group: "default", ModelName: "gpt-a",
+			Type: LogTypeConsume, CreatedAt: hour + 60, Quota: quota, PromptTokens: prompt, CompletionTokens: completion, Other: other}
+	}
+	require.NoError(t, LOG_DB.Create(&[]Log{
+		forwarded("alice", "gateway", 100, 80, 20, ""),
+		forwarded("gateway", "alice@example.com", 200, 160, 40, `{"usage_semantic":"anthropic","cache_tokens":10,"cache_write_tokens":5,"list_quota_delta":50}`),
+		forwarded("nobody", "gateway", 50, 40, 10, ""),
+		forwarded("gateway", "shared@example.com", 70, 50, 20, ""),
+		{UserId: 11, Username: "alice", ModelName: "gpt-a", Type: LogTypeConsume, CreatedAt: hour + 60, Quota: 30},
+		{UserId: 10, Username: "alice", IselfEmail: "gateway", ModelName: "gpt-a", Type: LogTypeError, CreatedAt: hour + 60, Quota: 999},
+		{UserId: 10, Username: "alice", IselfEmail: "gateway", ModelName: "gpt-a", Type: LogTypeConsume, CreatedAt: hour + 3600, Quota: 999},
+	}).Error)
+
+	// The first runs record the oldest hours of the previous month, 48 at a time.
+	now := time.Date(2026, 11, 2, 10, 0, 0, 0, time.Local).Unix()
+	for run := 1; run <= 2; run++ {
+		filled, err := FillLocalIselfHours(now)
+		require.NoError(t, err)
+		assert.Equal(t, iselfLocalFillHours, filled)
+		hours, err := IselfHoursFilled(PlatformLocal, monthStart, now)
+		require.NoError(t, err)
+		assert.Len(t, hours, run*iselfLocalFillHours)
+	}
+	recorded, err := IselfHourlyUsages(PlatformLocal, hour, hour+3600)
+	require.NoError(t, err)
+	type usage struct {
+		applicant                     string
+		count, quota, delta, input    int64
+		completion, cacheRead, cacheW int64
+	}
+	summary := func(rows []IselfHourlyUsage) map[string]usage {
+		result := make(map[string]usage)
+		for _, row := range rows {
+			assert.Equal(t, [6]any{int64(10), "gateway", 3, 5, "gpt-a", "default"}, [6]any{row.ForwarderID, row.Forwarder, row.TokenID, row.ChannelID, row.ModelName, row.UseGroup})
+			result[row.Applicant] = usage{row.Applicant, row.Count, row.Quota, row.ListQuotaDelta, row.InputTokens, row.CompletionTokens, row.CacheReadTokens, row.CacheWriteTokens}
+		}
+		return result
+	}
+	want := map[string]usage{
+		"alice":              {"alice", 1, 100, 0, 80, 20, 0, 0},
+		"alice@example.com":  {"alice@example.com", 1, 200, 50, 175, 40, 10, 5},
+		"nobody":             {"nobody", 1, 50, 0, 40, 10, 0, 0},
+		"shared@example.com": {"shared@example.com", 1, 70, 0, 50, 20, 0, 0},
+	}
+	assert.Equal(t, want, summary(recorded))
+	var logs []*Log
+	require.NoError(t, LOG_DB.Where("created_at >= ? AND created_at < ?", hour, hour+3600).Find(&logs).Error)
+	assert.Equal(t, want, summary(IselfHourlyUsageFromLogs(logs)), "logs read from an external platform group the same way")
+
+	// As an external platform's rows: gateway's flow and quota rows give alice her two kinds of
+	// requests; the person without an account and the shared email stay with gateway.
+	flows := []ExternalFlowData{
+		{Platform: "jp", RemoteUserID: 10, LocalUserID: 90, RemoteUsername: "gateway", RemoteTokenID: 3, RemoteChannelID: 5, ModelName: "gpt-a", UseGroup: "default",
+			WindowStart: hour, WindowEnd: hour + 3599, Count: 5, Quota: 450, ListQuotaDelta: 50, TokenUsed: 400, CostMultiplier: 1},
+		{Platform: "jp", RemoteUserID: 11, LocalUserID: 11, RemoteUsername: "alice", ModelName: "gpt-a", WindowStart: hour, WindowEnd: hour + 3599, Count: 1, Quota: 30, CostMultiplier: 1},
+	}
+	quota := []ExternalQuotaData{{Platform: "jp", RemoteUserID: 10, LocalUserID: 90, RemoteUsername: "gateway", ModelName: "gpt-a", CreatedAt: hour,
+		Count: 5, Quota: 450, ListQuotaDelta: 50, TokenUsed: 400, InputTokens: 330, CompletionTokens: 70, CacheReadTokens: 10, CacheWriteTokens: 5, CacheCreationTokens: 5,
+		UseTimeTotal: 9, CostMultiplierSnapshot: 1}}
+	quota, flows, err = SplitExternalIselfUsage(quota, flows, recorded)
+	require.NoError(t, err)
+	flowOf := make(map[string][4]int64)
+	for _, row := range flows {
+		key := row.RemoteUsername + "/" + row.IselfApplicant
+		flowOf[key] = [4]int64{int64(row.LocalUserID), row.Count, row.Quota, row.TokenUsed}
+		assert.Equal(t, 1.0, row.CostMultiplier)
+	}
+	assert.Equal(t, map[string][4]int64{
+		"gateway/":                            {90, 3, 150, 85},
+		"alice/":                              {11, 1, 30, 0},
+		"alice/alice":                         {11, 1, 100, 100},
+		"alice@example.com/alice@example.com": {11, 1, 200, 215},
+	}, flowOf)
+	quotaOf := make(map[string][7]int64)
+	for _, row := range quota {
+		quotaOf[row.IselfApplicant] = [7]int64{int64(row.LocalUserID), row.Count, row.Quota, row.ListQuotaDelta, row.InputTokens, row.CacheCreationTokens, row.UseTimeTotal}
+	}
+	assert.Equal(t, map[string][7]int64{
+		"":                  {90, 3, 150, 0, 75, 0, 9},
+		"alice":             {11, 1, 100, 0, 80, 0, 0},
+		"alice@example.com": {11, 1, 200, 50, 175, 5, 0},
+	}, quotaOf)
+}
+
 func TestIselfAttributionAcrossCachedAndLiveHours(t *testing.T) {
 	resetUsageAnalyticsState(t)
 	for _, user := range []User{

@@ -130,6 +130,12 @@ const DIMENSION_GROUPS: Array<{
     label: 'tools.parallel',
     descriptionKey: 'Parallel tool calls requested by the client',
   },
+  {
+    value: 'tools.types',
+    label: 'tools.types',
+    descriptionKey:
+      'Tool definition types: function, custom, namespace and builtin tools',
+  },
 ]
 
 const createSchema = (t: (key: string) => string) =>

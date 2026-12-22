@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,10 +19,11 @@ import (
 
 const (
 	resourcePoolAlertKindSource = "source"
+	// resourcePoolAlertKindGroup is one account group of one Claude channel.
 	resourcePoolAlertKindGroup  = "group"
-	// resourcePoolAlertKindPool is a provider's whole pool, every source together.
-	resourcePoolAlertKindPool   = "pool"
 	resourcePoolAlertMaxMention = 512
+	// resourcePoolAlertMaxRemaining bounds the Claude remaining credits threshold.
+	resourcePoolAlertMaxRemaining = 1e9
 )
 
 var resourcePoolAlertProviderLabels = map[string]string{
@@ -33,6 +35,8 @@ var resourcePoolAlertProviderLabels = map[string]string{
 
 // ResourcePoolAlertConfig is what the console reads and writes. WebhookURL is
 // masked on the way out; an empty value on the way in keeps the stored one.
+// Rules["claude"].Threshold is the Claude remaining credits threshold; the
+// other providers' thresholds are water level percentages.
 type ResourcePoolAlertConfig struct {
 	Enabled           bool                                               `json:"enabled"`
 	WebhookURL        string                                             `json:"webhook_url"`
@@ -41,10 +45,10 @@ type ResourcePoolAlertConfig struct {
 	NotifyStart       string                                             `json:"notify_start"`
 	NotifyEnd         string                                             `json:"notify_end"`
 	Rules             map[string]operation_setting.ResourcePoolAlertRule `json:"rules"`
-	// ClaudeSourceEnabled also checks every Claude channel on its own, next
-	// to the whole pool and the account groups.
-	ClaudeSourceEnabled bool `json:"claude_source_enabled"`
-	// Alerting lists the targets currently reported as above their threshold.
+	// Muted lists the Claude channel groups whose notifications are off.
+	// Read only here: SetResourcePoolAlertMute changes it.
+	Muted []operation_setting.ResourcePoolAlertMute `json:"muted"`
+	// Alerting lists the targets currently reported as past their threshold.
 	Alerting []operation_setting.ResourcePoolAlertState `json:"alerting"`
 	// UTCOffset is the server time zone the notification period is read in.
 	UTCOffset string `json:"utc_offset"`
@@ -54,16 +58,16 @@ type ResourcePoolAlertConfig struct {
 func GetResourcePoolAlertConfig() ResourcePoolAlertConfig {
 	setting := operation_setting.GetResourcePoolAlertSetting()
 	config := ResourcePoolAlertConfig{
-		Enabled:             setting.Enabled,
-		WebhookURL:          MaskWeComGroupBotURL(setting.WebhookURL),
-		WebhookConfigured:   setting.WebhookURL != "",
-		Mentions:            setting.Mentions,
-		NotifyStart:         setting.NotifyStart,
-		NotifyEnd:           setting.NotifyEnd,
-		Rules:               make(map[string]operation_setting.ResourcePoolAlertRule, len(model.ResourcePoolProviders)),
-		ClaudeSourceEnabled: setting.ClaudeSourceEnabled,
-		Alerting:            make([]operation_setting.ResourcePoolAlertState, 0, len(setting.State)),
-		UTCOffset:           time.Now().Format("-07:00"),
+		Enabled:           setting.Enabled,
+		WebhookURL:        MaskWeComGroupBotURL(setting.WebhookURL),
+		WebhookConfigured: setting.WebhookURL != "",
+		Mentions:          setting.Mentions,
+		NotifyStart:       setting.NotifyStart,
+		NotifyEnd:         setting.NotifyEnd,
+		Rules:             make(map[string]operation_setting.ResourcePoolAlertRule, len(model.ResourcePoolProviders)),
+		Muted:             append([]operation_setting.ResourcePoolAlertMute{}, setting.Muted...),
+		Alerting:          make([]operation_setting.ResourcePoolAlertState, 0, len(setting.State)),
+		UTCOffset:         time.Now().Format("-07:00"),
 	}
 	for _, provider := range model.ResourcePoolProviders {
 		config.Rules[provider] = setting.Rule(provider)
@@ -115,27 +119,78 @@ func SaveResourcePoolAlertConfig(config ResourcePoolAlertConfig) error {
 		if !ok {
 			rule = operation_setting.GetResourcePoolAlertSetting().Rule(provider)
 		}
-		if rule.Threshold <= 0 || rule.Threshold > 100 {
+		if provider == model.ResourcePoolClaude {
+			if rule.Threshold <= 0 || rule.Threshold > resourcePoolAlertMaxRemaining {
+				return common.NewMessage("Enter a remaining credits threshold greater than 0")
+			}
+		} else if rule.Threshold <= 0 || rule.Threshold > 100 {
 			return common.NewMessage("Enter a percentage between 0 and 100")
 		}
 		rules[provider] = rule
 	}
+	claudeRemaining := rules[model.ResourcePoolClaude].Threshold
 	rulesJSON, err := common.Marshal(rules)
 	if err != nil {
 		return err
 	}
 	prefix := operation_setting.ResourcePoolAlertOptionPrefix
 	values := map[string]string{
-		prefix + "enabled":               strconv.FormatBool(config.Enabled),
-		prefix + "webhook_url":           webhookURL,
-		prefix + "mentions":              mentions,
-		prefix + "notify_start":          config.NotifyStart,
-		prefix + "notify_end":            config.NotifyEnd,
-		prefix + "rules":                 string(rulesJSON),
-		prefix + "claude_source_enabled": strconv.FormatBool(config.ClaudeSourceEnabled),
+		prefix + "enabled":          strconv.FormatBool(config.Enabled),
+		prefix + "webhook_url":      webhookURL,
+		prefix + "mentions":         mentions,
+		prefix + "notify_start":     config.NotifyStart,
+		prefix + "notify_end":       config.NotifyEnd,
+		prefix + "rules":            string(rulesJSON),
+		prefix + "claude_remaining": strconv.FormatFloat(claudeRemaining, 'f', -1, 64),
 	}
 	if !config.Enabled {
 		values[prefix+"state"] = "{}"
+	}
+	return model.UpdateOptionsBulk(values)
+}
+
+// SetResourcePoolAlertMute switches the notifications of one account group of
+// one Claude channel off or on. Muting also forgets the group's alert, so it
+// leaves the alerting list at once and sends no recovery notice; unmuting
+// lets the next check report it again if it is still below the threshold.
+func SetResourcePoolAlertMute(sourceId int64, group string, muted bool) error {
+	group = strings.TrimSpace(group)
+	if sourceId <= 0 || len(group) > resourcePoolAlertMaxMention {
+		return common.NewMessage("Invalid parameters")
+	}
+	setting := operation_setting.GetResourcePoolAlertSetting()
+	target := operation_setting.ResourcePoolAlertMute{SourceId: sourceId, Group: group}
+	list := slices.DeleteFunc(setting.Muted, func(item operation_setting.ResourcePoolAlertMute) bool {
+		return item == target
+	})
+	if muted {
+		// A source that no longer exists can still be unmuted, but not muted.
+		source, err := model.GetResourcePoolSourceById(sourceId)
+		if err != nil {
+			return err
+		}
+		if source == nil || source.Provider != model.ResourcePoolClaude {
+			return common.NewMessage("Invalid parameters")
+		}
+		list = append(list, target)
+	}
+	slices.SortFunc(list, func(a, b operation_setting.ResourcePoolAlertMute) int {
+		return cmp.Or(cmp.Compare(a.SourceId, b.SourceId), cmp.Compare(a.Group, b.Group))
+	})
+	mutedJSON, err := common.Marshal(list)
+	if err != nil {
+		return err
+	}
+	prefix := operation_setting.ResourcePoolAlertOptionPrefix
+	values := map[string]string{prefix + "muted": string(mutedJSON)}
+	key := resourcePoolAlertKey(model.ResourcePoolClaude, resourcePoolAlertKindGroup, strconv.FormatInt(sourceId, 10)+"/"+group)
+	if _, alerting := setting.State[key]; muted && alerting {
+		delete(setting.State, key)
+		stateJSON, err := common.Marshal(setting.State)
+		if err != nil {
+			return err
+		}
+		values[prefix+"state"] = string(stateJSON)
 	}
 	return model.UpdateOptionsBulk(values)
 }
@@ -181,112 +236,118 @@ func resourcePoolAlertKey(provider string, kind string, id string) string {
 	return provider + "/" + kind + "/" + id
 }
 
-// resourcePoolLevel is the water level of one account set, 0–100, with the
-// same definition the resource pool page uses. Quota pools (Claude) divide
-// total used credits by the total limit, disabled accounts included. Window
-// pools (GPT / Gemini / Grok) average the 7d usage of the accounts whose
-// numbers are current. ok is false when no account reports usage.
-func resourcePoolLevel(accounts []*model.ResourcePoolAccount, windowed bool, now time.Time) (level float64, ok bool) {
-	if windowed {
-		sum, live := 0.0, 0
-		for _, account := range accounts {
-			view := capacityAccountOf(account, true)
-			stale := view.status == "error" || view.status == "unauthorized" || view.status == "banned"
-			if !view.enabled || stale || view.windowExpired(now) {
-				continue
-			}
-			sum += view.used
-			live++
+// resourcePoolLevel is the water level of one window pool (GPT / Gemini /
+// Grok) source, 0–100: the average 7d usage of the accounts whose numbers are
+// current. ok is false when no account reports usage.
+func resourcePoolLevel(accounts []*model.ResourcePoolAccount, now time.Time) (level float64, ok bool) {
+	sum, live := 0.0, 0
+	for _, account := range accounts {
+		view := capacityAccountOf(account, true)
+		stale := view.status == "error" || view.status == "unauthorized" || view.status == "banned"
+		if !view.enabled || stale || view.windowExpired(now) {
+			continue
 		}
-		if live == 0 {
-			return 0, false
-		}
-		return sum / float64(live), true
+		sum += view.used
+		live++
 	}
-	if len(accounts) == 0 {
+	if live == 0 {
 		return 0, false
 	}
-	used, limit, percent := 0.0, 0.0, 0.0
-	for _, account := range accounts {
-		used += account.UsageCurrent
-		limit += account.UsageLimit
-		percent += account.UsagePercentage
-	}
-	level = percent / float64(len(accounts))
-	if limit > 0 {
-		level = used / limit * 100
-	}
-	return min(max(level, 0), 100), true
+	return sum / float64(live), true
 }
 
 // resourcePoolWaterLevels lists the targets of one provider that report a
-// water level. GPT / Gemini / Grok have one target per source that polled
-// successfully. Claude has the whole pool, every account group and, when
-// claudeSources is set, every source. unknown reports whether a target that
-// is missing from the result is missing because its data could not be polled
-// (as opposed to the target being gone, having no accounts left or no longer
-// being monitored). The pool and the groups span sources, so one failed
-// source makes all of them unknown.
-func resourcePoolWaterLevels(provider string, result *ResourcePoolResult, claudeSources bool, now time.Time) (
+// level. GPT / Gemini / Grok have one target per source that polled
+// successfully, judged by water level. Claude has one target per account
+// group of every source that polled successfully, judged by remaining
+// credits: the unused credits of its enabled accounts. A disabled account has
+// used up its quota, so it adds its limit to the total and nothing to the
+// remaining credits. unknown reports whether a target that is missing from
+// the result is missing because its source could not be polled (as opposed to
+// the target being gone, having no accounts left or no longer being
+// monitored).
+func resourcePoolWaterLevels(provider string, result *ResourcePoolResult, now time.Time) (
 	levels map[string]operation_setting.ResourcePoolAlertState,
 	unknown func(key string, state operation_setting.ResourcePoolAlertState) bool,
 ) {
-	windowed := provider != model.ResourcePoolClaude
-	perSource := windowed || claudeSources
 	bySource := make(map[int64][]*model.ResourcePoolAccount)
-	byGroup := make(map[string][]*model.ResourcePoolAccount)
 	for _, account := range result.Accounts {
 		bySource[account.SourceId] = append(bySource[account.SourceId], account)
-		if !windowed {
-			group := resourcePoolAccountGroup(account, account.SourceGroup)
-			byGroup[group] = append(byGroup[group], account)
-		}
 	}
 
 	levels = make(map[string]operation_setting.ResourcePoolAlertState)
-	failed := make(map[string]bool)
+	failed := make(map[int64]bool)
 	for _, source := range result.Sources {
-		key := resourcePoolAlertKey(provider, resourcePoolAlertKindSource, strconv.FormatInt(source.SourceId, 10))
 		if source.Status == "failed" {
-			failed[key] = true
+			failed[source.SourceId] = true
 		}
-		if source.Status != "success" || !perSource {
+		if source.Status != "success" {
 			continue
 		}
-		if level, ok := resourcePoolLevel(bySource[source.SourceId], windowed, now); ok {
-			levels[key] = operation_setting.ResourcePoolAlertState{
-				Provider: provider,
-				Kind:     resourcePoolAlertKindSource,
-				Name:     cmp.Or(source.SourceName, source.SourceEndpoint),
-				Level:    level,
+		sourceId := strconv.FormatInt(source.SourceId, 10)
+		name := cmp.Or(source.SourceName, source.SourceEndpoint)
+		if provider != model.ResourcePoolClaude {
+			if level, ok := resourcePoolLevel(bySource[source.SourceId], now); ok {
+				levels[resourcePoolAlertKey(provider, resourcePoolAlertKindSource, sourceId)] = operation_setting.ResourcePoolAlertState{
+					Provider: provider,
+					Kind:     resourcePoolAlertKindSource,
+					SourceId: source.SourceId,
+					Name:     name,
+					Level:    level,
+				}
 			}
+			continue
+		}
+		for _, account := range bySource[source.SourceId] {
+			group := resourcePoolAccountGroup(account, account.SourceGroup)
+			key := resourcePoolAlertKey(provider, resourcePoolAlertKindGroup, sourceId+"/"+group)
+			target, ok := levels[key]
+			if !ok {
+				target = operation_setting.ResourcePoolAlertState{
+					Provider: provider,
+					Kind:     resourcePoolAlertKindGroup,
+					SourceId: source.SourceId,
+					Name:     name,
+					Group:    group,
+				}
+			}
+			limit := max(account.UsageLimit, 0)
+			target.Total += limit
+			target.Accounts++
+			if account.Enabled {
+				target.Remaining += max(limit-max(account.UsageCurrent, 0), 0)
+			} else {
+				target.Disabled++
+			}
+			levels[key] = target
 		}
 	}
-	if !windowed && len(failed) == 0 {
-		if level, ok := resourcePoolLevel(result.Accounts, false, now); ok {
-			levels[resourcePoolAlertKey(provider, resourcePoolAlertKindPool, "all")] = operation_setting.ResourcePoolAlertState{
-				Provider: provider,
-				Kind:     resourcePoolAlertKindPool,
-				Level:    level,
-			}
+	for key, target := range levels {
+		if target.Kind != resourcePoolAlertKindGroup {
+			continue
 		}
-		for group, accounts := range byGroup {
-			level, _ := resourcePoolLevel(accounts, false, now)
-			levels[resourcePoolAlertKey(provider, resourcePoolAlertKindGroup, group)] = operation_setting.ResourcePoolAlertState{
-				Provider: provider,
-				Kind:     resourcePoolAlertKindGroup,
-				Name:     group,
-				Level:    level,
-			}
+		// A group whose accounts report no limit has nothing to judge.
+		if target.Total <= 0 {
+			delete(levels, key)
+			continue
 		}
+		target.Level = min(max((target.Total-target.Remaining)/target.Total*100, 0), 100)
+		levels[key] = target
 	}
 	unknown = func(key string, state operation_setting.ResourcePoolAlertState) bool {
-		if state.Kind == resourcePoolAlertKindSource {
-			return perSource && failed[key]
-		}
-		return len(failed) > 0
+		return failed[state.SourceId]
 	}
 	return levels, unknown
+}
+
+// resourcePoolAlertBreached reports whether a target is past its provider's
+// threshold: Claude groups below the remaining credits, the window pools at
+// or above the water level.
+func resourcePoolAlertBreached(target operation_setting.ResourcePoolAlertState, threshold float64) bool {
+	if target.Provider == model.ResourcePoolClaude {
+		return target.Remaining < threshold
+	}
+	return target.Level >= threshold
 }
 
 // resourcePoolAlertChange is one target that crossed its threshold.
@@ -297,10 +358,9 @@ type resourcePoolAlertChange struct {
 
 // CheckResourcePoolWaterLevels compares every monitored target with its
 // provider's threshold and notifies the WeCom group bot about the targets
-// that went above it and the ones that came back below it. A target stays
-// silent while it remains above the threshold. The alert state is saved only
-// after the notification went out, so a failed send is retried by the next
-// check.
+// that went past it and the ones that came back. A target stays silent while
+// it remains past the threshold. The alert state is saved only after the
+// notification went out, so a failed send is retried by the next check.
 func CheckResourcePoolWaterLevels(ctx context.Context) (map[string]any, error) {
 	setting := operation_setting.GetResourcePoolAlertSetting()
 	now := time.Now()
@@ -310,7 +370,7 @@ func CheckResourcePoolWaterLevels(ctx context.Context) (map[string]any, error) {
 	}
 	var exceeded, recovered []resourcePoolAlertChange
 	var failedProviders []string
-	checked, dropped := 0, 0
+	checked, dropped, refreshed := 0, 0, 0
 
 	for _, provider := range model.ResourcePoolProviders {
 		rule := setting.Rule(provider)
@@ -323,25 +383,39 @@ func CheckResourcePoolWaterLevels(ctx context.Context) (map[string]any, error) {
 				failedProviders = append(failedProviders, provider)
 				continue
 			}
-			levels, unknown = resourcePoolWaterLevels(provider, result, setting.ClaudeSourceEnabled, now)
+			levels, unknown = resourcePoolWaterLevels(provider, result, now)
 		}
+		// A muted group is not judged; the loop below drops its alert
+		// without a recovery notice.
+		maps.DeleteFunc(levels, func(_ string, target operation_setting.ResourcePoolAlertState) bool {
+			return target.Kind == resourcePoolAlertKindGroup && setting.IsMuted(target.SourceId, strings.TrimSpace(target.Group))
+		})
 		checked += len(levels)
 		for _, key := range slices.Sorted(maps.Keys(levels)) {
 			target := levels[key]
-			_, alerting := state[key]
+			previous, alerting := state[key]
+			breached := resourcePoolAlertBreached(target, rule.Threshold)
 			switch {
-			case target.Level >= rule.Threshold && !alerting:
+			case breached && !alerting:
 				target.Since = now.Unix()
 				state[key] = target
 				exceeded = append(exceeded, resourcePoolAlertChange{target, rule.Threshold})
-			case target.Level < rule.Threshold && alerting:
+			case breached:
+				// Still past the threshold: no notice, but the console shows
+				// the latest numbers.
+				target.Since = previous.Since
+				if target != previous {
+					state[key] = target
+					refreshed++
+				}
+			case alerting:
 				delete(state, key)
 				recovered = append(recovered, resourcePoolAlertChange{target, rule.Threshold})
 			}
 		}
-		// A target that is gone (source removed, no accounts left, rule or
-		// Claude channel monitoring switched off) is dropped without a recovery notice; one that could
-		// not be polled is kept.
+		// A target that is gone (source removed or disabled, group emptied,
+		// rule switched off, or stored by an older version) is dropped without
+		// a recovery notice; one whose source could not be polled is kept.
 		for key, target := range state {
 			if _, ok := levels[key]; ok || target.Provider != provider || unknown(key, target) {
 				continue
@@ -367,7 +441,7 @@ func CheckResourcePoolWaterLevels(ctx context.Context) (map[string]any, error) {
 			}
 		}
 	}
-	if len(exceeded)+len(recovered)+dropped > 0 {
+	if len(exceeded)+len(recovered)+dropped+refreshed > 0 {
 		stateJSON, err := common.Marshal(state)
 		if err != nil {
 			return summary, err
@@ -386,32 +460,48 @@ func resourcePoolAlertMessages(exceeded []resourcePoolAlertChange, recovered []r
 		"Site": common.SystemName,
 		"Time": now.Format(time.DateTime),
 	})
-	line := func(key string, change resourcePoolAlertChange) string {
-		targetKey := i18n.MsgResourcePoolAlertTargetSource
-		switch {
-		case change.Kind == resourcePoolAlertKindPool:
-			targetKey = i18n.MsgResourcePoolAlertTargetPool
-		case change.Kind == resourcePoolAlertKindGroup:
-			targetKey = i18n.MsgResourcePoolAlertTargetGroup
-		case change.Provider != model.ResourcePoolClaude:
-			targetKey = i18n.MsgResourcePoolAlertTargetWindow
+	credits := func(value float64) string {
+		return strconv.FormatFloat(math.Round(value*100)/100, 'f', -1, 64)
+	}
+	line := func(exceeded bool, change resourcePoolAlertChange) string {
+		label := cmp.Or(resourcePoolAlertProviderLabels[change.Provider], change.Provider)
+		if change.Kind == resourcePoolAlertKindGroup {
+			key := i18n.MsgResourcePoolAlertRemainingRecovered
+			if exceeded {
+				key = i18n.MsgResourcePoolAlertRemainingExceeded
+			}
+			return i18n.Translate("", key, map[string]any{
+				"Target": i18n.Translate("", i18n.MsgResourcePoolAlertTargetGroup, map[string]any{
+					"Provider": label,
+					"Name":     cmp.Or(change.Name, "-"),
+					"Group":    cmp.Or(change.Group, "-"),
+				}),
+				"Remaining": credits(change.Remaining),
+				"Total":     credits(change.Total),
+				"Accounts":  change.Accounts,
+				"Disabled":  change.Disabled,
+				"Threshold": credits(change.Threshold),
+			})
 		}
-		target := i18n.Translate("", targetKey, map[string]any{
-			"Provider": cmp.Or(resourcePoolAlertProviderLabels[change.Provider], change.Provider),
-			"Name":     cmp.Or(change.Name, "-"),
-		})
+		key := i18n.MsgResourcePoolAlertRecovered
+		if exceeded {
+			key = i18n.MsgResourcePoolAlertExceeded
+		}
 		return i18n.Translate("", key, map[string]any{
-			"Target":    target,
+			"Target": i18n.Translate("", i18n.MsgResourcePoolAlertTargetWindow, map[string]any{
+				"Provider": label,
+				"Name":     cmp.Or(change.Name, "-"),
+			}),
 			"Level":     fmt.Sprintf("%.1f", change.Level),
 			"Threshold": strconv.FormatFloat(change.Threshold, 'f', -1, 64),
 		})
 	}
 	lines := make([]string, 0, len(exceeded)+len(recovered))
 	for _, change := range exceeded {
-		lines = append(lines, line(i18n.MsgResourcePoolAlertExceeded, change))
+		lines = append(lines, line(true, change))
 	}
 	for _, change := range recovered {
-		lines = append(lines, line(i18n.MsgResourcePoolAlertRecovered, change))
+		lines = append(lines, line(false, change))
 	}
 
 	messages := []string{header}

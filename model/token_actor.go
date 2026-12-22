@@ -8,6 +8,7 @@ import (
 type TokenActor struct {
 	IsOwner         bool
 	IsProjectMember bool
+	IsProjectEditor bool
 	IsLeader        bool
 }
 
@@ -27,6 +28,7 @@ func getTokenForActor(
 	actor := TokenActor{
 		IsOwner:         token.UserId == userId,
 		IsProjectMember: token.IsProjectMember(userId),
+		IsProjectEditor: token.IsProjectEditor(userId),
 	}
 
 	if !actor.IsOwner && !actor.IsProjectMember && token.IsProjectKey() {
@@ -50,6 +52,37 @@ func GetTokenForReveal(id int, userId int) (*Token, TokenActor, error) {
 
 func GetTokenForWrite(id int, userId int) (*Token, TokenActor, error) {
 	return getTokenForActor(id, userId, func(a TokenActor) bool {
-		return a.IsOwner || a.IsLeader
+		return a.IsOwner || a.IsLeader || a.IsProjectEditor
 	})
+}
+
+func MemberProjectTokenIDs(userId int) ([]int, error) {
+	if userId <= 0 {
+		return nil, nil
+	}
+	ids := make([]int, 0)
+	err := DB.Model(&Token{}).
+		Where("scene = ?", string(common.TokenSceneBusiness)).
+		Where("project_members LIKE ?", projectMemberLikePattern(userId)).
+		Where("user_id <> ?", userId).
+		Pluck("id", &ids).Error
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func OwnBusinessTokenIDs(userId int) ([]int, error) {
+	if userId <= 0 {
+		return nil, nil
+	}
+	ids := make([]int, 0)
+	err := DB.Model(&Token{}).
+		Where("user_id = ?", userId).
+		Where("scene = ?", string(common.TokenSceneBusiness)).
+		Pluck("id", &ids).Error
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
 }

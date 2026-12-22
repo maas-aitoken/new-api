@@ -55,25 +55,31 @@ const saved: ResourcePoolAlertConfig = {
   notify_start: '09:00',
   notify_end: '21:00',
   rules: {
-    claude: { enabled: true, threshold: 85 },
+    claude: { enabled: true, threshold: 2000 },
     gpt: { enabled: false, threshold: 80 },
     gemini: { enabled: false, threshold: 80 },
     grok: { enabled: true, threshold: 90 },
   },
-  claude_source_enabled: false,
   alerting: [
     {
       provider: 'claude',
       kind: 'group',
-      name: 'aws1',
-      level: 91.25,
+      source_id: 1,
+      name: 'kiro1',
+      group: 'aws1',
+      level: 85,
+      remaining: 1500,
+      total: 10000,
+      accounts: 1,
+      disabled: 0,
       since: 1_800_000_000,
     },
     {
-      provider: 'claude',
-      kind: 'pool',
-      name: '',
-      level: 88,
+      provider: 'grok',
+      kind: 'source',
+      source_id: 2,
+      name: 'grok1',
+      level: 91.25,
       since: 1_800_000_000,
     },
   ],
@@ -87,7 +93,7 @@ const unconfigured: ResourcePoolAlertConfig = {
   webhook_configured: false,
   mentions: '',
   rules: {
-    claude: { enabled: false, threshold: 80 },
+    claude: { enabled: false, threshold: 2000 },
     gpt: { enabled: false, threshold: 80 },
     gemini: { enabled: false, threshold: 80 },
     grok: { enabled: false, threshold: 80 },
@@ -128,19 +134,19 @@ it('shows the alerting targets and saves edits without resending the masked webh
   )
 
   const { user, dialog } = await openDialog()
-  const row = within(dialog).getByText('aws1').closest('tr') as HTMLElement
+  // Claude 按渠道 + 分组展示剩余用量，而不是水位百分比。
+  const row = within(dialog).getByText(/kiro1/).closest('tr') as HTMLElement
   expect(row).toHaveTextContent('Claude')
+  expect(row).toHaveTextContent('aws1')
   expect(row).toHaveTextContent('Group')
-  expect(row).toHaveTextContent('91.3%')
-  // Claude 整体没有名称，不能显示成"未分组"。
-  const overall = within(dialog).getByText('88.0%').closest('tr') as HTMLElement
-  expect(overall).toHaveTextContent('Overall')
-  expect(overall).not.toHaveTextContent('Ungrouped')
-  // Claude 渠道监控默认关闭。
-  const claudeChannels = within(dialog).getByRole('switch', {
-    name: 'Monitor Claude channels',
-  })
-  expect(claudeChannels).not.toBeChecked()
+  expect(row).toHaveTextContent('1,500 left of 10,000')
+  expect(row).toHaveTextContent('1 accounts, 0 disabled')
+  expect(row).not.toHaveTextContent('%')
+  const grok = within(dialog).getByText(/grok1/).closest('tr') as HTMLElement
+  expect(grok).toHaveTextContent('91.3%')
+  expect(
+    within(dialog).getByLabelText('Claude Remaining credits below')
+  ).toHaveValue(2000)
   // The stored URL is only shown masked, never put back into the input.
   expect(within(dialog).getByLabelText(/^Webhook URL/)).toHaveValue('')
   expect(
@@ -152,7 +158,11 @@ it('shows the alerting targets and saves edits without resending the masked webh
   await user.clear(threshold)
   await user.type(threshold, '75.5')
   await user.click(within(dialog).getByLabelText('GPT Enabled'))
-  await user.click(claudeChannels)
+  const claudeRemaining = within(dialog).getByLabelText(
+    'Claude Remaining credits below'
+  )
+  await user.clear(claudeRemaining)
+  await user.type(claudeRemaining, '5000')
   await user.click(within(dialog).getByRole('button', { name: 'Save' }))
 
   await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
@@ -163,12 +173,11 @@ it('shows the alerting targets and saves edits without resending the masked webh
     notify_start: '09:00',
     notify_end: '21:00',
     rules: {
-      claude: { enabled: true, threshold: 85 },
+      claude: { enabled: true, threshold: 5000 },
       gpt: { enabled: true, threshold: 75.5 },
       gemini: { enabled: false, threshold: 80 },
       grok: { enabled: true, threshold: 90 },
     },
-    claude_source_enabled: true,
   })
   await waitFor(() =>
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -212,7 +221,6 @@ it('requires a webhook and a provider before alerts can be enabled', async () =>
     enabled: true,
     webhook_url: WEBHOOK,
     rules: { grok: { enabled: true, threshold: 80 } },
-    claude_source_enabled: false,
   })
 })
 
@@ -274,5 +282,83 @@ it('validates thresholds and notification hours', () => {
       rules: { ...base.rules, gpt: { enabled: true, threshold: '100' } },
     })
   ).toBe(true)
+  // Claude 的阈值是剩余用量，可以大于 100，但必须大于 0。
+  for (const [threshold, valid] of [
+    ['40000', true],
+    ['0', false],
+    ['-1', false],
+  ] as const) {
+    expect(
+      check({ rules: { ...base.rules, claude: { enabled: true, threshold } } })
+    ).toBe(valid)
+  }
   expect(check({ mentions: 'x'.repeat(513) })).toBe(false)
+})
+
+it('turns notifications of one Claude channel group off and on at once', async () => {
+  const muted = { ...saved, muted: [{ source_id: 1, group: 'aws1' }] }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === ALERT_URL) return { data: { success: true, data: saved } }
+    return {
+      data: {
+        success: true,
+        data: {
+          refreshed_at: 0,
+          sources: [],
+          accounts: [
+            { source_id: 1, source_name: 'kiro1', groups: ['aws1'] },
+            { source_id: 1, source_name: 'kiro1', groups: ['aws2'] },
+            { source_id: 1, source_name: 'kiro1', groups: ['aws2'] },
+          ],
+        },
+      },
+    }
+  })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (_url, body) => ({
+    data: {
+      success: true,
+      data: (body as { muted: boolean }).muted ? muted : saved,
+    },
+  }))
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  clients.push(client)
+  render(
+    <QueryClientProvider client={client}>
+      <WaterLevelAlertButton />
+    </QueryClientProvider>
+  )
+  const { user, dialog } = await openDialog()
+
+  const aws1 = await within(dialog).findByRole('switch', {
+    name: 'kiro1 aws1 Notify',
+  })
+  const aws2 = within(dialog).getByRole('switch', { name: 'kiro1 aws2 Notify' })
+  expect(aws1).toBeChecked()
+  expect(aws2.closest('tr')).toHaveTextContent('2')
+
+  await user.click(aws1)
+  await waitFor(() =>
+    expect(post).toHaveBeenLastCalledWith(`${ALERT_URL}/mute`, {
+      source_id: 1,
+      group: 'aws1',
+      muted: true,
+    })
+  )
+  await waitFor(() => expect(aws1).not.toBeChecked())
+  expect(within(dialog).getByText('1 muted')).toBeVisible()
+
+  await user.click(aws1)
+  await waitFor(() =>
+    expect(post).toHaveBeenLastCalledWith(`${ALERT_URL}/mute`, {
+      source_id: 1,
+      group: 'aws1',
+      muted: false,
+    })
+  )
+  await waitFor(() => expect(aws1).toBeChecked())
+  // 开关立即生效，不触发表单保存，也不关闭弹窗。
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(screen.getByRole('dialog')).toBeVisible()
 })

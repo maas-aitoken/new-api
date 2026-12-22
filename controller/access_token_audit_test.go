@@ -88,6 +88,7 @@ func newAccessTokenTestRouter() *gin.Engine {
 	tokenRoute.GET("/catalog", GetAccessTokenCatalog)
 	tokenRoute.GET("/scopes", GetAccessTokenScopes)
 	tokenRoute.POST("", CreateAccessToken)
+	tokenRoute.PUT("/:id", UpdateAccessToken)
 	tokenRoute.PATCH("/:id", UpdateAccessToken)
 	tokenRoute.DELETE("/:id", DeleteAccessToken)
 	tokenRoute.DELETE("/legacy", RevokeLegacyAccessToken)
@@ -188,7 +189,7 @@ func TestAccessTokenLifecycleAndLateRequests(t *testing.T) {
 	for _, credential := range []string{scoped, legacy} {
 		for _, endpoint := range []struct{ method, path string }{
 			{"GET", "/api/user/access_tokens"}, {"GET", "/api/user/access_tokens/catalog"}, {"GET", "/api/user/access_tokens/scopes"}, {"POST", "/api/user/access_tokens"},
-			{"PATCH", tokenPath}, {"DELETE", tokenPath}, {"DELETE", "/api/user/access_tokens/legacy"},
+			{"PUT", tokenPath}, {"PATCH", tokenPath}, {"DELETE", tokenPath}, {"DELETE", "/api/user/access_tokens/legacy"},
 		} {
 			response := accessTokenRequest(router, endpoint.method, endpoint.path, credential, "", `{"name":"renamed","scopes":["profile:read"],"expires_at":0}`)
 			assert.Equal(t, http.StatusForbidden, response.Code, endpoint.method+" "+endpoint.path)
@@ -432,14 +433,14 @@ func TestAccessTokenUpdateRenamesFreelyAndChangesGrantOnlyWithProof(t *testing.T
 	require.NoError(t, model.DB.Create(other).Error)
 	_, otherToken := createScopedAccessToken(t, other.Id, 0, "profile:read")
 
-	response := accessTokenRequest(router, "PATCH", tokenPath, browser, "", `{"name":" renamed "}`)
+	response := accessTokenRequest(router, "PUT", tokenPath, browser, "", `{"name":" renamed "}`)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	stored, err := model.GetUserAccessToken(user.Id, token.Id)
 	require.NoError(t, err)
 	assert.Equal(t, "renamed", stored.Name)
 	assert.Equal(t, []string{"profile:read"}, stored.GetScopes(), "a rename keeps the grant")
 
-	response = accessTokenRequest(router, "PATCH", tokenPath, browser, "", `{"name":"ci","scopes":["usage:read"]}`)
+	response = accessTokenRequest(router, "PUT", tokenPath, browser, "", `{"name":"ci","scopes":["usage:read"]}`)
 	assert.Equal(t, http.StatusForbidden, response.Code)
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_REQUIRED"`)
 
@@ -479,7 +480,7 @@ func TestAccessTokenUpdateRenamesFreelyAndChangesGrantOnlyWithProof(t *testing.T
 	assert.Equal(t, []string{"profile:read", "usage:read"}, stored.GetScopes())
 
 	proof := issueAccessTokenUpdateProof(t, identity, token.Id, "usage:read")
-	response = accessTokenRequest(router, "PATCH", tokenPath, browser, proof, `{"name":"ci","scopes":["usage:read"," usage:read"]}`)
+	response = accessTokenRequest(router, "PUT", tokenPath, browser, proof, `{"name":"ci","scopes":["usage:read"," usage:read"]}`)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var updated struct {
 		Data struct {
@@ -834,6 +835,12 @@ func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
 		path := t.TempDir() + "/audit.db"
 		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 		require.NoError(t, err)
+		t.Cleanup(func() {
+			connection, err := db.DB()
+			if err == nil {
+				_ = connection.Close()
+			}
+		})
 		return db, path
 	}
 	require.NotEmpty(t, dsn)
@@ -1075,9 +1082,24 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Create(&releasedAuditLog{UserId: 1, Type: model.LogTypeLogin, Content: "historical login", CreatedAt: 100, RequestId: "legacy-request"}).Error)
 					}
 					for range 2 {
+						previous := model.DB
 						require.NoError(t, model.InitDB())
 						require.NoError(t, model.InitLogDB())
+						// InitDB replaces model.DB without closing the old pool; on Windows the
+						// leftover SQLite handle keeps the TempDir from being removed.
+						if previous != nil && previous != db {
+							if sqlDB, err := previous.DB(); err == nil {
+								_ = sqlDB.Close()
+							}
+						}
 					}
+					t.Cleanup(func() {
+						if model.DB != nil && model.DB != db {
+							if sqlDB, err := model.DB.DB(); err == nil {
+								_ = sqlDB.Close()
+							}
+						}
+					})
 					if !upgrade {
 						require.NoError(t, db.Create(&model.User{Username: "fresh-owner", Password: "placeholder", AffCode: "fresh-aff"}).Error)
 					}

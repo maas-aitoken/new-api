@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -28,8 +29,9 @@ func useTokenRateLimitSetting(t *testing.T, enabled bool, count int) {
 
 // newTokenRateLimitRouter presents a fixed token identity to TokenRateLimit,
 // standing in for TokenAuth. A tokenID of 0 leaves the id unset, as it would be
-// if the middleware ran before authentication.
-func newTokenRateLimitRouter(tokenID, tokenRPM int) *gin.Engine {
+// if the middleware ran before authentication. userRPM is the ceiling the key's
+// owner set for themselves; omitting it means they set none.
+func newTokenRateLimitRouter(tokenID, tokenRPM int, userRPM ...int) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.GET("/limited", func(c *gin.Context) {
@@ -37,6 +39,9 @@ func newTokenRateLimitRouter(tokenID, tokenRPM int) *gin.Engine {
 			common.SetContextKey(c, constant.ContextKeyTokenId, tokenID)
 		}
 		common.SetContextKey(c, constant.ContextKeyTokenRPM, tokenRPM)
+		if len(userRPM) > 0 {
+			common.SetContextKey(c, constant.ContextKeyTokenUserRPM, userRPM[0])
+		}
 	}, TokenRateLimit(), func(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 	})
@@ -94,6 +99,94 @@ func TestTokenRateLimitResolvesConfigurationPrecedence(t *testing.T) {
 			assert.Equal(t, http.StatusTooManyRequests, callTokenRateLimit(router).Code, "request %d must be refused", tc.admitted+1)
 		})
 	}
+}
+
+// The owner's own ceiling only ever tightens what the administrator and the
+// platform already allow, including on the paths that opt a key out entirely.
+func TestTokenRateLimitAppliesTheOwnersOwnCeiling(t *testing.T) {
+	require.NoError(t, i18n.Init())
+
+	for _, tc := range []struct {
+		name            string
+		platformEnabled bool
+		platformCount   int
+		tokenRPM        int
+		userRPM         int
+		// admitted is how many requests get through before one is refused;
+		// -1 means the key is not limited at all.
+		admitted int
+	}{
+		{name: "owner ceiling alone limits an otherwise unlimited key", platformEnabled: false, platformCount: 100, tokenRPM: 0, userRPM: 2, admitted: 2},
+		{name: "owner ceiling still applies to a key the admin opted out", platformEnabled: true, platformCount: 6, tokenRPM: -1, userRPM: 2, admitted: 2},
+		{name: "owner ceiling below the admin limit wins", platformEnabled: true, platformCount: 9, tokenRPM: 6, userRPM: 2, admitted: 2},
+		{name: "owner ceiling above the admin limit cannot loosen it", platformEnabled: true, platformCount: 9, tokenRPM: 2, userRPM: 500, admitted: 2},
+		{name: "owner ceiling above the platform default cannot loosen it", platformEnabled: true, platformCount: 3, tokenRPM: 0, userRPM: 500, admitted: 3},
+		{name: "zero owner ceiling leaves the admin configuration alone", platformEnabled: true, platformCount: 3, tokenRPM: 0, userRPM: 0, admitted: 3},
+		{name: "zero owner ceiling keeps an opted-out key unlimited", platformEnabled: true, platformCount: 3, tokenRPM: -1, userRPM: 0, admitted: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			redisServer, _ := useRateLimitMiniRedis(t)
+			redisServer.SetTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			useTokenRateLimitSetting(t, tc.platformEnabled, tc.platformCount)
+
+			router := newTokenRateLimitRouter(4343, tc.tokenRPM, tc.userRPM)
+			if tc.admitted < 0 {
+				// A bucket would be exhausted well within this many requests.
+				for i := range 20 {
+					require.Equal(t, http.StatusNoContent, callTokenRateLimit(router).Code, "request %d", i+1)
+				}
+				assert.False(t, redisServer.Exists(tokenRPMBucketKey(4343)), "an unlimited key must not create a bucket")
+				return
+			}
+
+			for i := range tc.admitted {
+				assert.Equal(t, http.StatusNoContent, callTokenRateLimit(router).Code, "request %d of the burst", i+1)
+			}
+			assert.Equal(t, http.StatusTooManyRequests, callTokenRateLimit(router).Code, "request %d must be refused", tc.admitted+1)
+		})
+	}
+}
+
+// TPM is settled after the fact: requests are admitted while the bucket is not
+// in debt, settlement charges what they actually used, and an overrun refuses
+// what follows until the debt is paid back. A TPM refusal must not spend the
+// key's RPM allowance, since both buckets are checked in one atomic call.
+func TestTokenRateLimitSettlesTPMAfterTheFact(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	redisServer, _ := useRateLimitMiniRedis(t)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	redisServer.SetTime(base)
+	useTokenRateLimitSetting(t, false, 0)
+
+	const tokenID, rpm, tpm = 4545, 100, 60000 // 60000/min is one token per millisecond
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/limited", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyTokenId, tokenID)
+		common.SetContextKey(c, constant.ContextKeyTokenUserRPM, rpm)
+		common.SetContextKey(c, constant.ContextKeyTokenUserTPM, tpm)
+	}, TokenRateLimit(), func(c *gin.Context) {
+		// Stands in for relay settlement: this request used 50000 tokens.
+		service.ChargeTokenTPM(c, tokenID, 50000)
+		c.Status(http.StatusNoContent)
+	})
+
+	// The first request fits; the second is admitted on the one token left and
+	// overruns, which is the accepted cost of not estimating up front.
+	assert.Equal(t, http.StatusNoContent, callTokenRateLimit(router).Code)
+	assert.Equal(t, http.StatusNoContent, callTokenRateLimit(router).Code)
+	rpmAfterAdmitted := redisServer.HGet(tokenRPMBucketKey(tokenID), "tokens")
+
+	limited := callTokenRateLimit(router)
+	require.Equal(t, http.StatusTooManyRequests, limited.Code, "a bucket in debt refuses the next request")
+	assert.Contains(t, limited.Body.String(), "rate_limit:token_tpm")
+	// 60000 - 2 admissions - 100000 charged = -40002; one more token is needed.
+	assert.Equal(t, "41", limited.Header().Get("Retry-After"))
+	assert.Equal(t, rpmAfterAdmitted, redisServer.HGet(tokenRPMBucketKey(tokenID), "tokens"),
+		"a TPM refusal must not spend the RPM allowance")
+
+	redisServer.SetTime(base.Add(40003 * time.Millisecond))
+	assert.Equal(t, http.StatusNoContent, callTokenRateLimit(router).Code, "admission resumes once the debt is paid back")
 }
 
 // A refused request has to carry both a Retry-After the client can act on and a

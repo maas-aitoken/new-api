@@ -43,7 +43,7 @@ func TestUserDataScope(t *testing.T) {
 				db = openDialectAnalyticsDB(t, dialect.dbType, dsn)
 			}
 			useDialectAnalyticsDB(t, db, db, dialect.dbType)
-			require.NoError(t, db.AutoMigrate(&UserDataScope{}, &UserDataScopeOrg{}))
+			require.NoError(t, db.AutoMigrate(&UserDataScope{}, &UserDataScopeOrg{}, &UserQuotaManagerUser{}, &UserQuotaManagerOrg{}))
 			for name, run := range map[string]func(*testing.T){
 				"replace":                testUserDataScopeReplace,
 				"deleted users hidden":   testUserDataScopeHidesDeletedUsers,

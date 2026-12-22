@@ -5,17 +5,26 @@ import (
 	"time"
 )
 
-// MetricSample is a model's recent outcomes, aggregated across the gateway's
+// MetricsWindow is how far back a MetricSample reaches.
+const MetricsWindow = 15 * time.Minute
+
+// MetricSample is a model's outcomes over MetricsWindow, aggregated across the gateway's
 // instances. Successes and Failures count only outcomes attributable to the model.
+// TtftSumMs and TtftCount add up the measured times to first content.
 type MetricSample struct {
-	Successes int64
-	Failures  int64
+	Successes int64 `json:"successes"`
+	Failures  int64 `json:"failures"`
+	TtftSumMs int64 `json:"ttft_sum_ms,omitempty"`
+	TtftCount int64 `json:"ttft_count,omitempty"`
 }
 
-// Metrics records auto-routed outcomes and reads their sliding-window samples.
+// Metrics records the relay attempt outcomes of ranked models, auto-routed or
+// requested by name, and reads their sliding-window samples.
 // Implementations must not make the outcome counter depend on telemetry sampling.
+// Finish takes the attempt's time to first content; a negative ttftMs means
+// the attempt produced no measurable content and adds no TTFT sample.
 type Metrics interface {
-	Finish(model string, success bool)
+	Finish(model string, success bool, ttftMs int64)
 	Snapshot(models []string) map[string]MetricSample
 }
 
@@ -39,9 +48,10 @@ func currentMetrics() Metrics {
 	return modelMetrics
 }
 
-func FinishModelRequest(model string, success bool) {
+// FinishModelRequest records one attempt; a negative ttftMs records no TTFT.
+func FinishModelRequest(model string, success bool, ttftMs int64) {
 	if model != "" {
-		currentMetrics().Finish(model, success)
+		currentMetrics().Finish(model, success, ttftMs)
 	}
 }
 
@@ -60,10 +70,12 @@ type memorySample struct {
 type memoryBucket struct {
 	successes int64
 	failures  int64
+	ttftSumMs int64
+	ttftCount int64
 }
 
 func NewMemoryMetrics() *MemoryMetrics {
-	return NewMemoryMetricsClock(5*time.Minute, time.Now)
+	return NewMemoryMetricsClock(MetricsWindow, time.Now)
 }
 
 func NewMemoryMetricsClock(window time.Duration, now func() time.Time) *MemoryMetrics {
@@ -83,12 +95,16 @@ func (m *MemoryMetrics) update(model string, mutate func(*memoryBucket)) {
 	m.samples[model].buckets[second] = bucket
 }
 
-func (m *MemoryMetrics) Finish(model string, success bool) {
+func (m *MemoryMetrics) Finish(model string, success bool, ttftMs int64) {
 	m.update(model, func(bucket *memoryBucket) {
 		if success {
 			bucket.successes++
 		} else {
 			bucket.failures++
+		}
+		if ttftMs >= 0 {
+			bucket.ttftSumMs += ttftMs
+			bucket.ttftCount++
 		}
 	})
 }
@@ -117,6 +133,8 @@ func (m *MemoryMetrics) Snapshot(models []string) map[string]MetricSample {
 		for _, bucket := range sample.buckets {
 			total.Successes += bucket.successes
 			total.Failures += bucket.failures
+			total.TtftSumMs += bucket.ttftSumMs
+			total.TtftCount += bucket.ttftCount
 		}
 		if total.Successes > 0 || total.Failures > 0 {
 			result[model] = total

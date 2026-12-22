@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 )
@@ -21,6 +22,7 @@ func tokenRPMBucketKey(tokenID int) string {
 
 func TokenRateLimit() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		// 管理员/平台口径：rpm <= 0 表示这一层没有上限
 		rpm := 0
 
 		// 平台默认的限流度
@@ -30,16 +32,22 @@ func TokenRateLimit() func(c *gin.Context) {
 
 		switch tokenRPM := common.GetContextKeyInt(c, constant.ContextKeyTokenRPM); {
 		case tokenRPM < 0:
-			// -1 表示 Key 显式不限流
-			c.Next()
-			return
+			// -1 表示管理员给这把 Key 免了限流，平台默认也不再适用
+			rpm = 0
 		case tokenRPM > 0:
 			// 该 key 有自己的上限
 			rpm = tokenRPM
 		}
 
-		// 没有设置限流的直接放行
-		if rpm <= 0 {
+		// 用户自己设置的 key rpm 上限
+		if userRPM := common.GetContextKeyInt(c, constant.ContextKeyTokenUserRPM); userRPM > 0 &&
+			(rpm <= 0 || userRPM < rpm) {
+			rpm = userRPM
+		}
+
+		tpm := common.GetContextKeyInt(c, constant.ContextKeyTokenUserTPM)
+
+		if rpm <= 0 && tpm <= 0 {
 			c.Next()
 			return
 		}
@@ -55,14 +63,16 @@ func TokenRateLimit() func(c *gin.Context) {
 		// TODO: 目前没有降级处理
 		if !common.RedisEnabled {
 			logger.LogWarn(c.Request.Context(),
-				"token %d has rpm=%d but Redis is disabled, request not rate limited", tokenID, rpm)
+				"token %d has rpm=%d tpm=%d but Redis is disabled, request not rate limited", tokenID, rpm, tpm)
 			c.Next()
 			return
 		}
 
-		decision, err := limiter.AllowBuckets(c.Request.Context(), common.RDB, 1, []limiter.Bucket{
+		buckets := []limiter.Bucket{
 			{Key: tokenRPMBucketKey(tokenID), RatePerMin: rpm, Capacity: rpm},
-		})
+			service.TokenTPMBucket(tokenID, tpm),
+		}
+		decision, err := limiter.AllowBuckets(c.Request.Context(), common.RDB, 1, buckets)
 		if err != nil {
 			logger.LogError(c.Request.Context(), common.LogText(
 				"token rate limit check failed for token %d: %v", tokenID, err))
@@ -76,6 +86,12 @@ func TokenRateLimit() func(c *gin.Context) {
 				retryAfterSeconds = 1
 			}
 			c.Header("Retry-After", strconv.FormatInt(retryAfterSeconds, 10))
+			if decision.BlockedIndex == 1 {
+				abortWithOpenAiMessage(c, http.StatusTooManyRequests,
+					i18n.T(c, i18n.MsgRateLimitTokenTPMReached, map[string]any{"Max": tpm}),
+					types.ErrorCodeRateLimitTokenTPM)
+				return
+			}
 			abortWithOpenAiMessage(c, http.StatusTooManyRequests,
 				i18n.T(c, i18n.MsgRateLimitTokenRPMReached, map[string]any{"Max": rpm}),
 				types.ErrorCodeRateLimitTokenRPM)

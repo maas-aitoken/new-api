@@ -48,15 +48,26 @@ func TestExtractInstruction(t *testing.T) {
 			want: Instruction{Text: "截图里的按钮对齐了吗", HumanTurns: 1},
 		},
 		{
-			name: "memory fork appended to main conversation is auxiliary",
+			name: "client background prompt appended to the conversation is the current instruction",
 			body: `{"messages":[{"role":"user","content":"列出 top 20 用户"},{"role":"assistant","content":"..."},{"role":"user","content":"You are now acting as the memory extraction subagent."}]}`,
-			want: Instruction{Text: "列出 top 20 用户", HumanTurns: 1, Auxiliary: true},
+			want: Instruction{Text: "You are now acting as the memory extraction subagent.", Previous: "列出 top 20 用户", HumanTurns: 2},
 		},
 		{
-			name: "background request that starts with its own prompt is auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Analyze this rollout and produce JSON"}]}]}`,
-			want: Instruction{Auxiliary: true},
+			name: "claude code compaction is a compaction of the current instruction",
+			body: `{"messages":[{"role":"user","content":"修复登录 bug"},{"role":"assistant","content":"done"},{"role":"user","content":[{"type":"text","text":"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far."}]}]}`,
+			want: Instruction{Text: "修复登录 bug", HumanTurns: 1, Compaction: true},
 		},
+		{
+			name: "claude code compaction summary is not an instruction",
+			body: `{"messages":[{"role":"user","content":[{"type":"text","text":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: ..."}]},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"file"}]}]}`,
+			want: Instruction{},
+		},
+		{
+			name: "the first instruction after a compaction summary has no previous one",
+			body: `{"messages":[{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."},{"role":"assistant","content":"ok"},{"role":"user","content":"再加个单测"}]}`,
+			want: Instruction{Text: "再加个单测", HumanTurns: 1},
+		},
+
 		{
 			name: "codex plaintext task from parent agent is the agent's instruction",
 			body: `{"input":[{"type":"agent_message","content":[{"type":"input_text","text":"Message Type: MESSAGE\nTask name: /root/scan\nSender: /root\nPayload:\n扫描 relay 目录下所有超时配置"}]}]}`,
@@ -77,21 +88,7 @@ func TestExtractInstruction(t *testing.T) {
 			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"排查网关 502"}]},{"type":"agent_message","content":[{"type":"input_text","text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/scan\nPayload:\n找到 3 处超时配置"}]}]}`,
 			want: Instruction{Text: "排查网关 502", HumanTurns: 1},
 		},
-		{
-			name: "codex guardian approval review is auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"The following is the Codex agent history whose request action you are assessing.\n>>> TRANSCRIPT START\n[1] user: 删掉 build 目录"}]}]}`,
-			want: Instruction{Auxiliary: true},
-		},
-		{
-			name: "codex memory consolidation is auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Consolidate the supplied rollout summaries into memory."}]}]}`,
-			want: Instruction{Auxiliary: true},
-		},
-		{
-			name: "codex ambient suggestions are auxiliary",
-			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for the user."}]}]}`,
-			want: Instruction{Auxiliary: true},
-		},
+
 		{
 			name: "codex compaction summary is not a human turn",
 			body: `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"重构计费模块"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Another language model started to solve this problem and produced a summary of its thinking process."}]}]}`,
@@ -173,56 +170,4 @@ func TestExtractInstruction(t *testing.T) {
 			assert.Equal(t, tt.want, ExtractInstruction([]byte(tt.body)))
 		})
 	}
-}
-
-func TestBuildState(t *testing.T) {
-	tests := []struct {
-		name              string
-		current, previous string
-		max, previousMax  int
-		want              map[string]string
-	}{
-		{
-			name: "first turn has no previous_task field and keeps head and tail", current: "一二三四五六七八九十", max: 5, previousMax: 2,
-			want: map[string]string{"current_task": "一二三\n[...]\n九十"},
-		},
-		{
-			name: "short previous leaves the rest of the budget to current", current: "一二三四五六七八", previous: "上一", max: 10, previousMax: 4,
-			want: map[string]string{"current_task": "一二三四五六七八", "previous_task": "上一"},
-		},
-		{
-			name: "long previous is capped and current gets the remainder", current: "一二三四五六七八九十", previous: "甲乙丙丁戊己", max: 10, previousMax: 5,
-			want: map[string]string{"current_task": "一二三\n[...]\n九十", "previous_task": "甲乙丙\n[...]\n戊己"},
-		},
-		{
-			name: "zero budget keeps everything", current: "一二三四五六七八九十", previous: "甲乙丙丁戊己",
-			want: map[string]string{"current_task": "一二三四五六七八九十", "previous_task": "甲乙丙丁戊己"},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, BuildState(tt.current, tt.previous, tt.max, tt.previousMax))
-		})
-	}
-}
-
-func TestDecisionPicksMostLikelyDifficultyRung(t *testing.T) {
-	confidence, score, change := 0.7, 1.4, 0.2
-	resp := JevResponse{Answers: map[string]JevAnswer{
-		"task_type":   {Type: "choice", Choice: "code.build", Confidence: &confidence, Probabilities: map[string]float64{"code.build": 0.8, "code.ops": 0.2}},
-		"difficulty":  {Type: "score", Score: &score, Probabilities: map[string]float64{"0": 0.1, "1": 0.5, "2": 0.4}},
-		"task_change": {Type: "noul", Noul: &change},
-	}}
-	decision := resp.Decision(true)
-	assert.Equal(t, "code.build", decision.TaskType)
-	assert.Equal(t, 0.8, decision.TaskTypeProbability)
-	assert.Equal(t, map[string]float64{"code.build": 0.8, "code.ops": 0.2}, decision.TaskTypeProbabilities)
-	assert.Equal(t, 2, decision.Difficulty)
-	assert.Equal(t, &change, decision.TaskChange)
-	assert.Nil(t, decision.LargerModelBenefit)
-
-	// A first turn has nothing to continue: task_change is 1 regardless of the model.
-	firstTurn := resp.Decision(false)
-	assert.Equal(t, 1.0, *firstTurn.TaskChange)
-	assert.Equal(t, 0.2, *resp.Answers["task_change"].Noul, "raw answer is kept for audit")
 }
