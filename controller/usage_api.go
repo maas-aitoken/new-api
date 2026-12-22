@@ -281,29 +281,114 @@ func writeUsageAPIReport(c *gin.Context, report *model.UsageReport, audience usa
 	common.ApiSuccess(c, data)
 }
 
-// GetUsageAPIAnalytics serves the usage page's estimated cost between two timestamps.
-func GetUsageAPIAnalytics(c *gin.Context) {
-	start, err := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	if err != nil || start <= 0 {
-		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidStart)
+type keyUsageTotals struct {
+	RequestCount int64    `json:"request_count"`
+	InputTokens  int64    `json:"input_tokens"`
+	OutputTokens int64    `json:"output_tokens"`
+	TotalTokens  int64    `json:"total_tokens"`
+	ListAmount   float64  `json:"list_amount"`
+	Amount       float64  `json:"amount"`
+	DiscountRate *float64 `json:"discount_rate"`
+}
+
+func keyUsageAmounts(m model.UsageMetrics, currency string) keyUsageTotals {
+	totals := keyUsageTotals{
+		RequestCount: m.RequestCount,
+		InputTokens:  m.InputTokens,
+		OutputTokens: m.CompletionTokens,
+		TotalTokens:  m.TokenUsed,
+		ListAmount:   usageAmount(m.ListQuota, currency),
+		Amount:       usageAmount(m.Quota, currency),
+	}
+	// Calculate the rate before rounding display amounts.
+	if m.ListQuota > 0 {
+		rate := decimal.NewFromInt(m.Quota).DivRound(decimal.NewFromInt(m.ListQuota), 8).InexactFloat64()
+		totals.DiscountRate = &rate
+	}
+	return totals
+}
+
+// GetKeyUsageAPI reports usage by token ID or exact name.
+func GetKeyUsageAPI(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		usageAPIError(c, http.StatusUnauthorized, i18n.MsgUsageAPIInvalidUser)
 		return
 	}
-	// The range ends now at the latest, so averages count elapsed minutes like the page.
-	end := common.GetTimestamp()
-	if raw := c.Query("end_timestamp"); raw != "" {
-		requested, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidEnd)
+	query := c.Request.URL.Query()
+	if len(query["token_id"])+len(query["token_name"]) != 1 {
+		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIKeySelector)
+		return
+	}
+	tokenName := query.Get("token_name")
+	var tokenID int
+	if query.Has("token_id") {
+		id, err := strconv.Atoi(query.Get("token_id"))
+		if err != nil || id <= 0 {
+			usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIKeySelector)
 			return
 		}
-		end = min(end, requested)
-	}
-	if end <= start {
-		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidRange)
+		tokenID = id
+	} else if strings.TrimSpace(tokenName) == "" {
+		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIKeySelector)
 		return
 	}
-	if end-start > usageAPIMaxDays*86400 {
-		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIRangeTooLong, map[string]any{"Days": usageAPIMaxDays})
+	start, end, ok := usageAPIRange(c)
+	if !ok {
+		return
+	}
+	report, err := model.GetKeyUsage(c.Request.Context(), userID, tokenID, tokenName, start, end)
+	if errors.Is(err, model.ErrAmbiguousTokenName) {
+		usageAPIError(c, http.StatusConflict, i18n.MsgUsageAPIAmbiguousToken)
+		return
+	}
+	if err != nil {
+		usageAPIFailed(c, err)
+		return
+	}
+	if report == nil {
+		usageAPIError(c, http.StatusNotFound, i18n.MsgUsageAPIInvalidToken)
+		return
+	}
+	type period struct {
+		Model      string  `json:"model_name"`
+		First      int64   `json:"first_request_at"`
+		Last       int64   `json:"last_request_at"`
+		Multiplier float64 `json:"cost_multiplier"`
+		keyUsageTotals
+	}
+	type channel struct {
+		ID   int    `json:"channel_id"`
+		Name string `json:"channel_name"`
+		keyUsageTotals
+		Changed bool     `json:"discount_changed"`
+		Periods []period `json:"discount_periods"`
+	}
+	currency := operation_setting.GetQuotaDisplayType()
+	channels := make([]channel, 0, len(report.Channels))
+	for _, row := range report.Channels {
+		ch := channel{ID: row.ID, Name: row.Name, keyUsageTotals: keyUsageAmounts(row.UsageMetrics, currency), Changed: row.DiscountChanged}
+		for _, p := range row.Periods {
+			ch.Periods = append(ch.Periods, period{
+				Model: p.Model, First: p.First, Last: p.Last,
+				Multiplier:     p.Multiplier,
+				keyUsageTotals: keyUsageAmounts(p.UsageMetrics, currency),
+			})
+		}
+		channels = append(channels, ch)
+	}
+	common.ApiSuccess(c, gin.H{
+		"token_id": report.TokenID, "token_name": report.TokenName,
+		"start_timestamp": start, "end_timestamp": end,
+		"currency": currency, "summary": keyUsageAmounts(report.UsageMetrics, currency),
+		"channels": channels,
+	})
+}
+
+// GetUsageAPIAnalytics serves the usage page's estimated cost between two timestamps.
+func GetUsageAPIAnalytics(c *gin.Context) {
+	start, end, ok := usageAPIRange(c)
+	if !ok {
 		return
 	}
 	audience, ok := parseUsageAPIAudience(c)
@@ -317,6 +402,33 @@ func GetUsageAPIAnalytics(c *gin.Context) {
 		return
 	}
 	writeUsageAPIReport(c, report, audience, start, end, "")
+}
+
+func usageAPIRange(c *gin.Context) (int64, int64, bool) {
+	start, err := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	if err != nil || start <= 0 {
+		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidStart)
+		return 0, 0, false
+	}
+	// The range ends now at the latest, so averages count elapsed minutes like the page.
+	end := common.GetTimestamp()
+	if raw := c.Query("end_timestamp"); raw != "" {
+		requested, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidEnd)
+			return 0, 0, false
+		}
+		end = min(end, requested)
+	}
+	if end <= start {
+		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIInvalidRange)
+		return 0, 0, false
+	}
+	if end-start > usageAPIMaxDays*86400 {
+		usageAPIError(c, http.StatusBadRequest, i18n.MsgUsageAPIRangeTooLong, map[string]any{"Days": usageAPIMaxDays})
+		return 0, 0, false
+	}
+	return start, end, true
 }
 
 // GetUsageAPIBills serves a bill month's (month=YYYY-MM) shares of the settled supplier bills in CNY,

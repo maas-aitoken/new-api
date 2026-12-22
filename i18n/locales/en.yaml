@@ -153,6 +153,9 @@ channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notif
 
 # Usage API (GET /api/usage/analytics) errors returned to scripts
 usage_api.invalid_user: "Invalid user"
+usage_api.invalid_token: "Token not found or inaccessible"
+usage_api.key_selector: "Provide either a positive token_id or a nonempty token_name, exactly once"
+usage_api.ambiguous_token: "Multiple keys have this name. Please use token_id."
 usage_api.invalid_scope: "scope must be self or team"
 usage_api.invalid_start: "Invalid start_timestamp, a Unix timestamp in seconds is required"
 usage_api.invalid_end: "Invalid end_timestamp, a Unix timestamp in seconds is required"

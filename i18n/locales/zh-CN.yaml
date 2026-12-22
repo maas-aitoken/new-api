@@ -154,6 +154,9 @@ channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知
 
 # Usage API (GET /api/usage/analytics) errors returned to scripts
 usage_api.invalid_user: "无效的用户"
+usage_api.invalid_token: "令牌不存在或无权访问"
+usage_api.key_selector: "请提供正整数 token_id 或非空 token_name，二选一且只能传一次"
+usage_api.ambiguous_token: "存在多个同名令牌，请使用 token_id 查询"
 usage_api.invalid_scope: "scope 参数只能是 self 或 team"
 usage_api.invalid_start: "start_timestamp 参数无效，需要秒级 Unix 时间戳"
 usage_api.invalid_end: "end_timestamp 参数无效，需要秒级 Unix 时间戳"

@@ -107,6 +107,9 @@ const (
 // Usage API (GET /api/usage/analytics) errors returned to scripts
 const (
 	MsgUsageAPIInvalidUser      = "usage_api.invalid_user"
+	MsgUsageAPIInvalidToken     = "usage_api.invalid_token"
+	MsgUsageAPIKeySelector      = "usage_api.key_selector"
+	MsgUsageAPIAmbiguousToken   = "usage_api.ambiguous_token"
 	MsgUsageAPIInvalidScope     = "usage_api.invalid_scope"
 	MsgUsageAPIInvalidStart     = "usage_api.invalid_start"
 	MsgUsageAPIInvalidEnd       = "usage_api.invalid_end"
