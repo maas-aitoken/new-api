@@ -3,7 +3,7 @@
     "code": 0.8829,
     "code.build": 0.913,
     "code.frontend": 0.7862,
-    "code.ops": 0.9090,
+    "code.ops": 0.909,
     "data": 0.9123,
     "data.analysis": 0.9377,
     "data.business": 0.9284,
@@ -15,5 +15,39 @@
     "general.research": 0.94,
     "general.search": 0.9256,
     "general.writing": 0.9129
+  },
+  "qwen3.8-27b-office": {
+    "code": 0.8606,
+    "code.build": 0.8841,
+    "code.frontend": 0.7665,
+    "code.ops": 0.896,
+    "data": 0.8921,
+    "data.analysis": 0.922,
+    "data.business": 0.896,
+    "general": 0.9111,
+    "general.browser": 0.9198,
+    "general.chat": 0.8779,
+    "general.design": 0.915,
+    "general.knowledge": 0.9105,
+    "general.research": 0.9339,
+    "general.search": 0.9125,
+    "general.writing": 0.9045
+  },
+  "qwen4-35b-a3b-office": {
+    "code": 0.9262,
+    "code.build": 0.9202,
+    "code.frontend": 0.8101,
+    "code.ops": 0.9274,
+    "data": 0.916,
+    "data.analysis": 0.9538,
+    "data.business": 0.9748,
+    "general": 0.9408,
+    "general.browser": 0.9767,
+    "general.chat": 0.9209,
+    "general.design": 0.9237,
+    "general.knowledge": 0.9254,
+    "general.research": 0.9439,
+    "general.search": 1.001,
+    "general.writing": 0.9185
   }
 }
