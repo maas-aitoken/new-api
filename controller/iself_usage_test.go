@@ -56,16 +56,18 @@ func TestIselfUsageEndpointsEnforceTimeRangeLimits(t *testing.T) {
 		name    string
 		handler gin.HandlerFunc
 		query   string
+		success bool
 		message string
 	}{
-		{"missing start", GetAdminIselfUsageAnalytics, "end_timestamp=2000", "invalid start_timestamp"},
-		{"invalid end", GetSelfIselfUsageAnalytics, "start_timestamp=2000&end_timestamp=1", "invalid end_timestamp"},
-		{"admin over limit", GetAdminIselfUsageAnalytics, fmt.Sprintf("start_timestamp=1&end_timestamp=%d", 2+92*86400), "time range cannot exceed 92 days"},
-		{"self over limit", GetSelfIselfUsageAnalytics, fmt.Sprintf("start_timestamp=1&end_timestamp=%d", 2+30*86400), "time range cannot exceed 30 days"},
+		{"missing start", GetAdminIselfUsageAnalytics, "end_timestamp=2000", false, "invalid start_timestamp"},
+		{"invalid end", GetSelfIselfUsageAnalytics, "start_timestamp=2000&end_timestamp=1", false, "invalid end_timestamp"},
+		{"admin over limit", GetAdminIselfUsageAnalytics, fmt.Sprintf("start_timestamp=1&end_timestamp=%d", 2+92*86400), false, "time range cannot exceed 92 days"},
+		{"self accepts 31 days minus one second", GetSelfIselfUsageAnalytics, fmt.Sprintf("start_timestamp=1&end_timestamp=%d", 31*86400), true, ""},
+		{"self over limit", GetSelfIselfUsageAnalytics, fmt.Sprintf("start_timestamp=1&end_timestamp=%d", 2+31*86400), false, "time range cannot exceed 31 days"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			payload := serveUsageAnalytics[apiStatusResponse](t, tt.handler, 1, "/api/data/iself?"+tt.query)
-			assert.False(t, payload.Success)
+			assert.Equal(t, tt.success, payload.Success)
 			assert.Equal(t, tt.message, payload.Message)
 		})
 	}
