@@ -1277,17 +1277,13 @@ func attachTokenMonthlyUsage(responses []*tokenResponse) {
 		common.SysError(common.LogText("failed to load token monthly usage: %s", err.Error()))
 		return
 	}
-	periodStart := model.MonthlyQuotaPeriodStart()
 	for _, response := range responses {
 		if response == nil || response.Token == nil {
 			continue
 		}
 		row := usage[response.Id]
 		response.MonthlyCalls = &row.Calls
-		monthlyQuota := int64(0)
-		if response.Token.MonthlyResetAt >= periodStart {
-			monthlyQuota = int64(response.Token.MonthlyQuotaUsed)
-		}
+		monthlyQuota := row.Quota
 		response.MonthlyQuota = &monthlyQuota
 	}
 }

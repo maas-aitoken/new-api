@@ -772,6 +772,20 @@ func monthlyResetAtExpr(periodStart int64) clause.Expr {
 		periodStart, periodStart)
 }
 
+// applyTokenQuotaDelta writes only the batched balance counters; the monthly
+// counter is charged immediately by IncreaseTokenQuota/DecreaseTokenQuota and
+// must not be applied again when the batch flushes.
+func applyTokenQuotaDelta(id int, delta int) (err error) {
+	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
+		map[string]any{
+			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+			"used_quota":    gorm.Expr("used_quota - ?", delta),
+			"accessed_time": common.GetTimestamp(),
+		},
+	).Error
+	return err
+}
+
 func increaseTokenQuota(id int, quota int) (err error) {
 	periodStart := MonthlyQuotaPeriodStart()
 	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
@@ -820,7 +834,7 @@ func decreaseTokenQuota(id int, quota int) (err error) {
 
 func chargeTokenMonthlyQuota(id int, delta int) error {
 	periodStart := MonthlyQuotaPeriodStart()
-	return DB.Model(&Token{}).Where("id = ? AND monthly_quota_limit > 0", id).Updates(
+	return DB.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]any{
 			"monthly_quota_used": monthlyQuotaUsedExpr(delta, periodStart),
 			"monthly_reset_at":   monthlyResetAtExpr(periodStart),
@@ -848,6 +862,57 @@ func tokenMonthlyUsed(id int) (int64, error) {
 
 func TokenMonthlyUsedQuota(tokenId int) (int64, error) {
 	return tokenMonthlyUsed(tokenId)
+}
+
+const tokenMonthlyQuotaBackfilledKey = "TokenMonthlyQuotaBackfilledAt"
+
+var errTokenMonthlyQuotaBackfilledReadOnly = errors.New(tokenMonthlyQuotaBackfilledKey + " is managed by the server")
+
+// BackfillTokenMonthlyQuota resets every token's monthly counter to the current
+// month's quota_data total once. The counter shipped mid-month without history,
+// and batch mode had double-counted capped keys; this makes existing counters
+// match the usage rollup the API list and monthly cap are expected to agree on.
+func BackfillTokenMonthlyQuota() error {
+	if DB == nil {
+		return errors.New("database is not initialized")
+	}
+	var migrated int64
+	if err := DB.Model(&Option{}).Where(&Option{Key: tokenMonthlyQuotaBackfilledKey}).Count(&migrated).Error; err != nil {
+		return err
+	}
+	if migrated > 0 {
+		return nil
+	}
+
+	periodStart := MonthlyQuotaPeriodStart()
+	var affected int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var check int64
+		if err := tx.Model(&Option{}).Where(&Option{Key: tokenMonthlyQuotaBackfilledKey}).Count(&check).Error; err != nil {
+			return err
+		}
+		if check > 0 {
+			return nil
+		}
+		result := tx.Model(&Token{}).Where("id > 0").Updates(map[string]any{
+			"monthly_quota_used": gorm.Expr(
+				"COALESCE((SELECT SUM(quota) FROM quota_data WHERE quota_data.token_id = tokens.id AND quota_data.created_at >= ? AND quota_data.token_id > 0), 0)",
+				periodStart,
+			),
+			"monthly_reset_at": periodStart,
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		affected = result.RowsAffected
+		marker := Option{Key: tokenMonthlyQuotaBackfilledKey, Value: strconv.FormatInt(time.Now().Unix(), 10)}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&marker).Error
+	})
+	if err != nil {
+		return err
+	}
+	common.SysLog(common.LogText("backfilled monthly quota counters for %d tokens", affected))
+	return nil
 }
 
 func DefaultDailySpendAlert() int64 {

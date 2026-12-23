@@ -1210,7 +1210,7 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 }
 
 // 列表里的本月用量来自看板的小时汇总表 quota_data，只算本自然月、按令牌汇总；
-// 汇总表查不到时字段不返回，前端显示占位而不是 0。
+// 调用次数和消耗额度同源，汇总表查不到时字段不返回，前端显示占位而不是 0。
 func TestTokenListShowsThisMonthsUsage(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	busy := seedToken(t, db, 1, "busy-token", "busy1234busy5678")
@@ -1248,28 +1248,27 @@ func TestTokenListShowsThisMonthsUsage(t *testing.T) {
 		{TokenID: busy.Id, CreatedAt: monthStart - 3600, Count: 9, Quota: 900},               // 上个月
 	}).Error)
 
-	// 调用次数来自汇总表（没有对应的实时计数器）。
+	// 调用次数和消耗额度都来自汇总表：本月 300 + 50，上个月 900 不算。
 	items = listUsage()
 	assert.EqualValues(t, 5, items["busy-token"]["monthly_calls"])
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "本月费用与调用次数同源，取汇总表")
 	assert.EqualValues(t, 0, items["idle-token"]["monthly_calls"], "a key without calls this month shows 0, not a placeholder")
+	assert.EqualValues(t, 0, items["idle-token"]["monthly_quota"])
 
-	// 本月费用取令牌上的实时计数器，不取汇总表：这样列表显示的数就是月度上限闸门
-	// 拦截用的同一个数。汇总表那 350 不参与。
-	assert.EqualValues(t, 0, items["busy-token"]["monthly_quota"], "汇总表不再是本月费用的来源")
-
+	// 令牌上的实时计数器只服务月度上限，不再影响列表展示。
 	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).Updates(map[string]any{
 		"monthly_quota_used": 420,
 		"monthly_reset_at":   monthStart,
 	}).Error)
 	items = listUsage()
-	assert.EqualValues(t, 420, items["busy-token"]["monthly_quota"])
-	assert.EqualValues(t, 0, items["idle-token"]["monthly_quota"])
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "列表金额不取令牌月度计数器")
 
-	// 上个计费月的陈旧计数不能显示成本月费用。
-	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).
-		Update("monthly_reset_at", monthStart-1).Error)
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).Updates(map[string]any{
+		"monthly_quota_used": 0,
+		"monthly_reset_at":   monthStart - 1,
+	}).Error)
 	items = listUsage()
-	assert.EqualValues(t, 0, items["busy-token"]["monthly_quota"], "跨月后陈旧计数按 0 显示")
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "计数器未回填或跨月时不影响列表金额")
 }
 
 func TestGetTokenUsageFollowsTheUserQuotaSwitchAndIPWhitelist(t *testing.T) {
