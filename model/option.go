@@ -333,6 +333,9 @@ func validateOptionValue(key string, value string) error {
 	if key == modelNameRuleExactMigratedKey {
 		return errModelNameRuleExactMigratedReadOnly
 	}
+	if key == tokenMonthlyQuotaBackfilledKey {
+		return errTokenMonthlyQuotaBackfilledReadOnly
+	}
 	if err := operation_setting.ValidateQuotaOption(key, value); err != nil {
 		return err
 	}
@@ -503,7 +506,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
-	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == accessTokenNavigationMigratedKey || key == costMultiplierKeyMigratedKey || key == modelNameRuleExactMigratedKey {
+	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == accessTokenNavigationMigratedKey || key == costMultiplierKeyMigratedKey || key == modelNameRuleExactMigratedKey || key == tokenMonthlyQuotaBackfilledKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()

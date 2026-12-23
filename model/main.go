@@ -434,6 +434,9 @@ func migrateDB() error {
 		return err
 	}
 	BackfillHoidcId()
+	if err := BackfillTokenMonthlyQuota(); err != nil {
+		return fmt.Errorf("backfill token monthly quota: %w", err)
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err

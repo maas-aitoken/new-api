@@ -291,3 +291,24 @@ func TestMonthlyCapResetsWhenThePeriodRollsOver(t *testing.T) {
 	require.NoError(t, db.First(&row, token.Id).Error)
 	assert.Equal(t, model.MonthlyQuotaPeriodStart(), row.MonthlyResetAt, "计费月起点要跟着前移")
 }
+
+// 月度上限可以中途才加上：加入之前本月已经发生的消费也要计入，否则设完上限
+// 还能按旧消费额度再花一整份预算。
+func TestMonthlyCapIncludesSpendBeforeTheLimitWasSet(t *testing.T) {
+	db := useMonthlyQuotaTestDB(t)
+	token := cappedToken(t, db, "late-cap", 0, 0, model.MonthlyQuotaPeriodStart())
+	info := gateInfo(token)
+	info.TokenMonthlyQuotaLimit = 0
+
+	require.NoError(t, PreConsumeTokenQuota(info, 600))
+	used, err := model.TokenMonthlyUsedQuota(token.Id)
+	require.NoError(t, err)
+	require.EqualValues(t, 600, used)
+
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).
+		Update("monthly_quota_limit", 500).Error)
+	info.TokenMonthlyQuotaLimit = 500
+
+	assert.ErrorIs(t, PreConsumeTokenQuota(info, 100), ErrTokenMonthlyQuotaExhausted,
+		"the new cap must include spend from before it was enabled")
+}

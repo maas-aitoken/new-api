@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -258,4 +259,125 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	cached, err = cacheGetTokenByKey(token.Key)
 	require.NoError(t, err)
 	assert.Equal(t, 100, cached.RemainQuota)
+}
+
+func TestBatchTokenQuotaUpdatesMonthlyCounterOnce(t *testing.T) {
+	for _, batchEnabled := range []bool{false, true} {
+		name := "direct"
+		if batchEnabled {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			truncateTables(t)
+			resetBatchUpdateTestState(t)
+			common.BatchUpdateEnabled = batchEnabled
+
+			token := createReserveTestToken(t, 1000)
+			require.NoError(t, DB.Model(&Token{}).Where("id = ?", token.Id).Updates(map[string]any{
+				"monthly_quota_limit": 120,
+				"monthly_quota_used":  0,
+				"monthly_reset_at":    0,
+			}).Error)
+			monthlyUsed := func() int64 {
+				t.Helper()
+				used, err := TokenMonthlyUsedQuota(token.Id)
+				require.NoError(t, err)
+				return used
+			}
+
+			require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 100))
+			assert.EqualValues(t, 100, monthlyUsed(), "the charge must be visible before any batch flush")
+			batchUpdate()
+			assert.EqualValues(t, 100, monthlyUsed(), "flushing the balance must not charge the monthly counter again")
+
+			require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 50))
+			batchUpdate()
+			assert.EqualValues(t, 150, monthlyUsed())
+
+			require.NoError(t, IncreaseTokenQuota(token.Id, token.Key, 30))
+			batchUpdate()
+			assert.EqualValues(t, 120, monthlyUsed(), "a refund must reverse the monthly counter once")
+
+			row := getTokenFromDB(t, token.Id)
+			assert.Equal(t, 880, row.RemainQuota)
+			assert.Equal(t, 120, row.UsedQuota)
+		})
+	}
+}
+
+func TestMonthlyCounterKeepsPriorSpendWhenCapIsSetLater(t *testing.T) {
+	for _, batchEnabled := range []bool{false, true} {
+		name := "direct"
+		if batchEnabled {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			truncateTables(t)
+			resetBatchUpdateTestState(t)
+			common.BatchUpdateEnabled = batchEnabled
+
+			token := createReserveTestToken(t, 1000)
+			require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 600))
+			batchUpdate()
+
+			token.MonthlyQuotaLimit = 500
+			require.NoError(t, token.UpdateQuotaLimit())
+			used, err := TokenMonthlyUsedQuota(token.Id)
+			require.NoError(t, err)
+			assert.EqualValues(t, 600, used, "the cap must see spend from before it was enabled")
+		})
+	}
+}
+
+func TestBackfillTokenMonthlyQuota(t *testing.T) {
+	previousDB, previousType := DB, common.MainDatabaseType()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, db.AutoMigrate(&Token{}, &QuotaData{}, &Option{}))
+
+	periodStart := MonthlyQuotaPeriodStart()
+	capped := Token{Key: "backfill-capped", Name: "capped", MonthlyQuotaLimit: 1000, MonthlyQuotaUsed: 50, MonthlyResetAt: periodStart}
+	doubled := Token{Key: "backfill-doubled", Name: "doubled", MonthlyQuotaLimit: 1000, MonthlyQuotaUsed: 700, MonthlyResetAt: periodStart}
+	idle := Token{Key: "backfill-idle", Name: "idle", MonthlyQuotaUsed: 88, MonthlyResetAt: periodStart - 3600}
+	for _, token := range []*Token{&capped, &doubled, &idle} {
+		require.NoError(t, db.Create(token).Error)
+	}
+	require.NoError(t, db.Create(&[]QuotaData{
+		{TokenID: capped.Id, CreatedAt: periodStart, Count: 2, Quota: 300},
+		{TokenID: capped.Id, CreatedAt: periodStart + 3600, Count: 1, Quota: 50},
+		{TokenID: capped.Id, CreatedAt: periodStart - 3600, Count: 9, Quota: 900},
+		{TokenID: doubled.Id, CreatedAt: periodStart, Count: 4, Quota: 200},
+		{TokenID: 0, CreatedAt: periodStart, Count: 1, Quota: 999},
+	}).Error)
+
+	require.NoError(t, BackfillTokenMonthlyQuota())
+	for _, tc := range []struct {
+		id   int
+		used int
+	}{
+		{id: capped.Id, used: 350},
+		{id: doubled.Id, used: 200},
+		{id: idle.Id, used: 0},
+	} {
+		row := Token{}
+		require.NoError(t, db.First(&row, tc.id).Error)
+		assert.Equal(t, tc.used, row.MonthlyQuotaUsed)
+		assert.Equal(t, periodStart, row.MonthlyResetAt)
+	}
+
+	require.NoError(t, db.Create(&QuotaData{TokenID: capped.Id, CreatedAt: periodStart + 7200, Count: 1, Quota: 999}).Error)
+	require.NoError(t, BackfillTokenMonthlyQuota())
+	row := Token{}
+	require.NoError(t, db.First(&row, capped.Id).Error)
+	assert.Equal(t, 350, row.MonthlyQuotaUsed, "backfill must run only once")
 }
