@@ -185,6 +185,39 @@ func TestTokenMonthlyQuotaLimitRoundTripsThroughRedisHashCache(t *testing.T) {
 	}
 }
 
+func TestTokenModelChannelsRoundTripsThroughRedisHashCache(t *testing.T) {
+	server := useUserCacheMiniRedis(t)
+	token := Token{
+		Id:          50,
+		UserId:      7,
+		Key:         "token-model-channels-cache-key",
+		Name:        "model-channels-cache",
+		RoutingMode: common.TokenRoutingModeFixed,
+	}
+	require.NoError(t, token.SetModelChannelMap(map[string][]int{"gpt-5": {12}}))
+
+	initialized, err := cacheInitToken(token)
+	require.NoError(t, err)
+	require.Equal(t, 1, initialized)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]int{"gpt-5": {12}}, cached.GetModelChannelMap(),
+		"渠道锁定必须从缓存原样回来，否则请求会被路由到锁定之外的渠道")
+	assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)), "新字段占了 ARGV 位置，过期时间的下标要跟着后移")
+
+	refreshed, err := cacheInitToken(token)
+	require.NoError(t, err)
+	require.Equal(t, 2, refreshed)
+	cached, err = cacheGetTokenByKey(token.Key)
+	require.NoError(t, err, "刷新 TTL 不得删除哈希")
+	assert.Equal(t, map[string][]int{"gpt-5": {12}}, cached.GetModelChannelMap())
+
+	// 绑定不进 Marshal，必须显式带进 MAC：否则改掉缓存里的渠道锁定不会被校验发现。
+	server.HSet(getTokenCacheKey(token.Key), "ModelChannels", `{"gpt-5":[99]}`)
+	_, err = cacheGetTokenByKey(token.Key)
+	require.Error(t, err, "篡改缓存里的渠道锁定必须被完整性校验拒绝")
+}
+
 // RoutingMode decides whether a key's chat requests are moved to "auto". Redis is
 // read first, and a field missing from the hash comes back empty, which means
 // "locked to its models": without it in cacheInitToken a smart routing key would
