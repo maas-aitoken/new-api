@@ -26,8 +26,10 @@ func (token Token) cacheMAC() (string, error) {
 	return authCacheMAC(key, struct {
 		Token          Token
 		AutoGroups     string
+		GrantedGroups  string
+		ModelChannels  string
 		CacheExpiresAt int64
-	}{token, token.AutoGroups, token.CacheExpiresAt})
+	}{token, token.AutoGroups, token.GrantedGroups, token.ModelChannels, token.CacheExpiresAt})
 }
 
 func getTokenCacheKey(key string) string {
@@ -119,7 +121,7 @@ redis.call('HSET', KEYS[1],
   'UserRPM', ARGV[28], 'UserTPM', ARGV[29],
   'MonthlyQuotaLimit', ARGV[30],
   'ConfigLocked', ARGV[31], 'GrantedGroups', ARGV[32],
-  'AutoFeedbackDisabled', ARGV[33],
+  'AutoFeedbackDisabled', ARGV[33], 'ModelChannels', ARGV[34],
   'CacheExpiresAt', ARGV[24], 'CacheMAC', ARGV[25])
 for _, counter in ipairs({{'AccessedTime', ARGV[6]}, {'RemainQuota', ARGV[15]}, {'UsedQuota', ARGV[16]}}) do
   if not string.match(redis.call('HGET', KEYS[1], counter[1]) or '', '^-?%d+$') then
@@ -154,6 +156,7 @@ return 1`
 		token.MonthlyQuotaLimit,
 		strconv.FormatBool(token.ConfigLocked), token.GrantedGroups,
 		strconv.FormatBool(token.AutoFeedbackDisabled),
+		token.ModelChannels,
 	).Int()
 }
 
