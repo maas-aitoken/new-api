@@ -36,15 +36,21 @@ function availabilityRow(
   success: number,
   streamError: number,
   failed: number,
-  totalTokens = 0
+  totalTokens = 0,
+  clientFault = 0
 ): ModelAvailabilityRow {
   return {
     model_name: modelName,
     success_count: success,
     stream_error_count: streamError,
     failed_count: failed,
+    client_fault_count: clientFault,
     total_tokens: totalTokens,
+    ttft_sum_ms: 0,
+    ttft_count: 0,
     last_called_at: 1_752_000_000,
+    baseline_rpm: 0,
+    baseline_tpm: 0,
   }
 }
 
@@ -105,16 +111,20 @@ describe('ratePerMinute', () => {
 })
 
 describe('availability counts', () => {
-  test('total adds successes, stream errors and final failures', () => {
-    expect(availabilityTotal(availabilityRow('m', 90, 6, 4))).toBe(100)
+  test('total adds successes, stream errors, model failures and caller faults', () => {
+    expect(availabilityTotal(availabilityRow('m', 85, 6, 4, 0, 5))).toBe(100)
   })
 
-  test('rate is the success share of all requests', () => {
-    expect(availabilityRate(availabilityRow('m', 90, 6, 4))).toBe(90)
+  test('rate is the success share of model-scored calls; caller faults are excluded', () => {
+    expect(availabilityRate(availabilityRow('m', 85, 6, 4, 0, 5))).toBeCloseTo(
+      89.4736842105,
+      8
+    )
   })
 
-  test('rate is null for a window without requests', () => {
+  test('rate is null for a window without model-scored calls', () => {
     expect(availabilityRate(availabilityRow('m', 0, 0, 0))).toBeNull()
+    expect(availabilityRate(availabilityRow('m', 0, 0, 0, 0, 10))).toBeNull()
   })
 })
 
@@ -197,6 +207,21 @@ describe('rankAvailability', () => {
     expect(ranked.map((row) => row.model_name)).toEqual(['model-a', 'model-b'])
   })
 
+  test('counts caller faults in totals, share and RPM but not in rate or Wilson', () => {
+    const ranked = rankAvailability(
+      [availabilityRow('with-faults', 90, 0, 10, 0, 50)],
+      10
+    )
+    expect(ranked[0]).toMatchObject({
+      total: 150,
+      share: 100,
+      rpm: 15,
+      rate: 90,
+      status: { id: 'degraded' },
+    })
+    expect(ranked[0].wilson).toBeCloseTo(wilsonLowerBound(90, 100) * 100, 7)
+  })
+
   test('derives rate, Wilson percentage, share, RPM, TPM and status per row', () => {
     const ranked = rankAvailability(
       [
@@ -226,6 +251,23 @@ describe('rankAvailability', () => {
       rpm: 0,
       status: { id: 'insufficient_samples' },
     })
+  })
+
+  test('derives the average TTFT from the calls that reported one', () => {
+    const ranked = rankAvailability(
+      [
+        { ...availabilityRow('timed', 2, 0, 0), ttft_sum_ms: 900, ttft_count: 2 },
+        { ...availabilityRow('untimed', 2, 0, 0), ttft_sum_ms: 100, ttft_count: 0 },
+      ],
+      10
+    )
+
+    expect(
+      ranked.find((row) => row.model_name === 'timed')?.avgTtftMs
+    ).toBe(450)
+    expect(
+      ranked.find((row) => row.model_name === 'untimed')?.avgTtftMs
+    ).toBeNull()
   })
 
   test('returns an empty list when the window has no models', () => {

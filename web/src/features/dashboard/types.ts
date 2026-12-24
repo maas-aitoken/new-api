@@ -303,22 +303,29 @@ export interface ModelAvailabilityRow {
   success_count: number
   stream_error_count: number
   failed_count: number
+  client_fault_count: number
   total_tokens: number
+  ttft_sum_ms: number
+  ttft_count: number
   last_called_at: number
+  // Past 24h per-minute P95 usage, 0 when the model has no baseline.
+  baseline_rpm: number
+  baseline_tpm: number
 }
 
 export type ModelAvailabilityCounts = Pick<
   ModelAvailabilityRow,
-  'success_count' | 'stream_error_count' | 'failed_count'
+  'success_count' | 'stream_error_count' | 'failed_count' | 'client_fault_count'
 >
 
 export interface ModelAvailabilityData {
   minutes: number
   start_timestamp: number
   end_timestamp: number
-  // Hard failures come from error logs; when logging is off, failed_count
-  // stays 0 and availability is overstated.
-  error_log_enabled: boolean
+  // Calls are counted from relay attempt records; when attempt logging is off
+  // the window is empty, and a partial sample rate understates the counts.
+  attempt_log_enabled: boolean
+  attempt_log_sample_rate: number
   models: ModelAvailabilityRow[]
 }
 
@@ -338,16 +345,18 @@ export interface ModelAvailabilityStatus {
 export interface RankedModelAvailabilityRow extends ModelAvailabilityRow {
   // 1-based position after ranking.
   rank: number
-  // success + stream_error + failed.
+  // success + stream_error + failed + client_fault.
   total: number
-  // Success percentage (0-100); null when total is 0.
+  // Success percentage over model-scored calls; null when there are none.
   rate: number | null
-  // Wilson score lower bound as a percentage (0-100); 0 when total is 0.
+  // Wilson score lower bound over model-scored calls (0-100); 0 when none are scored.
   wilson: number
   // Share of all requests in the window, percentage (0-100).
   share: number
   rpm: number
   tpm: number
+  // Milliseconds; null when no call reported TTFT.
+  avgTtftMs: number | null
   status: ModelAvailabilityStatus
 }
 
