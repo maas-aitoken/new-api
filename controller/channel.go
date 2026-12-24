@@ -189,15 +189,16 @@ func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm
 
 func GetChannelOps(c *gin.Context) {
 	snapshot := model.CurrentRequestPolicy()
-	automaticDisable, source := snapshot.AutoDisable, "global"
+	globalAutoDisable := snapshot.AutoDisable || snapshot.FailureRateDisable
+	automaticDisable, source := globalAutoDisable, "global"
 	if value, present := c.GetQuery("auto_ban"); present {
 		autoBan, err := strconv.ParseBool(value)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		automaticDisable = snapshot.AutoDisable && autoBan
-		if snapshot.AutoDisable {
+		automaticDisable = globalAutoDisable && autoBan
+		if globalAutoDisable {
 			source = "global_and_channel"
 			if !autoBan {
 				source = "channel"
@@ -1526,6 +1527,7 @@ func UpdateChannelStatus(c *gin.Context) {
 	}
 	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
 	if changed {
+		service.ClearChannelFailureRateCounters(id)
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
 			closeActiveChannelWebSockets([]int{id})
@@ -1555,6 +1557,7 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	var disabledIDs []int
 	for _, id := range req.Ids {
 		if model.UpdateChannelStatus(id, "", req.Status, "manual batch operation") {
+			service.ClearChannelFailureRateCounters(id)
 			changedCount++
 			if req.Status != common.ChannelStatusEnabled {
 				disabledIDs = append(disabledIDs, id)

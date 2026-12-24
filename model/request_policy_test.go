@@ -120,3 +120,36 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestPolicyValidatesFailureRateSettings(t *testing.T) {
+	snapshot, err := BuildRequestPolicy(map[string]string{
+		"AutomaticDisableFailureRateEnabled":       "true",
+		"AutomaticDisableFailureRateWindowMinutes": "15",
+		"AutomaticDisableFailureRateThreshold":     "80",
+	})
+	require.NoError(t, err)
+	assert.True(t, snapshot.FailureRateDisable)
+	assert.Equal(t, "15", snapshot.Options["AutomaticDisableFailureRateWindowMinutes"])
+	assert.Equal(t, "80", snapshot.Options["AutomaticDisableFailureRateThreshold"])
+
+	for _, invalid := range []map[string]string{
+		{"AutomaticDisableFailureRateEnabled": "maybe"},
+		{
+			"AutomaticDisableChannelEnabled":     "true",
+			"AutomaticDisableFailureRateEnabled": "true",
+		},
+		{"AutomaticDisableFailureRateWindowMinutes": "0"},
+		{"AutomaticDisableFailureRateWindowMinutes": "1.5"},
+		{"AutomaticDisableFailureRateThreshold": "0"},
+		{"AutomaticDisableFailureRateThreshold": "101"},
+		{"AutomaticDisableFailureRateThreshold": "abc"},
+	} {
+		snapshot, err := BuildRequestPolicy(invalid)
+		assert.Error(t, err)
+		assert.Nil(t, snapshot)
+	}
+
+	snapshot, err = BuildRequestPolicy(nil)
+	require.NoError(t, err)
+	assert.False(t, snapshot.FailureRateDisable)
+}

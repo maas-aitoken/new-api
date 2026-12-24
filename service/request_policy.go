@@ -166,6 +166,9 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 	if c != nil {
 		channelID = c.GetInt("channel_id")
 	}
+	if c != nil && state.Successful && channelID > 0 && common.GetContextKeyBool(c, constant.ContextKeyChannelAutoBan) && common.AutomaticDisableFailureRateEnabled {
+		RecordChannelFailureRateResult(channelID, false)
+	}
 	state.AddEvent(PolicyEvent{ChannelID: channelID, Decision: decision})
 }
 
