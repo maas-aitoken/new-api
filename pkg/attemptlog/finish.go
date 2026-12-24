@@ -45,6 +45,21 @@ type FinishInput struct {
 	HTTPStatus int
 	// StreamEndReason is StreamStatus.EndReason, empty for non-stream attempts.
 	StreamEndReason string
+	// StreamOutcome is StreamStatus.Response, e.g. "completed", "failed",
+	// "incomplete", or "cancelled". Empty when no stream outcome was recorded.
+	StreamOutcome string
+	// StreamHasErrors reports soft errors recorded while reading the stream.
+	StreamHasErrors bool
+	// StreamExpectsTerminal reports whether the protocol always ends with a
+	// terminal event.
+	StreamExpectsTerminal bool
+	// StreamErrorCode, StreamErrorType, and StreamErrorStatus describe a failed
+	// stream response.
+	StreamErrorCode   string
+	StreamErrorType   string
+	StreamErrorStatus int
+	// StreamIncompleteReason is the reason carried by an incomplete response.
+	StreamIncompleteReason string
 	// RelayFirstResponseTime is the relay layer's own first-response timestamp,
 	// or nil when it never fired. It is a fallback: it is stamped on the first
 	// chunk of any shape, so it is only used when chunk inspection could not
@@ -91,21 +106,30 @@ func (a *Attempt) Finish(c *gin.Context, in FinishInput) string {
 	}
 	sentFirstToken := firstTokenTime != nil
 	classifyIn := ClassifyInput{
-		Err:             in.Err,
-		InternalErrCode: in.InternalErrCode,
-		HTTPStatus:      httpStatus,
-		ErrMessage:      in.ErrMessage,
-		StreamEndReason: in.StreamEndReason,
-		SentFirstToken:  sentFirstToken,
-		IsStream:        a.features.IsStream,
+		Err:                    in.Err,
+		InternalErrCode:        in.InternalErrCode,
+		HTTPStatus:             httpStatus,
+		ErrMessage:             in.ErrMessage,
+		StreamEndReason:        in.StreamEndReason,
+		StreamOutcome:          in.StreamOutcome,
+		StreamHasErrors:        in.StreamHasErrors,
+		StreamExpectsTerminal:  in.StreamExpectsTerminal,
+		StreamErrorCode:        in.StreamErrorCode,
+		StreamErrorType:        in.StreamErrorType,
+		StreamErrorStatus:      in.StreamErrorStatus,
+		StreamIncompleteReason: in.StreamIncompleteReason,
+		SentFirstToken:         sentFirstToken,
+		IsStream:               a.features.IsStream,
 	}
 
 	outcome := Classify(classifyIn)
+	judgesCode := judgesCodeFor(in)
+	a.clientFault = !JudgesModel(outcome, judgesCode, a.features.AutoRouted, a.hasTtft, a.elapsed)
 	if !a.active {
 		a.mu.Unlock()
 		return outcome
 	}
-	record := a.buildRecord(c, in, classifyIn, outcome, httpStatus, endTime, firstTokenTime)
+	record := a.buildRecord(c, in, classifyIn, outcome, httpStatus, endTime, firstTokenTime, judgesCode)
 	a.mu.Unlock()
 
 	if c != nil {
@@ -152,6 +176,15 @@ func (a *Attempt) resolveFirstTokenTime(fallback *time.Time) *time.Time {
 }
 
 // buildRecord assembles the row. Caller must hold a.mu.
+// judgesCodeFor resolves the code that decides whether the attempt counts
+// against the model, and is persisted so SQL aggregates reach the same verdict.
+func judgesCodeFor(in FinishInput) string {
+	if in.StreamErrorCode == internalErrCodeModelNotFound || in.StreamErrorType == internalErrCodeModelNotFound {
+		return internalErrCodeModelNotFound
+	}
+	return in.InternalErrCode
+}
+
 func (a *Attempt) buildRecord(
 	c *gin.Context,
 	in FinishInput,
@@ -160,6 +193,7 @@ func (a *Attempt) buildRecord(
 	httpStatus int,
 	endTime time.Time,
 	firstTokenTime *time.Time,
+	judgesCode string,
 ) *model.RelayAttempt {
 	totalMs := endTime.Sub(a.startTime).Milliseconds()
 
@@ -172,8 +206,9 @@ func (a *Attempt) buildRecord(
 
 		ChannelId:         a.target.ChannelId,
 		ChannelType:       a.target.ChannelType,
-		ModelName:         a.features.ModelName,
+		ModelName:         a.attemptModelName(),
 		UpstreamModelName: in.UpstreamModelName,
+		AutoRouted:        a.features.AutoRouted,
 		UsingGroup:        a.target.UsingGroup,
 
 		InputTokensEst: a.features.InputTokensEst,
@@ -204,7 +239,7 @@ func (a *Attempt) buildRecord(
 		OutcomeCode:     outcome,
 		UpstreamErrHash: ErrorHash(in.ErrMessage),
 		TerminatedBy:    TerminatedBy(classifyIn, outcome),
-		InternalErrCode: in.InternalErrCode,
+		InternalErrCode: judgesCode,
 		StreamEndReason: in.StreamEndReason,
 		RetryAfterHint:  int32PtrValue(a.retryAfterHint),
 	}
@@ -245,6 +280,15 @@ func (a *Attempt) buildRecord(
 	}
 
 	return record
+}
+
+// attemptModelName prefers the model this attempt requested; features carry
+// the first model as a fallback for callers that do not set a target model.
+func (a *Attempt) attemptModelName() string {
+	if a.target.ModelName != "" {
+		return a.target.ModelName
+	}
+	return a.features.ModelName
 }
 
 // applyPricing records the ratios this gateway actually bills on. price_in and

@@ -154,7 +154,7 @@ func TestFeaturesFromLeavesTaskTypeMuted(t *testing.T) {
 		startTime: start,
 		features:  features,
 	}
-	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, start.Add(time.Second), nil)
+	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, start.Add(time.Second), nil, "")
 	assert.Empty(t, record.TaskTypeGuess)
 	assert.Zero(t, record.TaskTypeGuessVer)
 }

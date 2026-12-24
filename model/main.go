@@ -593,6 +593,9 @@ func migrateClickHouseLogDB() error {
 	if err := LOG_DB.Exec(clickHouseRelayAttemptCreateTableSQL()).Error; err != nil {
 		return err
 	}
+	if err := LOG_DB.Exec("ALTER TABLE relay_attempts ADD COLUMN IF NOT EXISTS auto_routed UInt8 DEFAULT 0").Error; err != nil {
+		return err
+	}
 	if err := LOG_DB.Exec(clickHouseCapabilityGateEventCreateTableSQL()).Error; err != nil {
 		return err
 	}
@@ -657,6 +660,7 @@ CREATE TABLE IF NOT EXISTS relay_attempts (
 	channel_type Int32 DEFAULT 0,
 	model_name String DEFAULT '',
 	upstream_model_name String DEFAULT '',
+	auto_routed UInt8 DEFAULT 0,
 	using_group String DEFAULT '',
 	input_tokens_est Int32 DEFAULT 0,
 	chars_latin Int32 DEFAULT 0,

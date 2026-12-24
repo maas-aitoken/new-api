@@ -399,6 +399,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		attempt := attemptScope.BeginAttempt(c, relayInfo.RetryIndex, attemptlog.ChannelTarget{
 			ChannelId:         channel.Id,
 			ChannelType:       channel.Type,
+			ModelName:         relayInfo.OriginModelName,
 			UpstreamModelName: relayInfo.GetUpstreamModelName(),
 			UsingGroup:        relayInfo.UsingGroup,
 		}, &attemptlog.Pricing{
@@ -425,6 +426,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			attemptCtx, attemptSpan = otelRuntime.StartAttempt(attemptParentCtx)
 		}
 		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					panicErr := types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
+					attempt.Finish(c, finishInputFor(c, relayInfo, panicErr))
+					panic(recovered)
+				}
+			}()
 			c.Request = c.Request.WithContext(attemptCtx)
 			defer func() { c.Request = c.Request.WithContext(attemptParentCtx) }()
 			channelmetrics.IncInFlight(channel.Id)
@@ -687,7 +695,15 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	}
 
 	if info.StreamStatus != nil {
-		in.StreamEndReason = string(info.StreamStatus.EndReason)
+		snapshot := info.StreamStatus.OutcomeSnapshot()
+		in.StreamEndReason = string(snapshot.EndReason)
+		in.StreamOutcome = string(snapshot.Response)
+		in.StreamHasErrors = snapshot.HasErrors
+		in.StreamExpectsTerminal = snapshot.ExpectsTerminal
+		in.StreamErrorCode = snapshot.ErrorCode
+		in.StreamErrorType = snapshot.ErrorType
+		in.StreamErrorStatus = snapshot.ErrorStatus
+		in.StreamIncompleteReason = snapshot.IncompleteReason
 	}
 
 	if apiErr != nil {
