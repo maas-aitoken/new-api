@@ -2,14 +2,18 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,8 +35,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -2097,4 +2103,669 @@ export const meta = {
 	require.Equal(t, http.StatusNoContent, recPg.Code, recPg.Body.String())
 	assert.Equal(t, []int{routeOnCh.Id, advCh.Id}, seenAllowed)
 	assert.Equal(t, advCh.Id, selectedID)
+}
+
+// ---- 用户渠道限流 ----
+
+const distributeRPMPolicy = `{"enabled":true,"redis_failure_action":"self_only","policies":[{"id":"claude","name":"Claude 自建渠道","enabled":true,"mode":"%s",
+"models":["claude-test"],"limited_channel_ids":[1,2],"fallback_channel_ids":[3,4],"user_rpm":2,"warning_percent":80,"recovery_percent":50,
+"fallback_hold_seconds":300,"recovery_stable_seconds":180,"notify_cooldown_seconds":1800,"warning_enabled":false,"switch_notify_enabled":false,"epoch":1}],"revision":1}`
+
+// setupDistributeUserChannelRPM：渠道 1、2 自建，3、4 备用，5 不在策略里，都在 default 分组提供 claude-test。
+// Redis 默认用 miniredis，设置 TEST_REDIS_ADDR 时用真实 Redis。
+func setupDistributeUserChannelRPM(t *testing.T, mode string) *redis.Client {
+	t.Helper()
+	return setupDistributeUserChannelRPMWith(t, map[int][]string{1: {"claude-test"}, 2: {"claude-test"}, 3: {"claude-test"}, 4: {"claude-test"}, 5: {"claude-test"}}, fmt.Sprintf(distributeRPMPolicy, mode))
+}
+
+func setupDistributeUserChannelRPMWith(t *testing.T, channels map[int][]string, policyJSON string) *redis.Client {
+	t.Helper()
+	setupAutoRoutingDistribute(t, nil, channels)
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		addr = miniredis.RunT(t).Addr()
+	}
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	// TEST_REDIS_ADDR 必须是专用测试实例；先清掉上一轮留下的计数键。
+	if keys, err := client.Keys(context.Background(), "maas:channelrpm:v1:*").Result(); err == nil && len(keys) > 0 {
+		require.NoError(t, client.Del(context.Background(), keys...).Err())
+	}
+	previousRDB, previousEnabled := common.RDB, common.RedisEnabled
+	common.RDB, common.RedisEnabled = client, true
+	require.NoError(t, operation_setting.LoadUserChannelRPMSettingJSON(policyJSON))
+	t.Cleanup(func() {
+		require.NoError(t, operation_setting.LoadUserChannelRPMSettingJSON(operation_setting.DefaultUserChannelRPMSettingJSON()))
+		_ = client.Close()
+		common.RDB, common.RedisEnabled = previousRDB, previousEnabled
+	})
+	return client
+}
+
+type distributeRPMResult struct {
+	status  int
+	channel int
+	code    string
+	retry   string
+	sent    bool
+}
+
+// serveDistributeRPM 走真实的 Distribute；下游处理器代替中继：先过发送边界钩子，再记下实际渠道。
+func serveDistributeRPM(t *testing.T, userID, tokenID int, scene common.TokenScene, lock map[string][]int) distributeRPMResult {
+	t.Helper()
+	return serveDistributeRPMPrepared(t, userID, tokenID, scene, lock, nil)
+}
+
+// serveDistributeRPMPrepared 同 serveDistributeRPM，prepare 在鉴权上下文写好后、Distribute 之前执行。
+func serveDistributeRPMPrepared(t *testing.T, userID, tokenID int, scene common.TokenScene, lock map[string][]int, prepare func(*gin.Context)) distributeRPMResult {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	result := distributeRPMResult{}
+	engine := gin.New()
+	engine.POST("/v1/messages", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUserId, userID)
+		common.SetContextKey(c, constant.ContextKeyTokenId, tokenID)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyTokenScene, scene)
+		common.SetContextKey(c, constant.ContextKeyTokenRoutingMode, common.TokenRoutingModeFixed)
+		if lock != nil {
+			common.SetContextKey(c, constant.ContextKeyTokenModelChannels, lock)
+		}
+		if prepare != nil {
+			prepare(c)
+		}
+		c.Next()
+	}, Distribute(), func(c *gin.Context) {
+		if apiErr := service.UserChannelRPMBeforeUpstream(c); apiErr != nil {
+			c.JSON(apiErr.StatusCode, gin.H{"error": gin.H{"code": apiErr.GetErrorCode()}})
+			return
+		}
+		result.sent = true
+		result.channel = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+		c.Status(http.StatusOK)
+	})
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-test","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(recorder, req)
+	result.status = recorder.Code
+	result.retry = recorder.Header().Get("Retry-After")
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = common.UnmarshalJsonStr(recorder.Body.String(), &body)
+	result.code = body.Error.Code
+	return result
+}
+
+func countRPMKeys(t *testing.T, client *redis.Client, userID int) int {
+	t.Helper()
+	keys, err := client.Keys(context.Background(), fmt.Sprintf("maas:channelrpm:v1:{claude:%d}*", userID)).Result()
+	require.NoError(t, err)
+	return len(keys)
+}
+
+func TestDistributeUserChannelRPMNativeScope(t *testing.T) {
+	client := setupDistributeUserChannelRPM(t, operation_setting.UserChannelRPMModeEnforce)
+	office, business := common.TokenSceneOffice, common.TokenSceneBusiness
+
+	// T08：同一用户的业务 Key 连续请求，不读写本策略状态，仍按原规则可选任意渠道（含策略外渠道 5）。
+	businessChannels := map[int]bool{}
+	for range 40 {
+		got := serveDistributeRPM(t, 21, 2100, business, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		businessChannels[got.channel] = true
+	}
+	assert.Zero(t, countRPMKeys(t, client, 21))
+	assert.Greater(t, len(businessChannels), 2, "business keys keep the original channel scope")
+
+	// T02/T03：两把个人 Key 共享 2 次自建名额，第三次切到备用渠道。
+	for tokenID := range []int{2101, 2102} {
+		got := serveDistributeRPM(t, 21, 2101+tokenID, office, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Contains(t, []int{1, 2}, got.channel)
+	}
+	got := serveDistributeRPM(t, 21, 2103, office, nil)
+	require.Equal(t, http.StatusOK, got.status)
+	assert.Contains(t, []int{3, 4}, got.channel)
+
+	// T07：保持期间，仅自建的 Key 429 且带 Retry-After，不会发出。
+	selfOnly := map[string][]int{"claude-test": {1, 2}}
+	got = serveDistributeRPM(t, 21, 2104, office, selfOnly)
+	assert.Equal(t, http.StatusTooManyRequests, got.status)
+	assert.Equal(t, string(service.ErrorCodeUserChannelRPMHold), got.code)
+	assert.NotEmpty(t, got.retry)
+	assert.False(t, got.sent)
+
+	// T19：只授权 A(1)+C(3) 的 Key 在保持期只能发到 3；3 停用时 503，不会改走未授权的 4。
+	mixed := map[string][]int{"claude-test": {1, 3}}
+	for range 3 {
+		got = serveDistributeRPM(t, 21, 2105, office, mixed)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Equal(t, 3, got.channel)
+	}
+	fallbackChannel, err := model.CacheGetChannel(3)
+	require.NoError(t, err)
+	fallbackChannel.Status = common.ChannelStatusManuallyDisabled
+	got = serveDistributeRPM(t, 21, 2105, office, mixed)
+	fallbackChannel.Status = common.ChannelStatusEnabled
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.Equal(t, string(service.ErrorCodeUserChannelRPMFallbackUnavailable), got.code)
+	assert.False(t, got.sent)
+
+	// T04：另一个用户不受影响。
+	got = serveDistributeRPM(t, 22, 2201, office, nil)
+	assert.Contains(t, []int{1, 2}, got.channel)
+
+	// T06：先超限的是仅自建 Key：429，不建立保持；之后允许第三方的 Key 才建立保持。
+	serveDistributeRPM(t, 23, 2301, office, selfOnly)
+	serveDistributeRPM(t, 23, 2301, office, selfOnly)
+	got = serveDistributeRPM(t, 23, 2301, office, selfOnly)
+	assert.Equal(t, http.StatusTooManyRequests, got.status)
+	assert.Equal(t, string(service.ErrorCodeUserChannelRPMExceeded), got.code)
+	got = serveDistributeRPM(t, 23, 2302, office, nil)
+	assert.Contains(t, []int{3, 4}, got.channel)
+
+	// T21：Key 只绑了策略外渠道 5（未纳管路径）时按原授权运行，不计数。
+	for range 4 {
+		got = serveDistributeRPM(t, 24, 2401, office, map[string][]int{"claude-test": {5}})
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Equal(t, 5, got.channel)
+	}
+	assert.Zero(t, countRPMKeys(t, client, 24))
+}
+
+func TestDistributeUserChannelRPMOffAndObserve(t *testing.T) {
+	client := setupDistributeUserChannelRPM(t, operation_setting.UserChannelRPMModeObserve)
+	// T32：观察模式只推进独立命名空间里的模拟状态，路由、响应与旧逻辑一致。
+	seen := map[int]bool{}
+	for range 30 {
+		got := serveDistributeRPM(t, 31, 3101, common.TokenSceneOffice, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		seen[got.channel] = true
+	}
+	assert.Greater(t, len(seen), 2)
+	keys, err := client.Keys(context.Background(), "maas:channelrpm:v1:{claude:31}:observe:*").Result()
+	require.NoError(t, err)
+	assert.NotEmpty(t, keys)
+	enforceKeys, err := client.Keys(context.Background(), "maas:channelrpm:v1:{claude:31}:enforce:*").Result()
+	require.NoError(t, err)
+	assert.Empty(t, enforceKeys)
+
+	// T01：总开关关闭后完全是旧路由，不产生 Redis 操作。
+	require.NoError(t, operation_setting.LoadUserChannelRPMSettingJSON(operation_setting.DefaultUserChannelRPMSettingJSON()))
+	for range 10 {
+		got := serveDistributeRPM(t, 32, 3201, common.TokenSceneOffice, nil)
+		require.Equal(t, http.StatusOK, got.status)
+	}
+	assert.Zero(t, countRPMKeys(t, client, 32))
+}
+
+func TestDistributeUserChannelRPMSchedulerWhitelist(t *testing.T) {
+	setupDistributeUserChannelRPM(t, operation_setting.UserChannelRPMModeEnforce)
+	var mu sync.Mutex
+	var allowed []int
+	preferred := 0
+	override := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Model              string `json:"model"`
+			AllowedChannelIDs  []int  `json:"allowed_channel_ids"`
+			PreferredChannelID int    `json:"preferred_channel_id"`
+		}
+		assert.NoError(t, common.DecodeJson(r.Body, &request))
+		mu.Lock()
+		allowed, preferred = request.AllowedChannelIDs, request.PreferredChannelID
+		pick := override
+		mu.Unlock()
+		if pick == 0 && len(request.AllowedChannelIDs) > 0 {
+			pick = request.AllowedChannelIDs[0]
+		}
+		_, _ = fmt.Fprintf(w, `{"decision_id":"d","catalog_version":"v","candidates":[{"endpoint_id":"new-api-ch-%d","channel_id":%d,"model":%q,"reason":["available"]}]}`, pick, pick, request.Model)
+	}))
+	defer server.Close()
+	service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{Enabled: true, Mode: "enforced", BaseURL: server.URL, Token: "scheduler-test", Timeout: time.Second})
+	t.Cleanup(func() { service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{}) })
+
+	office := common.TokenSceneOffice
+	for range 2 {
+		got := serveDistributeRPM(t, 41, 4101, office, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Equal(t, []int{1, 2}, allowed, "normal state only offers the self-built channels")
+		assert.Equal(t, 1, got.channel)
+	}
+	got := serveDistributeRPM(t, 41, 4101, office, nil)
+	require.Equal(t, http.StatusOK, got.status)
+	assert.Equal(t, []int{3, 4}, allowed, "overflow only offers the fallback channels")
+	assert.Equal(t, 3, got.channel)
+	assert.Zero(t, preferred, "no self-built affinity is passed during the hold")
+
+	// T22：调度器在保持期返回越界的自建候选，网关不发送，返回安全错误。
+	mu.Lock()
+	override = 1
+	mu.Unlock()
+	got = serveDistributeRPM(t, 41, 4101, office, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.Equal(t, string(service.ErrorCodeUserChannelRPMScopeViolation), got.code)
+	assert.False(t, got.sent)
+	// 越界到策略外渠道同样拒绝。
+	mu.Lock()
+	override = 5
+	mu.Unlock()
+	got = serveDistributeRPM(t, 41, 4101, office, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.False(t, got.sent)
+
+	// 业务 Key 继续拿到原来的完整范围。
+	mu.Lock()
+	override = 0
+	mu.Unlock()
+	got = serveDistributeRPM(t, 41, 4199, common.TokenSceneBusiness, nil)
+	require.Equal(t, http.StatusOK, got.status)
+	assert.Equal(t, []int{1, 2, 3, 4, 5}, allowed)
+
+	// 自建全部不可用、Key 为该模型选了第三方 3：白名单只有 3。
+	var selfBuilt []*model.Channel
+	for _, id := range []int{1, 2} {
+		channel, err := model.CacheGetChannel(id)
+		require.NoError(t, err)
+		channel.Status = common.ChannelStatusManuallyDisabled
+		selfBuilt = append(selfBuilt, channel)
+	}
+	got = serveDistributeRPM(t, 42, 4201, office, map[string][]int{"claude-test": {1, 3}})
+	for _, channel := range selfBuilt {
+		channel.Status = common.ChannelStatusEnabled
+	}
+	require.Equal(t, http.StatusOK, got.status)
+	assert.Equal(t, []int{3}, allowed)
+	assert.Equal(t, 3, got.channel)
+
+	// T23：影子模式由原生选路决定渠道，原生选路和影子请求都受同一个硬范围约束。
+	service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{Enabled: true, Mode: "shadow", BaseURL: server.URL, Token: "scheduler-test", Timeout: time.Second})
+	mu.Lock()
+	override = 1
+	mu.Unlock()
+	for range 10 {
+		got = serveDistributeRPM(t, 41, 4101, office, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Contains(t, []int{3, 4}, got.channel, "shadow answers never route a held request back to self-built channels")
+		assert.Equal(t, []int{3, 4}, allowed)
+	}
+}
+
+// TestDistributeUserChannelRPMSelfOutage：未超限但自建全部不可用时，只有为该模型明确选了第三方的 Key
+// 改走所选的可用第三方；这条路不占自建名额、不建立保持。只有分组授权（全部渠道）或只选自建的 Key 仍 503。
+// Redis 不可用时同样按用户的选择处理。
+func TestDistributeUserChannelRPMSelfOutage(t *testing.T) {
+	client := setupDistributeUserChannelRPM(t, operation_setting.UserChannelRPMModeEnforce)
+	office := common.TokenSceneOffice
+	setStatus := func(status int, ids ...int) {
+		for _, id := range ids {
+			channel, err := model.CacheGetChannel(id)
+			require.NoError(t, err)
+			channel.Status = status
+		}
+	}
+	t.Cleanup(func() { setStatus(common.ChannelStatusEnabled, 1, 2, 3) })
+	setStatus(common.ChannelStatusManuallyDisabled, 1, 2)
+
+	selected := map[string][]int{"claude-test": {1, 3}}
+	for range 3 {
+		got := serveDistributeRPM(t, 81, 8101, office, selected)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Equal(t, 3, got.channel, "only the third-party channel the key selected, never 4")
+	}
+	ctx := context.Background()
+	key := func(suffix string) string { return "maas:channelrpm:v1:{claude:81}:enforce:1:" + suffix }
+	for _, suffix := range []string{"usage", "traffic", "pending"} {
+		n, err := client.ZCard(ctx, key(suffix)).Result()
+		require.NoError(t, err)
+		assert.Zero(t, n, suffix)
+	}
+	holdStarted, err := client.HGet(ctx, key("state"), "hs").Result()
+	if err == nil {
+		assert.Equal(t, "0", holdStarted, "a self-built outage is not an overflow")
+	} else {
+		require.ErrorIs(t, err, redis.Nil)
+	}
+
+	// 只有分组授权（全部渠道）不算选择：503。只选了自建的 Key 在原有的锁定渠道检查里就 503（所选渠道都不可用）。
+	got := serveDistributeRPM(t, 81, 8102, office, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.Equal(t, string(service.ErrorCodeUserChannelRPMSelfUnavailable), got.code)
+	assert.False(t, got.sent)
+	got = serveDistributeRPM(t, 81, 8103, office, map[string][]int{"claude-test": {1, 2}})
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.False(t, got.sent)
+
+	// auto 估价与正式准入一致。
+	preview := rpmRelayContext(81, 8103)
+	common.SetContextKey(preview, constant.ContextKeyTokenModelChannels, selected)
+	assert.Equal(t, []int{3}, service.PreviewUserChannelRPMChannels(preview, "claude-test", "default", []int{3, 4}))
+	assert.Empty(t, service.PreviewUserChannelRPMChannels(rpmRelayContext(81, 8104), "claude-test", "default", []int{3, 4}))
+
+	// 所选的第三方也不可用：503，不会改走没选的 4。
+	setStatus(common.ChannelStatusManuallyDisabled, 3)
+	got = serveDistributeRPM(t, 81, 8101, office, selected)
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.False(t, got.sent)
+	setStatus(common.ChannelStatusEnabled, 3)
+
+	// 自建恢复：上面的请求没占名额、没建立保持，前 2 次回到自建，第 3 次才按超限切第三方。
+	setStatus(common.ChannelStatusEnabled, 1, 2)
+	for range 2 {
+		got = serveDistributeRPM(t, 81, 8101, office, selected)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Equal(t, 1, got.channel)
+	}
+	got = serveDistributeRPM(t, 81, 8101, office, selected)
+	require.Equal(t, http.StatusOK, got.status)
+	assert.Equal(t, 3, got.channel)
+
+	// Redis 不可用时：改走第三方的原因是自建故障加用户选择，不是 Redis 故障，规则不变。
+	setStatus(common.ChannelStatusManuallyDisabled, 1, 2)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	brokenAddr := listener.Addr().String()
+	require.NoError(t, listener.Close())
+	broken := redis.NewClient(&redis.Options{Addr: brokenAddr, MaxRetries: -1})
+	previous := common.RDB
+	common.RDB = broken
+	t.Cleanup(func() {
+		common.RDB = previous
+		_ = broken.Close()
+	})
+	got = serveDistributeRPM(t, 82, 8201, office, selected)
+	require.Equal(t, http.StatusOK, got.status)
+	assert.Equal(t, 3, got.channel)
+	got = serveDistributeRPM(t, 82, 8202, office, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.Equal(t, string(service.ErrorCodeUserChannelRPMSelfUnavailable), got.code)
+}
+
+// TestDistributeUserChannelRPMBusinessTokens：管理员列为按业务 Key 处理的密钥（iSelf 共享密钥）虽挂在个人账户下，
+// 也完全不经过本功能；豁免只按认证出的令牌 ID，个人 Key 自带 iSelf 邮箱请求头不能绕过。
+func TestDistributeUserChannelRPMBusinessTokens(t *testing.T) {
+	policy := strings.Replace(fmt.Sprintf(distributeRPMPolicy, "enforce"), `"revision":1}`, `"business_token_ids":[9101],"revision":1}`, 1)
+	client := setupDistributeUserChannelRPMWith(t, map[int][]string{1: {"claude-test"}, 2: {"claude-test"}, 3: {"claude-test"}, 4: {"claude-test"}, 5: {"claude-test"}}, policy)
+
+	channels := map[int]bool{}
+	for range 30 {
+		got := serveDistributeRPM(t, 91, 9101, common.TokenSceneOffice, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		channels[got.channel] = true
+	}
+	assert.Zero(t, countRPMKeys(t, client, 91), "the iSelf key never touches the shared state")
+	assert.Greater(t, len(channels), 2, "the iSelf key keeps its original channel scope")
+
+	// 另一把个人 Key 的请求带着 iSelf 邮箱（Distribute 从请求头记下的）也照常计数：2 次自建后切到第三方。
+	withIselfEmail := func(c *gin.Context) { common.SetContextKey(c, constant.ContextKeyIselfEmail, "someone@example.test") }
+	for i := range 3 {
+		got := serveDistributeRPMPrepared(t, 91, 9102, common.TokenSceneOffice, nil, withIselfEmail)
+		require.Equal(t, http.StatusOK, got.status)
+		if i < 2 {
+			assert.Contains(t, []int{1, 2}, got.channel)
+		} else {
+			assert.Contains(t, []int{3, 4}, got.channel)
+		}
+	}
+}
+
+// rpmRelayContext 是一个已通过个人 Key 鉴权、尚未选渠道的请求上下文，用来直接驱动换模型与发送边界。
+func rpmRelayContext(userID, tokenID int) *gin.Context {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	common.SetContextKey(c, constant.ContextKeyUserId, userID)
+	common.SetContextKey(c, constant.ContextKeyTokenId, tokenID)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyTokenScene, common.TokenSceneOffice)
+	common.SetContextKey(c, constant.ContextKeyTokenRoutingMode, common.TokenRoutingModeFixed)
+	return c
+}
+
+// TestUserChannelRPMModelSwitchAndPreview（T24）：auto 换模型时旧模型未发送的预占先释放、
+// 跨策略单独准入、回到已确认的策略沿用原决定不再计数；auto 估价的只读预判不改任何计数。
+func TestUserChannelRPMModelSwitchAndPreview(t *testing.T) {
+	const twoPolicies = `{"enabled":true,"redis_failure_action":"self_only","policies":[
+{"id":"claude","name":"Claude","enabled":true,"mode":"enforce","models":["claude-test","claude-test2"],"limited_channel_ids":[1,2],"fallback_channel_ids":[3,4],
+"user_rpm":2,"warning_percent":80,"recovery_percent":50,"fallback_hold_seconds":300,"recovery_stable_seconds":180,"notify_cooldown_seconds":1800,"epoch":1},
+{"id":"other","name":"Other","enabled":true,"mode":"enforce","models":["other-test"],"limited_channel_ids":[6],"fallback_channel_ids":[7],
+"user_rpm":2,"warning_percent":80,"recovery_percent":50,"fallback_hold_seconds":300,"recovery_stable_seconds":180,"notify_cooldown_seconds":1800,"epoch":1}],"revision":1}`
+	client := setupDistributeUserChannelRPMWith(t, map[int][]string{
+		1: {"claude-test", "claude-test2"}, 2: {"claude-test", "claude-test2"}, 3: {"claude-test", "claude-test2"}, 4: {"claude-test", "claude-test2"},
+		6: {"other-test"}, 7: {"other-test"},
+	}, twoPolicies)
+	ctx := context.Background()
+	zcard := func(key string) int64 {
+		n, err := client.ZCard(ctx, key).Result()
+		require.NoError(t, err)
+		return n
+	}
+	claudeKey := func(suffix string) string { return "maas:channelrpm:v1:{claude:61}:enforce:1:" + suffix }
+	otherKey := func(suffix string) string { return "maas:channelrpm:v1:{other:61}:enforce:1:" + suffix }
+	send := func(c *gin.Context, channelID int) {
+		common.SetContextKey(c, constant.ContextKeyChannelId, channelID)
+		require.Nil(t, service.UserChannelRPMBeforeUpstream(c))
+	}
+
+	c := rpmRelayContext(61, 6101)
+	allowed, apiErr := service.ApplyUserChannelRPM(c, "claude-test", "default", []int{1, 2, 3, 4})
+	require.Nil(t, apiErr)
+	assert.Equal(t, []int{1, 2}, allowed)
+	assert.Equal(t, int64(1), zcard(claudeKey("pending")))
+
+	// 换到另一条策略的模型：旧预占释放，新策略单独预占。
+	allowed, apiErr = service.ApplyUserChannelRPM(c, "other-test", "default", []int{6, 7})
+	require.Nil(t, apiErr)
+	assert.Equal(t, []int{6}, allowed)
+	assert.Zero(t, zcard(claudeKey("pending")), "the unsent reservation of the previous model is released")
+	send(c, 6)
+	assert.Equal(t, int64(1), zcard(otherKey("usage")))
+
+	// 回到 Claude：这条策略在本请求里还没确认过，重新准入一次。
+	_, apiErr = service.ApplyUserChannelRPM(c, "claude-test", "default", []int{1, 2, 3, 4})
+	require.Nil(t, apiErr)
+	send(c, 1)
+	assert.Equal(t, int64(1), zcard(claudeKey("usage")))
+	// 同策略的另一个模型：沿用已确认的决定，不再计数。
+	allowed, apiErr = service.ApplyUserChannelRPM(c, "claude-test2", "default", []int{1, 2, 3, 4})
+	require.Nil(t, apiErr)
+	assert.Equal(t, []int{1, 2}, allowed)
+	send(c, 2)
+	assert.Equal(t, int64(1), zcard(claudeKey("usage")), "one logical request counts once per policy")
+	assert.Equal(t, int64(1), zcard(otherKey("usage")))
+	service.FinishUserChannelRPM(c)
+	assert.Zero(t, zcard(claudeKey("pending")))
+
+	// 渠道不在本次允许范围时不发送。
+	stray := rpmRelayContext(61, 6102)
+	_, apiErr = service.ApplyUserChannelRPM(stray, "claude-test", "default", []int{1, 2, 3, 4})
+	require.Nil(t, apiErr)
+	common.SetContextKey(stray, constant.ContextKeyChannelId, 3)
+	scopeErr := service.UserChannelRPMBeforeUpstream(stray)
+	require.NotNil(t, scopeErr)
+	assert.Equal(t, service.ErrorCodeUserChannelRPMScopeViolation, scopeErr.GetErrorCode())
+	service.FinishUserChannelRPM(stray)
+
+	// 用户进入保持后，auto 估价按第三方集合，且只读：计数和流量都不变。
+	fill := rpmRelayContext(61, 6103)
+	_, apiErr = service.ApplyUserChannelRPM(fill, "claude-test", "default", []int{1, 2, 3, 4})
+	require.Nil(t, apiErr)
+	send(fill, 1)
+	service.FinishUserChannelRPM(fill)
+	held := rpmRelayContext(61, 6103)
+	allowed, apiErr = service.ApplyUserChannelRPM(held, "claude-test", "default", []int{1, 2, 3, 4})
+	require.Nil(t, apiErr)
+	require.Equal(t, []int{3, 4}, allowed)
+	send(held, 3)
+	service.FinishUserChannelRPM(held)
+	usageBefore, trafficBefore := zcard(claudeKey("usage")), zcard(claudeKey("traffic"))
+	stateBefore, err := client.HGetAll(ctx, claudeKey("state")).Result()
+	require.NoError(t, err)
+	preview := rpmRelayContext(61, 6104)
+	assert.Equal(t, []int{3, 4}, service.PreviewUserChannelRPMChannels(preview, "claude-test", "default", []int{1, 2, 3, 4}))
+	assert.Equal(t, []int{3, 4}, service.PreviewUserChannelRPMChannels(preview, "claude-test2", "default", []int{1, 2, 3, 4}))
+	stateAfter, err := client.HGetAll(ctx, claudeKey("state")).Result()
+	require.NoError(t, err)
+	assert.Equal(t, usageBefore, zcard(claudeKey("usage")))
+	assert.Equal(t, trafficBefore, zcard(claudeKey("traffic")))
+	assert.Equal(t, stateBefore, stateAfter)
+	assert.Zero(t, zcard(claudeKey("pending")))
+
+	// 自动换模型评估新候选时暂停上一个模型的范围：首轮没评估过的候选不会因旧范围被判成无渠道；
+	// 没换成时原样恢复，后续重试仍只在原范围内。
+	rerouting := rpmRelayContext(61, 6105)
+	_, apiErr = service.ApplyUserChannelRPM(rerouting, "claude-test", "default", []int{1, 2, 3, 4})
+	require.Nil(t, apiErr)
+	usable := func() []int {
+		return usableChannelIDs(rerouting, "claude-test", "default", "/v1/messages", model.GetEnabledChannelIDsForGroupModel)
+	}
+	affinityScope := func() string {
+		return rerouting.GetString(string(constant.ContextKeyUserChannelRPMAffinityScope))
+	}
+	require.Equal(t, []int{3, 4}, usable())
+	require.Equal(t, "fallback", affinityScope())
+	restore := service.SuspendUserChannelRPMScope(rerouting)
+	assert.Equal(t, []int{1, 2, 3, 4}, usable())
+	assert.Empty(t, affinityScope())
+	restore()
+	assert.Equal(t, []int{3, 4}, usable())
+	assert.Equal(t, "fallback", affinityScope())
+	service.FinishUserChannelRPM(rerouting)
+}
+
+// TestDistributeUserChannelRPMRedisTimeout（T30）：Redis 卡住不回包时，按配置只放行原授权下的自建渠道，
+// 不切第三方；配置为 reject 时返回 503。整段等待受 Redis 调用超时约束。
+func TestDistributeUserChannelRPMRedisTimeout(t *testing.T) {
+	setupDistributeUserChannelRPM(t, operation_setting.UserChannelRPMModeEnforce)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var held []net.Conn
+	var heldMu sync.Mutex
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			heldMu.Lock()
+			held = append(held, conn)
+			heldMu.Unlock()
+		}
+	}()
+	stuck := redis.NewClient(&redis.Options{Addr: listener.Addr().String(), MaxRetries: -1})
+	previous := common.RDB
+	common.RDB = stuck
+	t.Cleanup(func() {
+		common.RDB = previous
+		_ = stuck.Close()
+		_ = listener.Close()
+		heldMu.Lock()
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+		heldMu.Unlock()
+	})
+
+	for range 5 {
+		started := time.Now()
+		got := serveDistributeRPM(t, 71, 7101, common.TokenSceneOffice, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Contains(t, []int{1, 2}, got.channel, "a Redis failure never opens the fallback channels")
+		assert.Less(t, time.Since(started), 3*time.Second)
+	}
+
+	raw := strings.Replace(fmt.Sprintf(distributeRPMPolicy, "enforce"), `"redis_failure_action":"self_only"`, `"redis_failure_action":"reject"`, 1)
+	require.NoError(t, operation_setting.LoadUserChannelRPMSettingJSON(raw))
+	got := serveDistributeRPM(t, 71, 7101, common.TokenSceneOffice, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.Equal(t, string(service.ErrorCodeUserChannelRPMUnavailable), got.code)
+	assert.False(t, got.sent)
+}
+
+// TestDistributeUserChannelRPMSchedulerFaults（T22/T23）：调度器无候选、超时、候选已停用、金丝雀命中与未命中，
+// 网关都不会把请求发到本次范围之外。
+func TestDistributeUserChannelRPMSchedulerFaults(t *testing.T) {
+	setupDistributeUserChannelRPM(t, operation_setting.UserChannelRPMModeEnforce)
+	var mu sync.Mutex
+	behavior := "first"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Model             string `json:"model"`
+			AllowedChannelIDs []int  `json:"allowed_channel_ids"`
+		}
+		assert.NoError(t, common.DecodeJson(r.Body, &request))
+		mu.Lock()
+		mode := behavior
+		mu.Unlock()
+		switch mode {
+		case "empty":
+			_, _ = fmt.Fprint(w, `{"decision_id":"d","catalog_version":"v","candidates":[]}`)
+			return
+		case "slow":
+			time.Sleep(500 * time.Millisecond)
+		case "disabled":
+			_, _ = fmt.Fprintf(w, `{"decision_id":"d","catalog_version":"v","candidates":[{"endpoint_id":"new-api-ch-3","channel_id":3,"model":%q,"reason":["stale"]}]}`, request.Model)
+			return
+		}
+		pick := request.AllowedChannelIDs[0]
+		_, _ = fmt.Fprintf(w, `{"decision_id":"d","catalog_version":"v","candidates":[{"endpoint_id":"new-api-ch-%d","channel_id":%d,"model":%q,"reason":["available"]}]}`, pick, pick, request.Model)
+	}))
+	defer server.Close()
+	configure := func(config service.SchedulerClientConfig) {
+		config.Enabled, config.BaseURL, config.Token = true, server.URL, "scheduler-test"
+		if config.Timeout == 0 {
+			config.Timeout = time.Second
+		}
+		service.ConfigureSchedulerClientForTest(config)
+	}
+	setBehavior := func(mode string) {
+		mu.Lock()
+		behavior = mode
+		mu.Unlock()
+	}
+	t.Cleanup(func() { service.ConfigureSchedulerClientForTest(service.SchedulerClientConfig{}) })
+	office := common.TokenSceneOffice
+
+	configure(service.SchedulerClientConfig{Mode: "enforced"})
+	for range 3 {
+		serveDistributeRPM(t, 81, 8101, office, nil)
+	}
+	for _, mode := range []string{"empty", "slow"} {
+		setBehavior(mode)
+		timeout := time.Second
+		if mode == "slow" {
+			timeout = 100 * time.Millisecond
+		}
+		configure(service.SchedulerClientConfig{Mode: "enforced", Timeout: timeout})
+		got := serveDistributeRPM(t, 81, 8101, office, nil)
+		assert.Equal(t, http.StatusServiceUnavailable, got.status, mode)
+		assert.False(t, got.sent, mode)
+	}
+	// 保持期内渠道 3 停用，调度器还按旧目录返回它：越界，不发送。
+	setBehavior("disabled")
+	configure(service.SchedulerClientConfig{Mode: "enforced"})
+	fallbackChannel, err := model.CacheGetChannel(3)
+	require.NoError(t, err)
+	fallbackChannel.Status = common.ChannelStatusManuallyDisabled
+	got := serveDistributeRPM(t, 81, 8101, office, nil)
+	fallbackChannel.Status = common.ChannelStatusEnabled
+	assert.Equal(t, http.StatusServiceUnavailable, got.status)
+	assert.False(t, got.sent)
+
+	// 金丝雀命中（100%）按强制模式只用调度器在白名单里的候选；未命中（0%）走原生选路，同样受硬范围约束。
+	setBehavior("first")
+	configure(service.SchedulerClientConfig{Mode: "canary", CanaryPercent: 100})
+	got = serveDistributeRPM(t, 81, 8101, office, nil)
+	require.Equal(t, http.StatusOK, got.status)
+	assert.Equal(t, 3, got.channel)
+	configure(service.SchedulerClientConfig{Mode: "canary", CanaryPercent: 0})
+	for range 6 {
+		got = serveDistributeRPM(t, 81, 8101, office, nil)
+		require.Equal(t, http.StatusOK, got.status)
+		assert.Contains(t, []int{3, 4}, got.channel)
+	}
 }

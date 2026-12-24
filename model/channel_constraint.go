@@ -15,6 +15,7 @@ var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
 	dto.FilterCapability,
+	dto.FilterUserChannelRPM,
 }
 
 // ChannelSatisfiesFilters reports whether ch passes every filter.
@@ -122,8 +123,8 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 			return setting.BindsTaskPlugin(filter.TaskPluginKey) || slices.ContainsFunc(filter.TaskPluginKeys, setting.BindsTaskPlugin)
 		}
 		return slices.Contains(filter.TaskPluginChannelTypes, ch.Type)
-	case dto.FilterCapability:
-		// nil 表示本次请求没有能力约束，放行。
+	case dto.FilterCapability, dto.FilterUserChannelRPM:
+		// nil 表示本次请求没有这类约束，放行。
 		if filter.AllowedChannelIDs == nil {
 			return true
 		}

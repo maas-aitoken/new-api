@@ -718,14 +718,26 @@ func GetSelfModelChannels(c *gin.Context) {
 				successRate = float64(success) / float64(total)
 			}
 		}
-		out = append(out, gin.H{
+		item := gin.H{
 			"id":              ch.Id,
 			"name":            ch.Name,
 			"cost_multiplier": mult,
 			"rpm":             capacity.Limit.RPM,
 			"concurrency":     capacity.Limit.MaxConcurrency,
 			"success_rate":    successRate,
-		})
+		}
+		// 用户渠道限流（执行模式）纳管该模型时标出渠道角色和用户需要知道的规则，不含容量配置。
+		if role, policy := service.UserChannelRPMRoleForChannel(modelName, ch.Id); policy != nil {
+			item["rpm_role"] = role
+			item["rpm_policy"] = gin.H{
+				"name":           policy.Name,
+				"user_rpm":       policy.RPM,
+				"recovery_rpm":   policy.RecoveryAt,
+				"hold_seconds":   policy.HoldMs / 1000,
+				"stable_seconds": policy.StableMs / 1000,
+			}
+		}
+		out = append(out, item)
 	}
 	common.ApiSuccess(c, out)
 }

@@ -593,11 +593,16 @@ func matchChannelAffinityRule(c *gin.Context, setting *operation_setting.Channel
 		if rule.ValueRegex != "" && !matchAnyRegexCached([]string{rule.ValueRegex}, affinityValue) {
 			continue
 		}
+		cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue)
+		// 用户渠道限流走第三方期间，亲和的查、写、清都用独立的键，原自建绑定不动，恢复后仍回到原自建渠道。
+		if scope := UserChannelRPMAffinityScope(c); scope != "" {
+			cacheKeySuffix += ":rpm_" + scope
+		}
 		return channelAffinityMatch{
 			rule:           rule,
 			affinityValue:  affinityValue,
 			usedSource:     usedSource,
-			cacheKeySuffix: buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue),
+			cacheKeySuffix: cacheKeySuffix,
 			path:           path,
 		}, true
 	}

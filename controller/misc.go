@@ -96,6 +96,8 @@ func GetStatus(c *gin.Context) {
 		"hoidc_redirect_origin":         common.HoidcRedirectOrigin,
 		"default_use_auto_group":        setting.DefaultUseAutoGroup,
 		"channel_lock_enabled_groups":   operation_setting.ChannelLockEnabledGroups,
+		// 有执行模式的用户渠道限流策略时，Key 表单给智能路由显示切换第三方与计费提示。
+		"user_channel_rpm_enforced": operation_setting.GetUserChannelRPMRuntime().HasEnforcedPolicy(),
 
 		"password_login_encryption_enabled": common.PasswordLoginEncryptionEnabled,
 

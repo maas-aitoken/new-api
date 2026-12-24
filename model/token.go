@@ -625,6 +625,16 @@ func GetTokenByIds(id int, userId int) (*Token, error) {
 	return &token, err
 }
 
+// ExistingTokenIDs 返回 ids 中在库里存在的令牌 ID：含已禁用、已过期的令牌，不含已删除的。
+func ExistingTokenIDs(ids []int) ([]int, error) {
+	found := []int{}
+	if len(ids) == 0 {
+		return found, nil
+	}
+	err := DB.Model(&Token{}).Where("id IN ?", ids).Pluck("id", &found).Error
+	return found, err
+}
+
 func GetTokenById(id int) (*Token, error) {
 	if id == 0 {
 		return nil, errors.New("token id is empty")

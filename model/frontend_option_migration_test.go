@@ -2,14 +2,21 @@ package model
 
 import (
 	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func useFrontendOptionMigrationDB(t *testing.T) *gorm.DB {
@@ -251,4 +258,117 @@ func TestModernQuotaDisplayTypeOverridesLegacyCurrencySwitch(t *testing.T) {
 	require.NoError(t, db.Delete(&Option{}, "key = ?", quotaDisplayTypeOptionKey).Error)
 	require.NoError(t, LoadOptionsFromDatabase())
 	assert.Equal(t, "TOKENS", operation_setting.GetQuotaDisplayType())
+}
+
+// TestSaveUserChannelRPMOptionDatabaseMatrix 在 SQLite、MySQL、PostgreSQL 上验证用户渠道限流
+// 配置的整份保存：首次创建、revision 冲突、并发保存只成功一个、通用写入口被拒、重读发布。
+// MySQL/PostgreSQL 由 TEST_MYSQL_DSN / TEST_POSTGRES_DSN 提供。
+func TestSaveUserChannelRPMOptionDatabaseMatrix(t *testing.T) {
+	policy := operation_setting.UserChannelRPMPolicy{
+		ID: "claude", Name: "Claude", Mode: operation_setting.UserChannelRPMModeObserve, Models: []string{"claude-x"},
+		LimitedChannelIDs: []int{1}, FallbackChannelIDs: []int{2}, UserRPM: 30, WarningPercent: 80, RecoveryPercent: 70,
+		FallbackHoldSeconds: 300, RecoveryStableSeconds: 180, NotifyCooldownSeconds: 1800,
+	}
+	build := func(rpm int) func(operation_setting.UserChannelRPMSetting) (operation_setting.UserChannelRPMSetting, error) {
+		return func(current operation_setting.UserChannelRPMSetting) (operation_setting.UserChannelRPMSetting, error) {
+			next := operation_setting.DefaultUserChannelRPMSetting()
+			next.Policies = []operation_setting.UserChannelRPMPolicy{policy}
+			next.Policies[0].UserRPM = rpm
+			return next, nil
+		}
+	}
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			databaseType := common.DatabaseTypeSQLite
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(fmt.Sprintf("file:rpm_option_%d?mode=memory&cache=shared", time.Now().UnixNano()))
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver, databaseType = mysql.Open(dsn), common.DatabaseTypeMySQL
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver, databaseType = postgres.Open(dsn), common.DatabaseTypePostgreSQL
+			}
+			prefix := fmt.Sprintf("rpm_opt_%d_", time.Now().UnixNano())
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: prefix}})
+			require.NoError(t, err)
+			require.NoError(t, db.AutoMigrate(&Option{}, &SystemTask{}, &Token{}))
+			versionSQL := "SELECT version()"
+			if dialect == "sqlite" {
+				versionSQL = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(versionSQL).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+
+			previousDB, previousType, previousMap := DB, common.MainDatabaseType(), common.OptionMap
+			DB, common.OptionMap = db, map[string]string{}
+			common.SetMainDatabaseType(databaseType)
+			initCol()
+			t.Cleanup(func() {
+				assert.NoError(t, db.Migrator().DropTable(&Option{}, &SystemTask{}, &Token{}))
+				DB, common.OptionMap = previousDB, previousMap
+				common.SetMainDatabaseType(previousType)
+				initCol()
+				assert.NoError(t, operation_setting.LoadUserChannelRPMSettingJSON(operation_setting.DefaultUserChannelRPMSettingJSON()))
+			})
+
+			saved, err := SaveUserChannelRPMOption(0, build(30))
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), saved.Revision)
+			assert.Equal(t, int64(1), operation_setting.GetUserChannelRPMSetting().Revision, "the saving node publishes at once")
+
+			_, err = SaveUserChannelRPMOption(0, build(40))
+			require.ErrorIs(t, err, ErrUserChannelRPMRevisionConflict)
+			_, err = SaveUserChannelRPMOption(1, build(0))
+			var verr *operation_setting.UserChannelRPMValidationError
+			require.ErrorAs(t, err, &verr, "an invalid result is not written")
+
+			var wg sync.WaitGroup
+			var succeeded atomic.Int32
+			for rpm := range 4 {
+				wg.Go(func() {
+					if _, saveErr := SaveUserChannelRPMOption(1, build(50+rpm)); saveErr == nil {
+						succeeded.Add(1)
+					} else {
+						assert.ErrorIs(t, saveErr, ErrUserChannelRPMRevisionConflict)
+					}
+				})
+			}
+			wg.Wait()
+			assert.Equal(t, int32(1), succeeded.Load(), "concurrent saves with the same revision: exactly one wins")
+
+			stored, err := operation_setting.ParseUserChannelRPMSetting(requireOptionValue(t, db, operation_setting.UserChannelRPMOptionKey))
+			require.NoError(t, err)
+			assert.Equal(t, int64(2), stored.Revision)
+
+			assert.ErrorIs(t, UpdateOption(operation_setting.UserChannelRPMOptionKey, "{}"), operation_setting.ErrUserChannelRPMOptionReadOnly)
+			assert.ErrorIs(t, UpdateOptionsBulk(map[string]string{operation_setting.UserChannelRPMOptionKey: "{}"}), operation_setting.ErrUserChannelRPMOptionReadOnly)
+
+			require.NoError(t, operation_setting.LoadUserChannelRPMSettingJSON(operation_setting.DefaultUserChannelRPMSettingJSON()))
+			require.NoError(t, ReloadUserChannelRPMOption())
+			assert.Equal(t, int64(2), operation_setting.GetUserChannelRPMSetting().Revision)
+
+			// 按业务 Key 处理的密钥 ID 保存前要确认存在：已禁用的算存在，已删除和不存在的不算。
+			kept := Token{UserId: 1, Key: prefix + "kept", Name: "kept", Status: common.TokenStatusDisabled}
+			removed := Token{UserId: 1, Key: prefix + "removed", Name: "removed", Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&kept).Error)
+			require.NoError(t, db.Create(&removed).Error)
+			require.NoError(t, db.Delete(&removed).Error)
+			found, err := ExistingTokenIDs([]int{kept.Id, removed.Id, kept.Id + removed.Id + 1000})
+			require.NoError(t, err)
+			assert.Equal(t, []int{kept.Id}, found)
+			found, err = ExistingTokenIDs(nil)
+			require.NoError(t, err)
+			assert.Empty(t, found)
+		})
+	}
 }

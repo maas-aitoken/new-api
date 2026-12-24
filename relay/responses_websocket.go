@@ -1114,6 +1114,10 @@ func checkResponsesWSModelAccess(c *gin.Context, modelName string) *types.NewAPI
 // speak the Responses WebSocket protocol and renders its outcome as a
 // non-retryable NewAPIError.
 func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *service.RetryParam) (*appmodel.Channel, *types.NewAPIError) {
+	// 用户渠道限流首期不接 Responses WebSocket：执行模式下的受管模型直接拒绝，不能借它绕过计数。
+	if service.UserChannelRPMWebSocketManaged(c, modelName) {
+		return nil, service.UserChannelRPMWebSocketError(c)
+	}
 	constraints := service.GetChannelConstraints(c)
 	if !slices.ContainsFunc(constraints.Filters, func(filter appdto.ChannelFilter) bool {
 		return filter.Kind == appdto.FilterResponsesWebSocket

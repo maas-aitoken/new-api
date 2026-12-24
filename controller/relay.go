@@ -521,6 +521,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			// 兜底：成功的尝试一定到过上游，没经过发送钩子的路径在这里补交用户渠道限流计数并告警。
+			service.UserChannelRPMAfterSuccessfulAttempt(c)
 			if settledStreamErr != nil {
 				settledStreamErr = service.NormalizeViolationFeeError(settledStreamErr)
 				service.RecordAutoRouteAttemptOutcome(c, settledStreamErr)
