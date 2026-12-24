@@ -2152,12 +2152,6 @@ type distributeRPMResult struct {
 // serveDistributeRPM 走真实的 Distribute；下游处理器代替中继：先过发送边界钩子，再记下实际渠道。
 func serveDistributeRPM(t *testing.T, userID, tokenID int, scene common.TokenScene, lock map[string][]int) distributeRPMResult {
 	t.Helper()
-	return serveDistributeRPMPrepared(t, userID, tokenID, scene, lock, nil)
-}
-
-// serveDistributeRPMPrepared 同 serveDistributeRPM，prepare 在鉴权上下文写好后、Distribute 之前执行。
-func serveDistributeRPMPrepared(t *testing.T, userID, tokenID int, scene common.TokenScene, lock map[string][]int, prepare func(*gin.Context)) distributeRPMResult {
-	t.Helper()
 	gin.SetMode(gin.TestMode)
 	result := distributeRPMResult{}
 	engine := gin.New()
@@ -2170,9 +2164,6 @@ func serveDistributeRPMPrepared(t *testing.T, userID, tokenID int, scene common.
 		common.SetContextKey(c, constant.ContextKeyTokenRoutingMode, common.TokenRoutingModeFixed)
 		if lock != nil {
 			common.SetContextKey(c, constant.ContextKeyTokenModelChannels, lock)
-		}
-		if prepare != nil {
-			prepare(c)
 		}
 		c.Next()
 	}, Distribute(), func(c *gin.Context) {
@@ -2483,34 +2474,6 @@ func TestDistributeUserChannelRPMSelfOutage(t *testing.T) {
 	got = serveDistributeRPM(t, 82, 8202, office, nil)
 	assert.Equal(t, http.StatusServiceUnavailable, got.status)
 	assert.Equal(t, string(service.ErrorCodeUserChannelRPMSelfUnavailable), got.code)
-}
-
-// TestDistributeUserChannelRPMBusinessTokens：管理员列为按业务 Key 处理的密钥（iSelf 共享密钥）虽挂在个人账户下，
-// 也完全不经过本功能；豁免只按认证出的令牌 ID，个人 Key 自带 iSelf 邮箱请求头不能绕过。
-func TestDistributeUserChannelRPMBusinessTokens(t *testing.T) {
-	policy := strings.Replace(fmt.Sprintf(distributeRPMPolicy, "enforce"), `"revision":1}`, `"business_token_ids":[9101],"revision":1}`, 1)
-	client := setupDistributeUserChannelRPMWith(t, map[int][]string{1: {"claude-test"}, 2: {"claude-test"}, 3: {"claude-test"}, 4: {"claude-test"}, 5: {"claude-test"}}, policy)
-
-	channels := map[int]bool{}
-	for range 30 {
-		got := serveDistributeRPM(t, 91, 9101, common.TokenSceneOffice, nil)
-		require.Equal(t, http.StatusOK, got.status)
-		channels[got.channel] = true
-	}
-	assert.Zero(t, countRPMKeys(t, client, 91), "the iSelf key never touches the shared state")
-	assert.Greater(t, len(channels), 2, "the iSelf key keeps its original channel scope")
-
-	// 另一把个人 Key 的请求带着 iSelf 邮箱（Distribute 从请求头记下的）也照常计数：2 次自建后切到第三方。
-	withIselfEmail := func(c *gin.Context) { common.SetContextKey(c, constant.ContextKeyIselfEmail, "someone@example.test") }
-	for i := range 3 {
-		got := serveDistributeRPMPrepared(t, 91, 9102, common.TokenSceneOffice, nil, withIselfEmail)
-		require.Equal(t, http.StatusOK, got.status)
-		if i < 2 {
-			assert.Contains(t, []int{1, 2}, got.channel)
-		} else {
-			assert.Contains(t, []int{3, 4}, got.channel)
-		}
-	}
 }
 
 // rpmRelayContext 是一个已通过个人 Key 鉴权、尚未选渠道的请求上下文，用来直接驱动换模型与发送边界。

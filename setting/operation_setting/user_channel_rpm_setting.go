@@ -38,7 +38,6 @@ const (
 	UserChannelRPMMaxModels         = 200
 	UserChannelRPMMaxModelNameRunes = 128
 	UserChannelRPMMaxNameRunes      = 64
-	UserChannelRPMMaxBusinessTokens = 200
 )
 
 // UserChannelRPMPolicyIDPattern 限制策略 ID：它是 Redis 计数桶的一部分，不能含冒号、花括号等分隔字符。
@@ -71,12 +70,9 @@ type UserChannelRPMSetting struct {
 	Enabled            bool                   `json:"enabled"`
 	RedisFailureAction string                 `json:"redis_failure_action"`
 	Policies           []UserChannelRPMPolicy `json:"policies"`
-	// BusinessTokenIDs 是挂在个人账户下、但按业务 Key 处理的 API 密钥（如 iSelf 共享密钥），
-	// 与业务 Key 一样完全不经过本功能。按服务端认证出的令牌 ID 判断，不看任何请求头。
-	BusinessTokenIDs []int  `json:"business_token_ids"`
-	Revision         int64  `json:"revision"`
-	UpdatedBy        string `json:"updated_by,omitempty"`
-	UpdatedAt        int64  `json:"updated_at,omitempty"`
+	Revision           int64                  `json:"revision"`
+	UpdatedBy          string                 `json:"updated_by,omitempty"`
+	UpdatedAt          int64                  `json:"updated_at,omitempty"`
 }
 
 // UserChannelRPMRuntimePolicy 是一条启用策略的编译结果，发布后不再修改。
@@ -107,7 +103,6 @@ type UserChannelRPMRuntime struct {
 	RedisFailureReject bool
 	Policies           []*UserChannelRPMRuntimePolicy
 	byModel            map[string]*UserChannelRPMRuntimePolicy
-	businessTokens     map[int]struct{}
 }
 
 var userChannelRPMRuntime atomic.Pointer[UserChannelRPMRuntime]
@@ -120,7 +115,7 @@ func init() {
 }
 
 func DefaultUserChannelRPMSetting() UserChannelRPMSetting {
-	return UserChannelRPMSetting{RedisFailureAction: UserChannelRPMRedisFailureSelfOnly, Policies: []UserChannelRPMPolicy{}, BusinessTokenIDs: []int{}}
+	return UserChannelRPMSetting{RedisFailureAction: UserChannelRPMRedisFailureSelfOnly, Policies: []UserChannelRPMPolicy{}}
 }
 
 // DefaultUserChannelRPMSettingJSON 是出厂配置：总开关关闭，没有策略。
@@ -138,7 +133,6 @@ func GetUserChannelRPMRuntime() *UserChannelRPMRuntime {
 func GetUserChannelRPMSetting() UserChannelRPMSetting {
 	current := userChannelRPMSetting.Load()
 	copied := *current
-	copied.BusinessTokenIDs = slices.Clone(current.BusinessTokenIDs)
 	copied.Policies = make([]UserChannelRPMPolicy, len(current.Policies))
 	for i, policy := range current.Policies {
 		policy.Models = slices.Clone(policy.Models)
@@ -188,14 +182,13 @@ func (s *UserChannelRPMSetting) Normalize() {
 	if s.Policies == nil {
 		s.Policies = []UserChannelRPMPolicy{}
 	}
-	s.BusinessTokenIDs = normalizeIDList(s.BusinessTokenIDs)
 	for i := range s.Policies {
 		policy := &s.Policies[i]
 		policy.ID = strings.TrimSpace(policy.ID)
 		policy.Name = strings.TrimSpace(policy.Name)
 		policy.Mode = strings.ToLower(strings.TrimSpace(policy.Mode))
-		policy.LimitedChannelIDs = normalizeIDList(policy.LimitedChannelIDs)
-		policy.FallbackChannelIDs = normalizeIDList(policy.FallbackChannelIDs)
+		policy.LimitedChannelIDs = normalizeChannelIDList(policy.LimitedChannelIDs)
+		policy.FallbackChannelIDs = normalizeChannelIDList(policy.FallbackChannelIDs)
 		models := make([]string, 0, len(policy.Models))
 		for _, name := range policy.Models {
 			name = strings.TrimSpace(name)
@@ -208,7 +201,7 @@ func (s *UserChannelRPMSetting) Normalize() {
 	}
 }
 
-func normalizeIDList(ids []int) []int {
+func normalizeChannelIDList(ids []int) []int {
 	out := slices.Clone(ids)
 	slices.Sort(out)
 	out = slices.Compact(out)
@@ -251,14 +244,6 @@ func (s *UserChannelRPMSetting) Validate() error {
 	}
 	if len(s.Policies) > UserChannelRPMMaxPolicies {
 		verr.add("policies", "too_many_policies", fmt.Sprintf("at most %d policies", UserChannelRPMMaxPolicies), map[string]any{"max": UserChannelRPMMaxPolicies})
-	}
-	if len(s.BusinessTokenIDs) > UserChannelRPMMaxBusinessTokens {
-		verr.add("business_token_ids", "too_many_business_tokens", fmt.Sprintf("at most %d keys", UserChannelRPMMaxBusinessTokens), map[string]any{"max": UserChannelRPMMaxBusinessTokens})
-	}
-	for _, id := range s.BusinessTokenIDs {
-		if id <= 0 {
-			verr.add("business_token_ids", "invalid_token_id", fmt.Sprintf("invalid key id %d", id), map[string]any{"id": id})
-		}
 	}
 	seenIDs := map[string]int{}
 	channelOwner := map[int]string{}
@@ -365,13 +350,9 @@ func (s *UserChannelRPMSetting) Compile() *UserChannelRPMRuntime {
 		Revision:           s.Revision,
 		RedisFailureReject: s.RedisFailureAction == UserChannelRPMRedisFailureReject,
 		byModel:            map[string]*UserChannelRPMRuntimePolicy{},
-		businessTokens:     map[int]struct{}{},
 	}
 	if !s.Enabled {
 		return runtime
-	}
-	for _, id := range s.BusinessTokenIDs {
-		runtime.businessTokens[id] = struct{}{}
 	}
 	for _, policy := range s.Policies {
 		if !policy.Enabled {
@@ -424,15 +405,6 @@ func (r *UserChannelRPMRuntime) PolicyForModel(modelName string, normalized stri
 		return r.byModel[normalized]
 	}
 	return nil
-}
-
-// IsBusinessToken 报告这把 API 密钥是否按业务 Key 处理（例如 iSelf 共享密钥）。
-func (r *UserChannelRPMRuntime) IsBusinessToken(tokenID int) bool {
-	if r == nil {
-		return false
-	}
-	_, ok := r.businessTokens[tokenID]
-	return ok
 }
 
 // HasEnforcedPolicy 报告是否有执行模式的策略在运行。

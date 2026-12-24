@@ -156,12 +156,6 @@ func TestUserChannelRPMSettingValidation(t *testing.T) {
 		{"enabled without fallback", func(s *operation_setting.UserChannelRPMSetting) { s.Policies[0].FallbackChannelIDs = nil }, "policies[0].fallback_channel_ids", "fallback_required"},
 		{"enabled without models", func(s *operation_setting.UserChannelRPMSetting) { s.Policies[0].Models = nil }, "policies[0].models", "models_required"},
 		{"invalid mode", func(s *operation_setting.UserChannelRPMSetting) { s.Policies[0].Mode = "shadow" }, "policies[0].mode", "invalid_mode"},
-		{"invalid business key id", func(s *operation_setting.UserChannelRPMSetting) { s.BusinessTokenIDs = []int{0} }, "business_token_ids", "invalid_token_id"},
-		{"too many business keys", func(s *operation_setting.UserChannelRPMSetting) {
-			for id := range operation_setting.UserChannelRPMMaxBusinessTokens + 1 {
-				s.BusinessTokenIDs = append(s.BusinessTokenIDs, id+1)
-			}
-		}, "business_token_ids", "too_many_business_tokens"},
 		{"swapped roles across enabled policies", func(s *operation_setting.UserChannelRPMSetting) {
 			second := s.Policies[0]
 			second.ID, second.Models, second.LimitedChannelIDs, second.FallbackChannelIDs = "other", []string{"claude-y"}, []int{3}, []int{9}
@@ -181,7 +175,6 @@ func TestUserChannelRPMSettingValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			setting := base()
-			setting.BusinessTokenIDs = []int{9, 7, 9}
 			if tc.mutate != nil {
 				tc.mutate(&setting)
 			}
@@ -190,7 +183,6 @@ func TestUserChannelRPMSettingValidation(t *testing.T) {
 			if tc.code == "" {
 				require.NoError(t, err)
 				assert.Equal(t, []int{1, 2}, setting.Policies[0].LimitedChannelIDs, "ids are deduplicated and sorted")
-				assert.Equal(t, []int{7, 9}, setting.BusinessTokenIDs)
 				return
 			}
 			var verr *operation_setting.UserChannelRPMValidationError
@@ -198,6 +190,10 @@ func TestUserChannelRPMSettingValidation(t *testing.T) {
 			assert.True(t, hasRPMFieldError(verr, tc.field, tc.code), "%+v", verr.Errors)
 		})
 	}
+
+	// 早先版本保存过的 business_token_ids 已经去掉，带着它的配置仍能读取。
+	_, err := operation_setting.ParseUserChannelRPMSetting(`{"enabled":true,"business_token_ids":[5],"policies":[]}`)
+	require.NoError(t, err)
 
 	// 非法类型、小数、溢出在解析时就被拒绝，不会落成 0 或截断值。
 	for _, raw := range []string{`{"policies":[{"user_rpm":"30"}]}`, `{"policies":[{"user_rpm":30.5}]}`, `{"policies":[{"user_rpm":1e20}]}`} {

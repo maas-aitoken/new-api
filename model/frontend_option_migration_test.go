@@ -300,7 +300,7 @@ func TestSaveUserChannelRPMOptionDatabaseMatrix(t *testing.T) {
 			prefix := fmt.Sprintf("rpm_opt_%d_", time.Now().UnixNano())
 			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: prefix}})
 			require.NoError(t, err)
-			require.NoError(t, db.AutoMigrate(&Option{}, &SystemTask{}, &Token{}))
+			require.NoError(t, db.AutoMigrate(&Option{}, &SystemTask{}))
 			versionSQL := "SELECT version()"
 			if dialect == "sqlite" {
 				versionSQL = "SELECT sqlite_version()"
@@ -314,7 +314,7 @@ func TestSaveUserChannelRPMOptionDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(databaseType)
 			initCol()
 			t.Cleanup(func() {
-				assert.NoError(t, db.Migrator().DropTable(&Option{}, &SystemTask{}, &Token{}))
+				assert.NoError(t, db.Migrator().DropTable(&Option{}, &SystemTask{}))
 				DB, common.OptionMap = previousDB, previousMap
 				common.SetMainDatabaseType(previousType)
 				initCol()
@@ -356,19 +356,6 @@ func TestSaveUserChannelRPMOptionDatabaseMatrix(t *testing.T) {
 			require.NoError(t, operation_setting.LoadUserChannelRPMSettingJSON(operation_setting.DefaultUserChannelRPMSettingJSON()))
 			require.NoError(t, ReloadUserChannelRPMOption())
 			assert.Equal(t, int64(2), operation_setting.GetUserChannelRPMSetting().Revision)
-
-			// 按业务 Key 处理的密钥 ID 保存前要确认存在：已禁用的算存在，已删除和不存在的不算。
-			kept := Token{UserId: 1, Key: prefix + "kept", Name: "kept", Status: common.TokenStatusDisabled}
-			removed := Token{UserId: 1, Key: prefix + "removed", Name: "removed", Status: common.TokenStatusEnabled}
-			require.NoError(t, db.Create(&kept).Error)
-			require.NoError(t, db.Create(&removed).Error)
-			require.NoError(t, db.Delete(&removed).Error)
-			found, err := ExistingTokenIDs([]int{kept.Id, removed.Id, kept.Id + removed.Id + 1000})
-			require.NoError(t, err)
-			assert.Equal(t, []int{kept.Id}, found)
-			found, err = ExistingTokenIDs(nil)
-			require.NoError(t, err)
-			assert.Empty(t, found)
 		})
 	}
 }

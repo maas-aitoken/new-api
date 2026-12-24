@@ -526,14 +526,12 @@ func userChannelRPMCommitted(c *gin.Context) map[string]int {
 
 // isPersonalKeyRequest 只认已认证的个人（office）API Key 请求：令牌 ID 和用户 ID 都必须有效，
 // 身份缺失的请求不会落进用户 0 的共享桶。管理测试、游乐场等没有个人 Key 的请求旁路。
-// 管理员列为按业务 Key 处理的密钥（BusinessTokenIDs）也旁路；不看请求自带的 iSelf 邮箱头，谁都能加。
 func isPersonalKeyRequest(c *gin.Context) bool {
-	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
-	if tokenID <= 0 || c.GetInt("id") <= 0 {
+	if common.GetContextKeyInt(c, constant.ContextKeyTokenId) <= 0 || c.GetInt("id") <= 0 {
 		return false
 	}
 	scene, ok := common.GetContextKeyType[common.TokenScene](c, constant.ContextKeyTokenScene)
-	return ok && scene == common.TokenSceneOffice && !operation_setting.GetUserChannelRPMRuntime().IsBusinessToken(tokenID)
+	return ok && scene == common.TokenSceneOffice
 }
 
 // userChannelRPMAuthorization 是授权范围 E 与策略集合的交集：按渠道自身的分组和模型列表

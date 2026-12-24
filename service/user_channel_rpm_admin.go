@@ -206,23 +206,9 @@ func GetUserChannelRPMAdminView(ctx context.Context) (UserChannelRPMAdminView, e
 	return view, nil
 }
 
-// validateUserChannelRPMChannels 检查配置引用的渠道和按业务 Key 处理的密钥都存在；停用的渠道允许提前配置。
+// validateUserChannelRPMChannels 检查配置引用的渠道都存在；停用的渠道允许提前配置。
 func validateUserChannelRPMChannels(setting operation_setting.UserChannelRPMSetting) *operation_setting.UserChannelRPMValidationError {
 	verr := &operation_setting.UserChannelRPMValidationError{}
-	if found, err := model.ExistingTokenIDs(setting.BusinessTokenIDs); err != nil {
-		verr.Errors = append(verr.Errors, operation_setting.UserChannelRPMFieldError{
-			Field: "business_token_ids", Code: "token_lookup_failed", Message: "failed to look up the keys",
-		})
-	} else {
-		for _, id := range setting.BusinessTokenIDs {
-			if !slices.Contains(found, id) {
-				verr.Errors = append(verr.Errors, operation_setting.UserChannelRPMFieldError{
-					Field: "business_token_ids", Code: "token_not_found",
-					Message: fmt.Sprintf("key %d does not exist", id), Params: map[string]any{"id": id},
-				})
-			}
-		}
-	}
 	for i, policy := range setting.Policies {
 		for _, field := range []struct {
 			name string
