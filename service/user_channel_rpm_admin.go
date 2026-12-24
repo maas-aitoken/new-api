@@ -468,20 +468,20 @@ var userChannelRPMNoticeBackoff = func(attempt int) time.Duration { return time.
 type userChannelRPMNotice struct {
 	scope   userChannelRPMScope
 	event   string // warning_with_fallback / warning_self_only / switch
-	usage   int64
+	model   string // 触发这次通知的请求所用的模型；策略名只给管理员看，不进通知
 	holdGen int64
 }
 
-func queueUserChannelRPMWarning(request *userChannelRPMRequest, usage int64) {
+func queueUserChannelRPMWarning(request *userChannelRPMRequest) {
 	event := "warning_self_only"
 	if request.allowFallback {
 		event = "warning_with_fallback"
 	}
-	queueUserChannelRPMNotice(userChannelRPMNotice{scope: request.scope, event: event, usage: usage})
+	queueUserChannelRPMNotice(userChannelRPMNotice{scope: request.scope, event: event, model: request.modelName})
 }
 
 func queueUserChannelRPMSwitchNotice(request *userChannelRPMRequest) {
-	queueUserChannelRPMNotice(userChannelRPMNotice{scope: request.scope, event: "switch", holdGen: request.holdGen})
+	queueUserChannelRPMNotice(userChannelRPMNotice{scope: request.scope, event: "switch", model: request.modelName, holdGen: request.holdGen})
 }
 
 func queueUserChannelRPMNotice(notice userChannelRPMNotice) {
@@ -589,13 +589,13 @@ func userChannelRPMNoticeMessage(notice userChannelRPMNotice) string {
 	policy := notice.scope.policy
 	switch notice.event {
 	case "warning_with_fallback":
-		return i18n.Translate("", i18n.MsgNotifyUserChannelRPMWarningFallback, map[string]any{"Policy": policy.Name, "Used": notice.usage, "Limit": policy.RPM})
+		return i18n.Translate("", i18n.MsgNotifyUserChannelRPMWarningFallback, map[string]any{"Model": notice.model, "Percent": policy.WarningPercent, "Limit": policy.RPM})
 	case "warning_self_only":
 		// 用户可以在自己的「API 密钥」里按模型选择第三方渠道，提示统一引导自行选择。
-		return i18n.Translate("", i18n.MsgNotifyUserChannelRPMWarningSelfOnly, map[string]any{"Policy": policy.Name, "Used": notice.usage, "Limit": policy.RPM})
+		return i18n.Translate("", i18n.MsgNotifyUserChannelRPMWarningSelfOnly, map[string]any{"Model": notice.model, "Percent": policy.WarningPercent, "Limit": policy.RPM})
 	default:
 		return i18n.Translate("", i18n.MsgNotifyUserChannelRPMSwitched, map[string]any{
-			"Policy": policy.Name, "Limit": policy.RPM, "Recovery": policy.RecoveryAt,
+			"Model": notice.model, "Limit": policy.RPM, "Recovery": policy.RecoveryAt,
 			"Hold": userChannelRPMDurationText(policy.HoldMs / 1000), "Stable": userChannelRPMDurationText(policy.StableMs / 1000),
 		})
 	}

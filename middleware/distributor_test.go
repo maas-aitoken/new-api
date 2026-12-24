@@ -2145,6 +2145,7 @@ type distributeRPMResult struct {
 	status  int
 	channel int
 	code    string
+	message string
 	retry   string
 	sent    bool
 }
@@ -2183,11 +2184,12 @@ func serveDistributeRPM(t *testing.T, userID, tokenID int, scene common.TokenSce
 	result.retry = recorder.Header().Get("Retry-After")
 	var body struct {
 		Error struct {
-			Code string `json:"code"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
 		} `json:"error"`
 	}
 	_ = common.UnmarshalJsonStr(recorder.Body.String(), &body)
-	result.code = body.Error.Code
+	result.code, result.message = body.Error.Code, body.Error.Message
 	return result
 }
 
@@ -2256,6 +2258,9 @@ func TestDistributeUserChannelRPMNativeScope(t *testing.T) {
 	got = serveDistributeRPM(t, 23, 2301, office, selfOnly)
 	assert.Equal(t, http.StatusTooManyRequests, got.status)
 	assert.Equal(t, string(service.ErrorCodeUserChannelRPMExceeded), got.code)
+	// 报错写请求的模型名；策略名是管理员起的内部名称，不出现在给用户的报错里。
+	assert.Contains(t, got.message, "claude-test")
+	assert.NotContains(t, got.message, "Claude 自建渠道")
 	got = serveDistributeRPM(t, 23, 2302, office, nil)
 	assert.Contains(t, []int{3, 4}, got.channel)
 
@@ -2474,6 +2479,8 @@ func TestDistributeUserChannelRPMSelfOutage(t *testing.T) {
 	got = serveDistributeRPM(t, 82, 8202, office, nil)
 	assert.Equal(t, http.StatusServiceUnavailable, got.status)
 	assert.Equal(t, string(service.ErrorCodeUserChannelRPMSelfUnavailable), got.code)
+	assert.Contains(t, got.message, "claude-test")
+	assert.NotContains(t, got.message, "<no value>")
 }
 
 // rpmRelayContext 是一个已通过个人 Key 鉴权、尚未选渠道的请求上下文，用来直接驱动换模型与发送边界。
