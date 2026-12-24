@@ -839,16 +839,15 @@ func (s *Service) buildRoutingCandidates(
 		return out, nil
 	}
 
-	metricsFn := func(names []string) map[string]autorouter.MetricSample {
-		out := make(map[string]autorouter.MetricSample, len(names))
+	// 成功率与 TTFT 取网关可用性表的 10 分钟窗口。
+	metricsFn := func(names []string) map[string]autorouter.CatalogModelMetrics {
+		out := make(map[string]autorouter.CatalogModelMetrics, len(names))
 		if snap == nil {
 			return out
 		}
 		for _, name := range names {
-			if cm, ok := snap.Models[name]; ok {
-				if cm.Metrics15m.Successes > 0 || cm.Metrics15m.Failures > 0 || cm.Metrics15m.TtftCount > 0 {
-					out[name] = cm.Metrics15m
-				}
+			if cm, ok := snap.Models[name]; ok && cm.Metrics10m != nil {
+				out[name] = *cm.Metrics10m
 			}
 		}
 		return out

@@ -176,8 +176,8 @@ func runPick(entries []pickEntry, weight float64) (Pick, bool, []string) {
 func TestPickModelsScoresSuccessAndSamples(t *testing.T) {
 	models := []string{"busy", "idle"}
 	scores := map[string]float64{"busy": 0.9, "idle": 0.9}
-	metrics := func([]string) map[string]MetricSample {
-		return map[string]MetricSample{"busy": {Failures: 100}, "idle": {Successes: 100}}
+	metrics := func([]string) map[string]CatalogModelMetrics {
+		return map[string]CatalogModelMetrics{"busy": {SuccessRate: 0, Samples: 100}, "idle": {SuccessRate: 100, Samples: 100}}
 	}
 	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Success: 0.2, Temperature: 0.1}
 	pick, ok := pickModels(models, scores, weights, func(string) bool { return true },
@@ -248,12 +248,12 @@ func TestPickModelsScoresTtftAgainstTheFastestModel(t *testing.T) {
 			if samples == 0 {
 				samples = ttftMinSamples
 			}
-			metrics := func([]string) map[string]MetricSample {
-				result := map[string]MetricSample{}
+			metrics := func([]string) map[string]CatalogModelMetrics {
+				result := map[string]CatalogModelMetrics{}
 				for _, model := range models {
-					sample := MetricSample{Successes: 10}
+					sample := CatalogModelMetrics{SuccessRate: 100, Samples: 10}
 					if ms, found := tt.ttft[model]; found {
-						sample.TtftSumMs, sample.TtftCount = ms*samples, samples
+						sample.AvgTtftMs, sample.TtftSamples = ms, samples
 					}
 					result[model] = sample
 				}
@@ -283,9 +283,9 @@ func TestPickModelsWaitsForEnoughSamples(t *testing.T) {
 	models := []string{"flaky", "steady"}
 	scores := map[string]float64{"flaky": 0.9, "steady": 0.89}
 	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Success: 0.2}
-	pickWith := func(flaky, steady MetricSample) Pick {
-		metrics := func([]string) map[string]MetricSample {
-			return map[string]MetricSample{"flaky": flaky, "steady": steady}
+	pickWith := func(flaky, steady CatalogModelMetrics) Pick {
+		metrics := func([]string) map[string]CatalogModelMetrics {
+			return map[string]CatalogModelMetrics{"flaky": flaky, "steady": steady}
 		}
 		pick, ok := pickModels(models, scores, weights, func(string) bool { return true },
 			func(string) (float64, bool) { return 1, true }, nil, metrics, nil)
@@ -302,24 +302,24 @@ func TestPickModelsWaitsForEnoughSamples(t *testing.T) {
 		return Candidate{}
 	}
 
-	pick := pickWith(MetricSample{Failures: 19}, MetricSample{})
+	pick := pickWith(CatalogModelMetrics{SuccessRate: 0, Samples: 19}, CatalogModelMetrics{})
 	assert.Equal(t, "flaky", pick.Chosen, "19 outcomes are too few to count")
 	assert.Equal(t, 1.0, byModel(pick, "flaky").Success)
 	assert.Zero(t, byModel(pick, "flaky").SuccessPenalty)
 	assert.Equal(t, int64(19), byModel(pick, "flaky").Samples)
 
-	pick = pickWith(MetricSample{Failures: 20}, MetricSample{})
+	pick = pickWith(CatalogModelMetrics{SuccessRate: 0, Samples: 20}, CatalogModelMetrics{})
 	assert.Equal(t, "steady", pick.Chosen, "20 failed outcomes count")
 	assert.InDelta(t, 4.0/24, byModel(pick, "flaky").Success, 1e-9)
 
-	slow := MetricSample{Successes: 9, TtftSumMs: 12000 * 9, TtftCount: 9}
-	fast := MetricSample{Successes: 9, TtftSumMs: 300 * 9, TtftCount: 9}
+	slow := CatalogModelMetrics{SuccessRate: 100, Samples: 9, AvgTtftMs: 12000, TtftSamples: 9}
+	fast := CatalogModelMetrics{SuccessRate: 100, Samples: 9, AvgTtftMs: 300, TtftSamples: 9}
 	pick = pickWith(slow, fast)
 	assert.Equal(t, "flaky", pick.Chosen, "9 TTFT samples are too few to compare")
 	assert.Zero(t, pick.TtftReferenceMs)
 
-	slow.TtftSumMs, slow.TtftCount = 12000*10, 10
-	fast.TtftSumMs, fast.TtftCount = 300*10, 10
+	slow.TtftSamples = 10
+	fast.TtftSamples = 10
 	pick = pickWith(slow, fast)
 	assert.Equal(t, "steady", pick.Chosen, "10 TTFT samples are compared")
 	assert.Equal(t, int64(300), pick.TtftReferenceMs)

@@ -117,8 +117,8 @@ type Candidates struct {
 	// 结果里没有的模型按 Price 比较；为 nil 时只比较 Price。这里算的成本只用于选择，不改变计费。
 	// preview 是这次问调度器预览的结果（问没问、为什么没拿到回答），记进 Pick；没配调度器时为 nil。
 	Costs func(models []string, effort string, ignoreClientReasoning bool) (costs map[string]Cost, preview *PreviewOutcome)
-	// Metrics returns shared sliding-window model traffic. Nil means no live signal.
-	Metrics func(models []string) map[string]MetricSample
+	// Metrics returns the gateway's recent per-model success rate and TTFT. Nil means no live signal.
+	Metrics func(models []string) map[string]CatalogModelMetrics
 }
 
 // Cost 是一个候选模型的比较成本。只要有这一项，Price 就以它为准。
@@ -164,22 +164,22 @@ type Candidate struct {
 	Score float64 `json:"score"`
 	Price float64 `json:"price"`
 	// CostMultiplier preserves the channel's price multiplier in the compared cost.
-	CostMultiplier  float64 `json:"cost_multiplier,omitempty"`
-	Cost            float64 `json:"cost,omitempty"`
-	ChannelID       int     `json:"channel_id,omitempty"`
-	Channels        int     `json:"channels,omitempty"`
-	CostSource      string  `json:"cost_source,omitempty"`
-	Preview         string  `json:"preview,omitempty"`
-	CostPenalty     float64 `json:"cost_penalty"`
-	SuccessPenalty  float64 `json:"success_penalty,omitempty"`
-	TtftMs          int64   `json:"ttft_ms,omitempty"`
-	TtftSamples     int64   `json:"ttft_samples,omitempty"`
-	TtftScore       float64 `json:"ttft_score,omitempty"`
-	TtftPenalty     float64 `json:"ttft_penalty,omitempty"`
-	Success         float64 `json:"success"`
-	Samples         int64   `json:"samples"`
-	Utility         float64 `json:"utility"`
-	Probability     float64 `json:"probability,omitempty"`
+	CostMultiplier float64 `json:"cost_multiplier,omitempty"`
+	Cost           float64 `json:"cost,omitempty"`
+	ChannelID      int     `json:"channel_id,omitempty"`
+	Channels       int     `json:"channels,omitempty"`
+	CostSource     string  `json:"cost_source,omitempty"`
+	Preview        string  `json:"preview,omitempty"`
+	CostPenalty    float64 `json:"cost_penalty"`
+	SuccessPenalty float64 `json:"success_penalty,omitempty"`
+	TtftMs         int64   `json:"ttft_ms,omitempty"`
+	TtftSamples    int64   `json:"ttft_samples,omitempty"`
+	TtftScore      float64 `json:"ttft_score,omitempty"`
+	TtftPenalty    float64 `json:"ttft_penalty,omitempty"`
+	Success        float64 `json:"success"`
+	Samples        int64   `json:"samples"`
+	Utility        float64 `json:"utility"`
+	Probability    float64 `json:"probability,omitempty"`
 }
 
 // compared 是这个候选参与比较的价格：估算过倍率时是平台成本，否则是用户价。
@@ -285,7 +285,7 @@ func scoreTtft(pick *Pick, weight float64) {
 // pickModels scores every servable, scored model and deterministically chooses
 // the highest utility. Live traffic never excludes a model: complete
 // unavailability remains the hard gate.
-func pickModels(models []string, scores map[string]float64, weights DimensionWeights, overridable func(string) bool, price func(string) (float64, bool), costs func([]string) (map[string]Cost, *PreviewOutcome), metrics func([]string) map[string]MetricSample, why func(string) string) (Pick, bool) {
+func pickModels(models []string, scores map[string]float64, weights DimensionWeights, overridable func(string) bool, price func(string) (float64, bool), costs func([]string) (map[string]Cost, *PreviewOutcome), metrics func([]string) map[string]CatalogModelMetrics, why func(string) string) (Pick, bool) {
 	var pick Pick
 	weights = weights.Normalized()
 	weights.Temperature = 0
@@ -349,7 +349,7 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 		}
 	}
 
-	samples := map[string]MetricSample{}
+	samples := map[string]CatalogModelMetrics{}
 	if metrics != nil {
 		samples = metrics(names)
 	}
@@ -362,17 +362,16 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 			continue
 		}
 		sample := samples[candidate.Model]
-		candidate.Samples = sample.Successes + sample.Failures
-		candidate.TtftSamples = sample.TtftCount
-		if sample.TtftCount > 0 {
-			candidate.TtftMs = sample.TtftSumMs / sample.TtftCount
-		}
+		candidate.Samples = sample.Samples
+		candidate.TtftSamples = sample.TtftSamples
+		candidate.TtftMs = sample.AvgTtftMs
 		// Below the threshold a few outcomes say little about the model, so it
 		// scores as fully successful. Past it, four prior successes still soften
 		// a short run of failures.
 		candidate.Success = 1
 		if candidate.Samples >= successMinSamples {
-			candidate.Success = (float64(sample.Successes) + 4) / (float64(candidate.Samples) + 4)
+			successes := min(max(sample.SuccessRate, 0), 100) / 100 * float64(candidate.Samples)
+			candidate.Success = (successes + 4) / (float64(candidate.Samples) + 4)
 		}
 		candidate.SuccessPenalty = pick.SuccessPenalty * (1 - candidate.Success)
 		candidate.Utility = pick.QualityScale*candidate.Score - candidate.CostPenalty - candidate.SuccessPenalty

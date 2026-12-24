@@ -349,7 +349,7 @@ func TestRouteCompactionFollowsSessionWithoutCallingJev(t *testing.T) {
 	assert.Equal(t, "last_turn", trace.Input.Previous.From)
 }
 
-func TestRouteUsesCatalogMetrics15mTtftPenalty(t *testing.T) {
+func TestRouteUsesCatalogMetrics10mTtftPenalty(t *testing.T) {
 	_, jevURL := newCatalogAndJev(t)
 	snapshot := autorouter.CatalogSnapshot{
 		Version:     "catalog-ttft-v1",
@@ -359,12 +359,14 @@ func TestRouteUsesCatalogMetrics15mTtftPenalty(t *testing.T) {
 			"coder-pro": {
 				Pricing:    autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
 				Channels:   []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
-				Metrics15m: autorouter.MetricSample{Successes: 10, TtftSumMs: 12000 * 10, TtftCount: 10},
+				Metrics10m: &autorouter.CatalogModelMetrics{SuccessRate: 100, Samples: 10, AvgTtftMs: 12000, TtftSamples: 10},
+				Metrics30m: &autorouter.CatalogModelMetrics{SuccessRate: 100, Samples: 30, AvgTtftMs: 300, TtftSamples: 30},
 			},
 			"coder-lite": {
 				Pricing:    autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
 				Channels:   []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1}},
-				Metrics15m: autorouter.MetricSample{Successes: 10, TtftSumMs: 300 * 10, TtftCount: 10},
+				Metrics10m: &autorouter.CatalogModelMetrics{SuccessRate: 100, Samples: 10, AvgTtftMs: 300, TtftSamples: 10},
+				Metrics30m: &autorouter.CatalogModelMetrics{SuccessRate: 100, Samples: 30, AvgTtftMs: 12000, TtftSamples: 30},
 			},
 		},
 	}
@@ -565,7 +567,7 @@ func TestRouteTraceFitsTheGatewayLogWithManyCandidates(t *testing.T) {
 		snap.Models[model] = autorouter.CatalogModel{
 			Pricing:    autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 0.3 + float64(i%17)/3, OutputPricePerM: 1 + float64(i%11)},
 			Channels:   []autorouter.CatalogChannel{{ChannelID: i + 1, Weight: 1, CostMultiplier: 0.1 + float64(i%7)/9, CapacityScore: 1}},
-			Metrics15m: autorouter.MetricSample{Successes: 30 + int64(i%13), Failures: int64(i % 3), TtftSumMs: int64(900+i*37) * 10, TtftCount: 10},
+			Metrics10m: &autorouter.CatalogModelMetrics{SuccessRate: 100 - float64(i%3)*2.5, Samples: 30 + int64(i%13), AvgTtftMs: int64(900 + i*37), TtftSamples: 10},
 		}
 		candidates = append(candidates, autorouter.CandidateRouteInfo{Model: model, AllowsClientReasoning: true, AllowedChannelIDs: []int{i + 1}})
 	}

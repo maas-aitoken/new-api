@@ -206,14 +206,15 @@ type CatalogPerfSummary struct {
 
 // CatalogModel 汇总一个基础模型的分词家族、定价、容量上限、渠道分布与运行时指标。
 type CatalogModel struct {
-	TokenizerFamily string              `json:"tokenizer_family"`
-	MaxInputTokens  *int64              `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens *int64              `json:"max_output_tokens,omitempty"`
-	DeclaredEfforts []string            `json:"declared_efforts,omitempty"`
-	Pricing         CatalogModelPricing `json:"pricing"`
-	Channels        []CatalogChannel    `json:"channels,omitempty"`
-	Perf1h          *CatalogPerfSummary `json:"perf_1h,omitempty"`
-	Metrics15m      MetricSample        `json:"metrics_15m"`
+	TokenizerFamily string               `json:"tokenizer_family"`
+	MaxInputTokens  *int64               `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int64               `json:"max_output_tokens,omitempty"`
+	DeclaredEfforts []string             `json:"declared_efforts,omitempty"`
+	Pricing         CatalogModelPricing  `json:"pricing"`
+	Channels        []CatalogChannel     `json:"channels,omitempty"`
+	Perf1h          *CatalogPerfSummary  `json:"perf_1h,omitempty"`
+	Metrics10m      *CatalogModelMetrics `json:"metrics_10m,omitempty"`
+	Metrics30m      *CatalogModelMetrics `json:"metrics_30m,omitempty"`
 }
 
 // Protocol 是入站请求的对话协议标识。
@@ -225,10 +226,12 @@ const (
 	ProtocolAnthropic Protocol = "anthropic"
 )
 
-// MetricSample 是模型近 15 分钟的成败与 TTFT 聚合快照。
-type MetricSample struct {
-	Successes int64 `json:"successes"`
-	Failures  int64 `json:"failures"`
-	TtftSumMs int64 `json:"ttft_sum_ms,omitempty"`
-	TtftCount int64 `json:"ttft_count,omitempty"`
+// CatalogModelMetrics 是模型在一个可用性窗口内的成功率与平均首 token 延迟，与网关数据看板的
+// 模型可用性表同源。SuccessRate 是百分比（0–100），Samples 是计入成功率的模型侧尝试数；
+// AvgTtftMs 是记到 TTFT 的尝试的平均值，TtftSamples 是这类尝试数。
+type CatalogModelMetrics struct {
+	SuccessRate float64 `json:"success_rate"`
+	Samples     int64   `json:"samples"`
+	AvgTtftMs   int64   `json:"avg_ttft_ms,omitempty"`
+	TtftSamples int64   `json:"ttft_samples,omitempty"`
 }
