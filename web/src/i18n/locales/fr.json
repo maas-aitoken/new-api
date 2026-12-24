@@ -4085,7 +4085,6 @@
     "Last 7 days": "7 derniers jours",
     "Last active {{time}} · Expires {{expires}}": "Dernière activité {{time}} · Expire le {{expires}}",
     "Last call {{time}}": "Dernier appel : {{time}}",
-    "24h P95: {{value}}": "P95 sur 24 h : {{value}}",
     "Last called": "Dernier appel",
     "Last check time": "Dernière vérification",
     "Last detected addable models": "Derniers modèles ajoutables détectés",

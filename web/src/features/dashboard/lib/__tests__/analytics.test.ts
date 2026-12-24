@@ -49,8 +49,6 @@ function availabilityRow(
     ttft_sum_ms: 0,
     ttft_count: 0,
     last_called_at: 1_752_000_000,
-    baseline_rpm: 0,
-    baseline_tpm: 0,
   }
 }
 

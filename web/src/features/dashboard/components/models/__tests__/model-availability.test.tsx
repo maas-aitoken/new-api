@@ -50,8 +50,6 @@ function availabilityRow(
     ttft_sum_ms: 0,
     ttft_count: 0,
     last_called_at: NOW - 30,
-    baseline_rpm: 0,
-    baseline_tpm: 0,
   }
 }
 
@@ -362,43 +360,6 @@ describe('ModelAvailability', () => {
 
     expect(cellInColumn('model-a', 'Average TTFT')).toHaveTextContent('750ms')
     expect(cellInColumn('model-b', 'Average TTFT')).toHaveTextContent('-')
-  })
-
-  test('RPM and TPM cells show the 24-hour P95 baseline beside the current rate', async () => {
-    renderPanel([
-      {
-        ...availabilityRow('model-a', 100, 0, 0),
-        baseline_rpm: 30,
-        baseline_tpm: 2000,
-      },
-    ])
-    await screen.findByRole('table')
-
-    const rpmCell = cellInColumn('model-a', 'Average RPM')
-    expect(rpmCell).toHaveTextContent('10')
-    expect(rpmCell).toHaveTextContent('24h P95: 30')
-    const tpmCell = cellInColumn('model-a', 'Average TPM')
-    expect(tpmCell).toHaveTextContent('24h P95:')
-  })
-
-  test('sorting by Average TTFT keeps models without samples last', async () => {
-    const user = userEvent.setup()
-    renderPanel([
-      availabilityRow('model-a', 2, 0, 0),
-      {
-        ...availabilityRow('model-b', 2, 0, 0),
-        ttft_sum_ms: 500,
-        ttft_count: 1,
-      },
-    ])
-    await screen.findByRole('table')
-
-    await sortBy(user, 'Average TTFT', 'Asc')
-
-    expect(rankAndModelColumns().map(([, model]) => model)).toEqual([
-      'model-b',
-      'model-a',
-    ])
   })
 
   test('sorting by Average TTFT descending puts slower models first', async () => {

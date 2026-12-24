@@ -4085,7 +4085,6 @@
     "Last 7 days": "過去 7 日",
     "Last active {{time}} · Expires {{expires}}": "最終利用 {{time}} · 有効期限 {{expires}}",
     "Last call {{time}}": "最終呼び出し：{{time}}",
-    "24h P95: {{value}}": "24 時間 P95：{{value}}",
     "Last called": "最終呼び出し",
     "Last check time": "最終チェック時刻",
     "Last detected addable models": "最後に検出された追加可能モデル",

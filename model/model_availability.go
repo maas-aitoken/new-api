@@ -11,17 +11,15 @@ import (
 )
 
 type ModelAvailability struct {
-	ModelName        string  `json:"model_name"`
-	SuccessCount     int64   `json:"success_count"`
-	StreamErrorCount int64   `json:"stream_error_count"`
-	FailedCount      int64   `json:"failed_count"`
-	ClientFaultCount int64   `json:"client_fault_count"`
-	TotalTokens      int64   `json:"total_tokens"`
-	TtftSumMs        int64   `json:"ttft_sum_ms"`
-	TtftCount        int64   `json:"ttft_count"`
-	LastCalledAt     int64   `json:"last_called_at"`
-	BaselineRPM      float64 `json:"baseline_rpm"`
-	BaselineTPM      float64 `json:"baseline_tpm"`
+	ModelName        string `json:"model_name"`
+	SuccessCount     int64  `json:"success_count"`
+	StreamErrorCount int64  `json:"stream_error_count"`
+	FailedCount      int64  `json:"failed_count"`
+	ClientFaultCount int64  `json:"client_fault_count"`
+	TotalTokens      int64  `json:"total_tokens"`
+	TtftSumMs        int64  `json:"ttft_sum_ms"`
+	TtftCount        int64  `json:"ttft_count"`
+	LastCalledAt     int64  `json:"last_called_at"`
 }
 
 type ModelAvailabilityWindow struct {
@@ -60,8 +58,6 @@ func GetRecentModelAvailability(minutes int, allowedModels map[string]struct{}) 
 		return ModelAvailabilityWindow{}, err
 	}
 
-	baselines := getModelUsageBaselines(now)
-
 	// Do not let caller filters mutate the shared cache.
 	cachedModels := window.Models
 	window.Models = make([]ModelAvailability, 0, len(cachedModels))
@@ -70,10 +66,6 @@ func GetRecentModelAvailability(minutes int, allowedModels map[string]struct{}) 
 			if _, allowed := allowedModels[item.ModelName]; !allowed {
 				continue
 			}
-		}
-		if baseline, ok := baselines[item.ModelName]; ok {
-			item.BaselineRPM = baseline.RPM
-			item.BaselineTPM = baseline.TPM
 		}
 		window.Models = append(window.Models, item)
 	}

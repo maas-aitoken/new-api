@@ -308,9 +308,6 @@ export interface ModelAvailabilityRow {
   ttft_sum_ms: number
   ttft_count: number
   last_called_at: number
-  // Past 24h per-minute P95 usage, 0 when the model has no baseline.
-  baseline_rpm: number
-  baseline_tpm: number
 }
 
 export type ModelAvailabilityCounts = Pick<

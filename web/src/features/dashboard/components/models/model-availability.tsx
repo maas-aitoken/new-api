@@ -365,20 +365,6 @@ function getAvailabilityColumnClassName(
   return 'py-1.5 font-mono'
 }
 
-function RateWithBaseline(props: { value: string; baseline: string | null }) {
-  const { t } = useTranslation()
-  return (
-    <div className='flex flex-col leading-tight'>
-      <span>{props.value}</span>
-      <span className='text-muted-foreground text-[11px]'>
-        {props.baseline === null
-          ? '-'
-          : t('24h P95: {{value}}', { value: props.baseline })}
-      </span>
-    </div>
-  )
-}
-
 function ModelAvailabilityTable(props: {
   rows: RankedModelAvailabilityRow[]
   locale: string | undefined
@@ -488,31 +474,13 @@ function ModelAvailabilityTable(props: {
         id: 'average-rpm',
         header: t('Average RPM'),
         enableSorting: false,
-        cell: ({ row }) => (
-          <RateWithBaseline
-            value={formatNumber(row.original.rpm, locale)}
-            baseline={
-              row.original.baseline_rpm > 0
-                ? formatNumber(row.original.baseline_rpm, locale)
-                : null
-            }
-          />
-        ),
+        cell: ({ row }) => formatNumber(row.original.rpm, locale),
       },
       {
         id: 'average-tpm',
         accessorKey: 'tpm',
         header: t('Average TPM'),
-        cell: ({ row }) => (
-          <RateWithBaseline
-            value={formatCompactNumber(row.original.tpm, locale)}
-            baseline={
-              row.original.baseline_tpm > 0
-                ? formatCompactNumber(row.original.baseline_tpm, locale)
-                : null
-            }
-          />
-        ),
+        cell: ({ row }) => formatCompactNumber(row.original.tpm, locale),
       },
       {
         id: 'share',

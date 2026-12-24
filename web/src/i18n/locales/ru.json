@@ -4085,7 +4085,6 @@
     "Last 7 days": "За 7 дней",
     "Last active {{time}} · Expires {{expires}}": "Последняя активность: {{time}} · Истекает: {{expires}}",
     "Last call {{time}}": "Последний вызов: {{time}}",
-    "24h P95: {{value}}": "P95 за 24 ч: {{value}}",
     "Last called": "Последний вызов",
     "Last check time": "Время последней проверки",
     "Last detected addable models": "Последние обнаруженные модели для добавления",

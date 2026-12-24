@@ -4166,7 +4166,6 @@
     "Last 7 days": "Last 7 days",
     "Last active {{time}} · Expires {{expires}}": "Last active {{time}} · Expires {{expires}}",
     "Last call {{time}}": "Last call {{time}}",
-    "24h P95: {{value}}": "24h P95: {{value}}",
     "Last called": "Last called",
     "Last check time": "Last check time",
     "Last detected addable models": "Last detected addable models",

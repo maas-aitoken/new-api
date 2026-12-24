@@ -4085,7 +4085,6 @@
     "Last 7 days": "7 ngày qua",
     "Last active {{time}} · Expires {{expires}}": "Hoạt động gần nhất {{time}} · Hết hạn {{expires}}",
     "Last call {{time}}": "Lần gọi cuối: {{time}}",
-    "24h P95: {{value}}": "P95 24 giờ: {{value}}",
     "Last called": "Lần gọi cuối",
     "Last check time": "Thời gian kiểm tra gần nhất",
     "Last detected addable models": "Mô hình có thể thêm được phát hiện gần nhất",
