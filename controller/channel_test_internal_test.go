@@ -620,3 +620,65 @@ func TestUpdateOptionRejectsInvalidChannelModelRecoveryThreshold(t *testing.T) {
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &payload))
 	assert.False(t, payload.Success)
 }
+
+func TestUpdateOptionRejectsInvalidChannelErrorAlertRules(t *testing.T) {
+	cases := []string{
+		`[{"name":"missing-condition","threshold":1}]`,
+		`[{`,
+	}
+	for _, value := range cases {
+		body, marshalErr := common.Marshal(map[string]string{
+			"key":   "monitor_setting.channel_error_alert_rules",
+			"value": value,
+		})
+		require.NoError(t, marshalErr)
+		response := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(response)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/option/", bytes.NewReader(body))
+
+		UpdateOption(ctx)
+
+		require.Equal(t, http.StatusOK, response.Code)
+		var payload struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &payload))
+		assert.False(t, payload.Success)
+		assert.NotEmpty(t, payload.Message)
+	}
+}
+
+func TestUpdateOptionNormalizesChannelErrorAlertRules(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	previousSetting := *operation_setting.GetMonitorSetting()
+	previousOptionMap := common.OptionMap
+	common.OptionMap = map[string]string{}
+	t.Cleanup(func() {
+		*operation_setting.GetMonitorSetting() = previousSetting
+		common.OptionMap = previousOptionMap
+	})
+	rawValue := `[{"name":" kiro-upstream ","status_codes":"503, 429","keywords":[" Timeout "],"threshold":3}]`
+	body, marshalErr := common.Marshal(map[string]string{
+		"key":   "monitor_setting.channel_error_alert_rules",
+		"value": rawValue,
+	})
+	require.NoError(t, marshalErr)
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/option/", bytes.NewReader(body))
+
+	UpdateOption(ctx)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	var payload struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &payload))
+	assert.True(t, payload.Success)
+
+	expected := `[{"name":"kiro-upstream","channel_ids":null,"status_codes":"429,503","keywords":["timeout"],"window_minutes":5,"threshold":3,"consecutive_threshold":0,"action":"alert","alert_cooldown_minutes":10}]`
+	assert.Equal(t, expected, operation_setting.GetMonitorSetting().ChannelErrorAlertRules)
+	assert.Equal(t, expected, common.OptionMap["monitor_setting.channel_error_alert_rules"])
+}

@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
 
+import { JsonCodeEditor } from '@/components/json-code-editor'
 import {
   Form,
   FormControl,
@@ -48,6 +49,11 @@ import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import { WeComBotFields } from '../components/wecom-bot-fields'
 import { safeNumberFieldProps } from '../utils/numeric-field'
+import {
+  formatChannelErrorAlertRuleError,
+  parseChannelErrorAlertRules,
+} from './channel-error-alert-rules'
+import { ChannelErrorAlertRuleChannelPicker } from './channel-error-alert-rule-channel-picker'
 import { ChannelModelEventLogs } from './channel-model-event-logs'
 
 const MAX_SUCCESS_THRESHOLD = 100
@@ -56,6 +62,32 @@ const MAX_INTERVAL_MINUTES = 10080
 const MAX_CONCURRENCY = 32
 const MAX_RETENTION_DAYS = 3650
 const MAX_EXCLUDED_CHANNEL_IDS = 1000
+
+const CHANNEL_ERROR_ALERT_RULES_EXAMPLE = JSON.stringify(
+  [
+    {
+      name: 'kiro-upstream-unavailable',
+      channel_ids: [],
+      status_codes: '429,503',
+      keywords: ['upstream'],
+      window_minutes: 5,
+      threshold: 10,
+      consecutive_threshold: 3,
+      action: 'alert',
+      alert_cooldown_minutes: 10,
+    },
+  ],
+  null,
+  2
+)
+
+function normalizeAlertRulesJson(value: string) {
+  const parsed = parseChannelErrorAlertRules(value)
+  if (parsed.ok) {
+    return parsed.normalized
+  }
+  return value.trim()
+}
 
 function parseExcludedChannelIds(value: string) {
   const tokens = value.replaceAll(/[，；;]/g, ',').split(',')
@@ -95,6 +127,9 @@ const createSchema = (
         channel_error_threshold: z.coerce.number().int().min(0),
         channel_error_consecutive_threshold: z.coerce.number().int().min(0),
         channel_error_status_codes: z.string(),
+        channel_error_alert_rules: z.string(),
+        channel_error_alert_rules_enabled: z.boolean(),
+        channel_error_alert_rules_allow_disable: z.boolean(),
         channel_model_recovery_enabled: z.boolean(),
         channel_model_recovery_success_threshold: z.coerce
           .number()
@@ -149,6 +184,16 @@ const createSchema = (
           }),
         })
       }
+      const parsedAlertRules = parseChannelErrorAlertRules(
+        values.monitor_setting.channel_error_alert_rules
+      )
+      if (!parsedAlertRules.ok) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['monitor_setting', 'channel_error_alert_rules'],
+          message: formatChannelErrorAlertRuleError(parsedAlertRules.error, t),
+        })
+      }
       if (!values.monitor_setting.channel_model_circuit_breaker_enabled) return
       const parsed = parseHttpStatusCodeRules(
         values.monitor_setting.channel_error_status_codes
@@ -189,6 +234,9 @@ export type ChannelModelCircuitBreakerDefaults = {
   'monitor_setting.channel_error_threshold': number
   'monitor_setting.channel_error_consecutive_threshold': number
   'monitor_setting.channel_error_status_codes': string
+  'monitor_setting.channel_error_alert_rules': string
+  'monitor_setting.channel_error_alert_rules_enabled': boolean
+  'monitor_setting.channel_error_alert_rules_allow_disable': boolean
   'monitor_setting.channel_model_recovery_enabled': boolean
   'monitor_setting.channel_model_recovery_success_threshold': number
   'monitor_setting.channel_model_recovery_delay_minutes': number
@@ -217,6 +265,12 @@ const buildDefaults = (
       defaults['monitor_setting.channel_error_consecutive_threshold'],
     channel_error_status_codes:
       defaults['monitor_setting.channel_error_status_codes'],
+    channel_error_alert_rules:
+      defaults['monitor_setting.channel_error_alert_rules'],
+    channel_error_alert_rules_enabled:
+      defaults['monitor_setting.channel_error_alert_rules_enabled'],
+    channel_error_alert_rules_allow_disable:
+      defaults['monitor_setting.channel_error_alert_rules_allow_disable'],
     channel_model_recovery_enabled:
       defaults['monitor_setting.channel_model_recovery_enabled'],
     channel_model_recovery_success_threshold:
@@ -259,6 +313,13 @@ const normalize = (values: CircuitBreakerFormValues) => ({
   'monitor_setting.channel_error_status_codes': parseHttpStatusCodeRules(
     values.monitor_setting.channel_error_status_codes
   ).normalized,
+  'monitor_setting.channel_error_alert_rules': normalizeAlertRulesJson(
+    values.monitor_setting.channel_error_alert_rules
+  ),
+  'monitor_setting.channel_error_alert_rules_enabled':
+    values.monitor_setting.channel_error_alert_rules_enabled,
+  'monitor_setting.channel_error_alert_rules_allow_disable':
+    values.monitor_setting.channel_error_alert_rules_allow_disable,
   'monitor_setting.channel_model_recovery_enabled':
     values.monitor_setting.channel_model_recovery_enabled,
   'monitor_setting.channel_model_recovery_success_threshold':
@@ -328,6 +389,16 @@ export function ChannelModelCircuitBreakerSection(
   const parsedStatusCodes = useMemo(
     () => parseHttpStatusCodeRules(statusCodes),
     [statusCodes]
+  )
+  const alertRulesJson = form.watch(
+    'monitor_setting.channel_error_alert_rules'
+  )
+  const alertRulesEnabled = form.watch(
+    'monitor_setting.channel_error_alert_rules_enabled'
+  )
+  const parsedAlertRules = useMemo(
+    () => parseChannelErrorAlertRules(alertRulesJson),
+    [alertRulesJson]
   )
 
   const onSubmit = async (values: CircuitBreakerFormValues) => {
@@ -540,6 +611,123 @@ export function ChannelModelCircuitBreakerSection(
                 )}
               />
             </div>
+          </div>
+
+          <Separator />
+
+          <div className='space-y-4'>
+            <div>
+              <h3 className='text-sm font-semibold'>
+                {t('Channel error alert rules')}
+              </h3>
+              <p className='text-muted-foreground mt-1 text-xs'>
+                {t(
+                  'Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.'
+                )}
+              </p>
+            </div>
+            <FormField
+              control={form.control}
+              name='monitor_setting.channel_error_alert_rules_enabled'
+              render={({ field }) => (
+                <SettingsSwitchItem>
+                  <SettingsSwitchContent>
+                    <FormLabel>{t('Enable channel error alert rules')}</FormLabel>
+                    <FormDescription>
+                      {t(
+                        'Turning this off disables all alert rules without deleting the rule JSON.'
+                      )}
+                    </FormDescription>
+                  </SettingsSwitchContent>
+                  <FormControl>
+                    <Switch
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  </FormControl>
+                </SettingsSwitchItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name='monitor_setting.channel_error_alert_rules_allow_disable'
+              render={({ field }) => (
+                <SettingsSwitchItem>
+                  <SettingsSwitchContent>
+                    <FormLabel>{t('Allow alert rules to disable channels')}</FormLabel>
+                    <FormDescription>
+                      {t(
+                        'When off, alert_and_disable rules only send alerts and never disable channels.'
+                      )}
+                    </FormDescription>
+                  </SettingsSwitchContent>
+                  <FormControl>
+                    <Switch
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                      disabled={!alertRulesEnabled}
+                    />
+                  </FormControl>
+                </SettingsSwitchItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name='monitor_setting.channel_error_alert_rules'
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('Alert rules JSON')}</FormLabel>
+                  <FormControl>
+                    <JsonCodeEditor
+                      value={field.value}
+                      onChange={field.onChange}
+                      onBlur={field.onBlur}
+                      name={field.name}
+                      disabled={!alertRulesEnabled}
+                      heightClassName='h-72 min-h-72 max-h-72'
+                      placeholder={t('Enter a JSON array of alert rules')}
+                    />
+                  </FormControl>
+                  <FormDescription>
+                    {t(
+                      'Leave empty to disable alert rules. Rules work even when the channel-model circuit breaker is off.'
+                    )}
+                    {parsedAlertRules.ok && alertRulesJson.trim() !== '' && (
+                      <span>
+                        {' '}
+                        {t('Valid rules: {{count}}', {
+                          count: parsedAlertRules.rules.length,
+                        })}
+                      </span>
+                    )}
+                  </FormDescription>
+                  <div className='space-y-2'>
+                    <p className='text-sm font-medium'>
+                      {t('Rule channels')}
+                    </p>
+                    <ChannelErrorAlertRuleChannelPicker
+                      value={field.value}
+                      onChange={field.onChange}
+                      disabled={!alertRulesEnabled}
+                    />
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'Pick a rule, then select the channels it monitors. Leave empty to monitor all channels.'
+                      )}
+                    </p>
+                  </div>
+                  <div className='space-y-1'>
+                    <p className='text-muted-foreground text-xs'>
+                      {t('Example:')}
+                    </p>
+                    <pre className='bg-muted/40 text-muted-foreground overflow-x-auto rounded-md p-2 font-mono text-xs'>
+                      {CHANNEL_ERROR_ALERT_RULES_EXAMPLE}
+                    </pre>
+                  </div>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
           </div>
 
           <Separator />

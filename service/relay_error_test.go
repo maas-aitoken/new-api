@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +61,126 @@ func TestShouldRetryRelayErrorHonorsChannelPinOnChannelError(t *testing.T) {
 			assert.Equal(t, test.wantRetry, ShouldRetryRelayError(c, err, 1))
 		})
 	}
+}
+
+func setupProcessChannelErrorAlertRuleTest(t *testing.T) *model.Channel {
+	t.Helper()
+	setupChannelErrorAlertRuleTest(t)
+	setupChannelModelWeComBotTest(t)
+	previousDB, previousType := model.DB, common.MainDatabaseType()
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	previousAutoDisable, previousErrorLog := common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled
+	previousNotifyLimit := constant.NotifyLimitCount
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = previousAutoDisable, previousErrorLog
+		constant.NotifyLimitCount = previousNotifyLimit
+	})
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.ChannelModelStatus{}, &model.ChannelModelEvent{}))
+	model.DB = database
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.MemoryCacheEnabled, common.RedisEnabled = false, false
+	common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = true, false
+	constant.NotifyLimitCount = 10
+	channel := &model.Channel{Name: "kiro-pool", Key: "fixture-key", Type: 1, Status: common.ChannelStatusEnabled, Group: "default", Models: "claude"}
+	require.NoError(t, channel.Insert())
+	return channel
+}
+
+func TestProcessChannelErrorAlertRuleAlertsWithoutDisablingChannelOrModel(t *testing.T) {
+	channel := setupProcessChannelErrorAlertRuleTest(t)
+	setting := operation_setting.GetMonitorSetting()
+	setting.ChannelModelCircuitBreakerEnabled = false
+	setting.ChannelErrorAlertRules = `[{"name":"region-claude","channel_ids":[` + fmt.Sprint(channel.Id) + `],"status_codes":"401","keywords":["unauthorized"],"threshold":1,"action":"alert"}]`
+	notifications := make(chan channelModelWeComBotPayload, 1)
+	channelModelWeComBotHTTPClient = func() *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			var payload channelModelWeComBotPayload
+			require.NoError(t, common.Unmarshal(body, &payload))
+			select {
+			case notifications <- payload:
+			default:
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":0,"errmsg":"ok"}`)),
+				Header:     make(http.Header),
+			}, nil
+		})}
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("original_model", "claude")
+	apiErr := types.NewErrorWithStatusCode(errors.New("upstream unauthorized"), types.ErrorCodeBadResponseStatusCode, http.StatusUnauthorized)
+
+	ProcessChannelError(c, types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, apiErr, nil)
+
+	select {
+	case payload := <-notifications:
+		assert.Contains(t, payload.Content, "[渠道告警]")
+		assert.Contains(t, payload.Content, "region-claude")
+	case <-time.After(2 * time.Second):
+		t.Fatal("alert notification was not delivered")
+	}
+	time.Sleep(100 * time.Millisecond)
+	loaded, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, loaded.Status)
+	var modelStatusCount int64
+	require.NoError(t, model.DB.Model(&model.ChannelModelStatus{}).Where("channel_id = ? AND model = ?", channel.Id, "claude").Count(&modelStatusCount).Error)
+	assert.Zero(t, modelStatusCount)
+}
+
+func TestProcessChannelErrorAlertAndDisableRuleDisablesWholeChannel(t *testing.T) {
+	channel := setupProcessChannelErrorAlertRuleTest(t)
+	operation_setting.GetMonitorSetting().ChannelErrorAlertRules = `[{"name":"pool-claude","channel_ids":[` + fmt.Sprint(channel.Id) + `],"status_codes":"401","threshold":1,"action":"alert_and_disable"}]`
+	notifications := make(chan channelModelWeComBotPayload, 1)
+	channelModelWeComBotHTTPClient = func() *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			var payload channelModelWeComBotPayload
+			require.NoError(t, common.Unmarshal(body, &payload))
+			select {
+			case notifications <- payload:
+			default:
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":0,"errmsg":"ok"}`)),
+				Header:     make(http.Header),
+			}, nil
+		})}
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("original_model", "claude")
+	apiErr := types.NewErrorWithStatusCode(errors.New("upstream unauthorized"), types.ErrorCodeBadResponseStatusCode, http.StatusUnauthorized)
+
+	ProcessChannelError(c, types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, apiErr, nil)
+
+	select {
+	case payload := <-notifications:
+		assert.Contains(t, payload.Content, "[渠道禁用]")
+		assert.Contains(t, payload.Content, "规则：pool-claude")
+	case <-time.After(2 * time.Second):
+		t.Fatal("channel error alert circuit-break notification was not delivered")
+	}
+	require.Eventually(t, func() bool {
+		loaded, err := model.GetChannelById(channel.Id, true)
+		return err == nil && loaded.Status == common.ChannelStatusAutoDisabled
+	}, 2*time.Second, 10*time.Millisecond)
+	var modelStatusCount int64
+	require.NoError(t, model.DB.Model(&model.ChannelModelStatus{}).Where("channel_id = ?", channel.Id).Count(&modelStatusCount).Error)
+	assert.Zero(t, modelStatusCount)
 }
 
 func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
@@ -482,6 +604,41 @@ func TestRequestPolicyEventsReachLogAdminInfo(t *testing.T) {
 	other := model.NewLogOther()
 	AppendRelayLogAdminInfo(untouched, nil, other)
 	assert.NotContains(t, other.Snapshot()["admin_info"], "request_policy", "requests without decisions do not carry an empty record")
+}
+
+func TestProcessChannelErrorIgnoresAlertRulesWhenSwitchIsOff(t *testing.T) {
+	channel := setupProcessChannelErrorAlertRuleTest(t)
+	setting := operation_setting.GetMonitorSetting()
+	setting.ChannelErrorAlertRulesEnabled = false
+	setting.ChannelModelCircuitBreakerEnabled = false
+	// A matching alert-only rule would normally suppress the whole-channel
+	// auto-disable; with the switch off the original 401 auto-disable applies.
+	setting.ChannelErrorAlertRules = `[{"name":"region-claude","channel_ids":[` + fmt.Sprint(channel.Id) + `],"status_codes":"401","threshold":1,"action":"alert"}]`
+	var sent atomic.Int32
+	channelModelWeComBotHTTPClient = func() *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			sent.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":0,"errmsg":"ok"}`)),
+				Header:     make(http.Header),
+			}, nil
+		})}
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("original_model", "claude")
+	apiErr := types.NewErrorWithStatusCode(errors.New("upstream unauthorized"), types.ErrorCodeBadResponseStatusCode, http.StatusUnauthorized)
+
+	ProcessChannelError(c, types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, apiErr, nil)
+
+	require.Eventually(t, func() bool {
+		loaded, err := model.GetChannelById(channel.Id, true)
+		return err == nil && loaded.Status == common.ChannelStatusAutoDisabled
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Zero(t, sent.Load())
+	channelErrorAlertRuleStates.Lock()
+	assert.Empty(t, channelErrorAlertRuleStates.values)
+	channelErrorAlertRuleStates.Unlock()
 }
 
 // Automatic disabling only reacts to failures that say something about the
