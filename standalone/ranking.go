@@ -32,9 +32,9 @@ type Ranking struct {
 
 // DefaultPreferenceWeights 是三档偏好在独立选路服务中的默认效用权重。
 var DefaultPreferenceWeights = autorouter.PreferenceWeights{
-	autorouter.PreferenceCapability: {Quality: 0.6, Cost: 0, Capacity: 0.2, Success: 0.2, Temperature: 0.12},
-	autorouter.PreferenceBalanced:   {Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Temperature: 0.12},
-	autorouter.PreferenceCost:       {Quality: 0.2, Cost: 0.4, Capacity: 0.2, Success: 0.2, Temperature: 0.12},
+	autorouter.PreferenceCapability: {Quality: 0.75, Cost: 0, Success: 0.25, Temperature: 0.12},
+	autorouter.PreferenceBalanced:   {Quality: 0.5, Cost: 0.25, Success: 0.25, Temperature: 0.12},
+	autorouter.PreferenceCost:       {Quality: 0.25, Cost: 0.5, Success: 0.25, Temperature: 0.12},
 }
 
 var shippedRanking Ranking

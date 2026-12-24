@@ -1,13 +1,13 @@
 # autorouterd
 
-遵循网关 `Protocol v2.2` 契约的独立无状态智能选路服务。服务不直连网关数据库或 Redis，通过后台轮询 `GET /api/autorouter/catalog` 同步模型单价、渠道倍率与容量/性能快照，并对外提供 `POST /v1/route` 实时选路。
+遵循网关 `Protocol v2.2` 契约的独立无状态智能选路服务。服务不直连网关数据库或 Redis，通过后台轮询 `GET /api/autorouter/catalog` 同步模型单价、渠道倍率与性能快照，并对外提供 `POST /v1/route` 实时选路。
 
 ## 目录结构
 
 ```text
 cmd/autorouterd/    服务启动入口（监听默认 :8310）
 standalone/         HTTP 服务、Catalog 同步、会话 Memo 与内嵌基准榜单 task_models.json
-autorouter/         V2.1 协议 DTO、JEV 分类客户端与四维确定性效用选择算法
+autorouter/         V2.1 协议 DTO、JEV 分类客户端与三维确定性效用选择算法
 modelrank/          离线公开榜单抓取与 task_models.json 生成工具（cmd/modelrank）
 jevexp/             JEV 分类离线回放评估工具
 ```

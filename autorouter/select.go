@@ -23,10 +23,9 @@ type PreferenceWeights map[string]DimensionWeights
 // DimensionWeights stores the preference strengths used to derive the
 // deterministic utility formula. Temperature is retained for compatibility.
 type DimensionWeights struct {
-	Quality  float64 `json:"quality"`
-	Cost     float64 `json:"cost"`
-	Capacity float64 `json:"capacity"`
-	Success  float64 `json:"success"`
+	Quality float64 `json:"quality"`
+	Cost    float64 `json:"cost"`
+	Success float64 `json:"success"`
 	// Latency is how much utility the slowest model in a band loses to the
 	// fastest one by measured TTFT. It is an absolute strength, not part of the
 	// normalized share: nil means DefaultLatencyWeight, 0 turns TTFT off.
@@ -36,14 +35,13 @@ type DimensionWeights struct {
 	Temperature float64 `json:"temperature"`
 }
 
-// Normalized scales the four configured strengths to sum to one. Temperature is
+// Normalized scales the three configured strengths to sum to one. Temperature is
 // independent. An all-zero policy is left for the settings' built-in fallback.
 func (w DimensionWeights) Normalized() DimensionWeights {
-	total := w.Quality + w.Cost + w.Capacity + w.Success
+	total := w.Quality + w.Cost + w.Success
 	if total > 0 && !math.IsInf(total, 0) && !math.IsNaN(total) {
 		w.Quality /= total
 		w.Cost /= total
-		w.Capacity /= total
 		w.Success /= total
 	}
 	return w
@@ -52,8 +50,8 @@ func (w DimensionWeights) Normalized() DimensionWeights {
 // 均衡偏好的质量与成本权重由任务难度决定：need 为 0 时与成本优先相同，0.5 时与原均衡相同，
 // 1 时与能力优先相同，三者的质量加成本合计都是 adaptiveQualityCostShare。
 const (
-	adaptiveQualityCostShare = 0.6
-	adaptiveMaxCost          = 0.4
+	adaptiveQualityCostShare = 0.75
+	adaptiveMaxCost          = 0.5
 	// NeutralNeed 是没有可用难度时的 need，对应原来的均衡权重。
 	NeutralNeed = 0.5
 )
@@ -76,15 +74,14 @@ func DifficultyNeed(decision *Decision) (need float64, ok bool) {
 	return min(max(need, 0), 1), true
 }
 
-// AdaptiveWeights 是均衡偏好在能力需求 need 下的权重：成本权重随 need 从 0.4 线性降到 0，
-// 质量权重补足其余份额；容量和成功率沿用平台配置。
+// AdaptiveWeights 是均衡偏好在能力需求 need 下的权重：成本权重随 need 从 0.5 线性降到 0，
+// 质量权重补足其余份额；成功率沿用平台配置。
 func AdaptiveWeights(need float64, base DimensionWeights) DimensionWeights {
 	need = min(max(need, 0), 1)
 	cost := adaptiveMaxCost * (1 - need)
 	return DimensionWeights{
 		Quality:     adaptiveQualityCostShare - cost,
 		Cost:        cost,
-		Capacity:    base.Capacity,
 		Success:     base.Success,
 		Latency:     base.Latency,
 		Temperature: base.Temperature,
@@ -143,10 +140,6 @@ type Cost struct {
 	// 给的渠道没法报价、超过一次能问的个数），这个模型按原生规则估算。整次没拿到回答时为空，
 	// 原因在 PreviewOutcome 里。
 	Preview string
-	// Capacity 是首次请求实际落点的剩余容量评分。
-	Capacity float64
-	// CapacityKnown 表示 Capacity 已按渠道能力配置计算。
-	CapacityKnown bool
 }
 
 // PreviewOutcome 是一次比价问调度器预览的结果，写进选路留痕：没用上预览时据此知道为什么。
@@ -165,7 +158,7 @@ const (
 	CostSourceExpected  = "expected"  // 按原生选渠道规则的命中概率取期望
 )
 
-// Candidate is a servable model and its four normalized routing dimensions.
+// Candidate is a servable model and its normalized routing dimensions.
 type Candidate struct {
 	Model string  `json:"model"`
 	Score float64 `json:"score"`
@@ -178,13 +171,11 @@ type Candidate struct {
 	CostSource      string  `json:"cost_source,omitempty"`
 	Preview         string  `json:"preview,omitempty"`
 	CostPenalty     float64 `json:"cost_penalty"`
-	CapacityPenalty float64 `json:"capacity_penalty,omitempty"`
 	SuccessPenalty  float64 `json:"success_penalty,omitempty"`
 	TtftMs          int64   `json:"ttft_ms,omitempty"`
 	TtftSamples     int64   `json:"ttft_samples,omitempty"`
 	TtftScore       float64 `json:"ttft_score,omitempty"`
 	TtftPenalty     float64 `json:"ttft_penalty,omitempty"`
-	Capacity        float64 `json:"capacity"`
 	Success         float64 `json:"success"`
 	Samples         int64   `json:"samples"`
 	Utility         float64 `json:"utility"`
@@ -206,7 +197,6 @@ type Pick struct {
 	Dimensions      DimensionWeights `json:"dimensions"`
 	QualityScale    float64          `json:"quality_scale"`
 	CostScale       float64          `json:"cost_scale"`
-	CapacityPenalty float64          `json:"capacity_penalty"`
 	SuccessPenalty  float64          `json:"success_penalty"`
 	TtftPenalty     float64          `json:"ttft_penalty"`
 	TtftReferenceMs int64            `json:"ttft_reference_ms,omitempty"`
@@ -232,13 +222,12 @@ func (p *Pick) skip(model string, score float64, reason string) {
 }
 
 const (
-	defaultCostScale       = 8.5
-	capabilityCostScale    = 40
-	costFirstCostScale     = 0.5
-	costLogPenaltyWeight   = 0.02
-	defaultCapacityPenalty = 0.04 * math.Ln2 / 0.25
-	defaultSuccessPenalty  = 0.04 * math.Ln2 / 0.10
-	defaultRuntimeWeight   = 0.2
+	defaultCostScale      = 8.5
+	capabilityCostScale   = 40
+	costFirstCostScale    = 0.5
+	costLogPenaltyWeight  = 0.02
+	defaultSuccessPenalty = 0.04 * math.Ln2 / 0.10
+	defaultRuntimeWeight  = 0.25
 	// A model's measured TTFT and success rate enter its utility only once the
 	// metrics window holds this many samples of each.
 	ttftMinSamples    = 10
@@ -249,12 +238,12 @@ const (
 // logarithmic interpolation keeps the tolerance between the built-in anchors
 // of 40, 8.5, and 0.5 dollars per million tokens.
 func costScale(costWeight float64) float64 {
-	costWeight = min(max(costWeight, 0), 0.4)
-	if costWeight <= 0.2 {
-		fraction := costWeight / 0.2
+	costWeight = min(max(costWeight, 0), 0.5)
+	if costWeight <= 0.25 {
+		fraction := costWeight / 0.25
 		return math.Exp(math.Log(capabilityCostScale) + fraction*(math.Log(defaultCostScale)-math.Log(capabilityCostScale)))
 	}
-	fraction := (costWeight - 0.2) / 0.2
+	fraction := (costWeight - 0.25) / 0.25
 	return math.Exp(math.Log(defaultCostScale) + fraction*(math.Log(costFirstCostScale)-math.Log(defaultCostScale)))
 }
 
@@ -301,11 +290,10 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 	weights = weights.Normalized()
 	weights.Temperature = 0
 	pick.Dimensions = weights
-	// The built-in policies reserve 0.4 for runtime signals. Calibrate custom
+	// The built-in policies reserve 0.25 for runtime signals. Calibrate custom
 	// quality strengths against the built-in quality share at this cost strength.
-	pick.QualityScale = weights.Quality / (0.6 - min(weights.Cost, 0.4))
+	pick.QualityScale = weights.Quality / (0.75 - min(weights.Cost, 0.5))
 	pick.CostScale = costScale(weights.Cost)
-	pick.CapacityPenalty = defaultCapacityPenalty * weights.Capacity / defaultRuntimeWeight
 	pick.SuccessPenalty = defaultSuccessPenalty * weights.Success / defaultRuntimeWeight
 	pick.TtftPenalty = max(weights.LatencyWeight(), 0)
 	names := make([]string, 0, len(models))
@@ -373,17 +361,11 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 			pick.skip(candidate.Model, candidate.Score, ReasonInvalidCost)
 			continue
 		}
-		candidate.Capacity = 1
 		sample := samples[candidate.Model]
 		candidate.Samples = sample.Successes + sample.Failures
 		candidate.TtftSamples = sample.TtftCount
 		if sample.TtftCount > 0 {
 			candidate.TtftMs = sample.TtftSumMs / sample.TtftCount
-		}
-		if cost, found := estimated[candidate.Model]; found && cost.CapacityKnown {
-			if !math.IsNaN(cost.Capacity) && !math.IsInf(cost.Capacity, 0) {
-				candidate.Capacity = min(max(cost.Capacity, 0), 1)
-			}
 		}
 		// Below the threshold a few outcomes say little about the model, so it
 		// scores as fully successful. Past it, four prior successes still soften
@@ -392,9 +374,8 @@ func pickModels(models []string, scores map[string]float64, weights DimensionWei
 		if candidate.Samples >= successMinSamples {
 			candidate.Success = (float64(sample.Successes) + 4) / (float64(candidate.Samples) + 4)
 		}
-		candidate.CapacityPenalty = pick.CapacityPenalty * (1 - candidate.Capacity)
 		candidate.SuccessPenalty = pick.SuccessPenalty * (1 - candidate.Success)
-		candidate.Utility = pick.QualityScale*candidate.Score - candidate.CostPenalty - candidate.CapacityPenalty - candidate.SuccessPenalty
+		candidate.Utility = pick.QualityScale*candidate.Score - candidate.CostPenalty - candidate.SuccessPenalty
 		scored = append(scored, candidate)
 	}
 	pick.Band = scored

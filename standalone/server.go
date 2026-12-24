@@ -827,15 +827,13 @@ func (s *Service) buildRoutingCandidates(
 				continue
 			}
 			cm := snap.Models[name]
-			mult, capScore, capKnown, chCount := estimateChannelCostAndCapacity(cand, cm.Channels)
+			mult, chCount := estimateChannelCost(cand, cm.Channels)
 			out[name] = autorouter.Cost{
-				Price:         basePrice,
-				Multiplier:    mult,
-				ChannelID:     cand.PreselectedChannelID,
-				Channels:      chCount,
-				Source:        cand.ChannelSource,
-				Capacity:      capScore,
-				CapacityKnown: capKnown,
+				Price:      basePrice,
+				Multiplier: mult,
+				ChannelID:  cand.PreselectedChannelID,
+				Channels:   chCount,
+				Source:     cand.ChannelSource,
 			}
 		}
 		return out, nil
@@ -874,9 +872,9 @@ func (s *Service) buildRoutingCandidates(
 	}
 }
 
-func estimateChannelCostAndCapacity(cand autorouter.CandidateRouteInfo, catalogChannels []autorouter.CatalogChannel) (mult float64, capScore float64, capKnown bool, count int) {
+func estimateChannelCost(cand autorouter.CandidateRouteInfo, catalogChannels []autorouter.CatalogChannel) (mult float64, count int) {
 	if len(catalogChannels) == 0 {
-		return 1, 1, false, max(len(cand.AllowedChannelIDs), 1)
+		return 1, max(len(cand.AllowedChannelIDs), 1)
 	}
 	if cand.PreselectedChannelID > 0 {
 		for _, ch := range catalogChannels {
@@ -885,7 +883,7 @@ func estimateChannelCostAndCapacity(cand autorouter.CandidateRouteInfo, catalogC
 				if m <= 0 {
 					m = 1
 				}
-				return m, ch.CapacityScore, ch.CapacityKnown, 1
+				return m, 1
 			}
 		}
 	}
@@ -902,7 +900,7 @@ func estimateChannelCostAndCapacity(cand autorouter.CandidateRouteInfo, catalogC
 		}
 	}
 	if len(matched) == 0 {
-		return 1, 1, false, 0
+		return 1, 0
 	}
 
 	var topTier []autorouter.CatalogChannel
@@ -916,11 +914,9 @@ func estimateChannelCostAndCapacity(cand autorouter.CandidateRouteInfo, catalogC
 		}
 	}
 	if totalWeight <= 0 {
-		return 1, 1, false, len(topTier)
+		return 1, len(topTier)
 	}
 	weightedMult := 0.0
-	weightedCap := 0.0
-	anyCapKnown := false
 	for _, ch := range topTier {
 		share := float64(ch.Weight) / float64(totalWeight)
 		m := ch.CostMultiplier
@@ -928,14 +924,8 @@ func estimateChannelCostAndCapacity(cand autorouter.CandidateRouteInfo, catalogC
 			m = 1
 		}
 		weightedMult += share * m
-		if ch.CapacityKnown {
-			anyCapKnown = true
-			weightedCap += share * ch.CapacityScore
-		} else {
-			weightedCap += share * 1.0
-		}
 	}
-	return weightedMult, weightedCap, anyCapKnown, len(topTier)
+	return weightedMult, len(topTier)
 }
 
 func decisionCacheKey(tokenID int, current, previous string) string {

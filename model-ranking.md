@@ -135,14 +135,14 @@ LiveBench、LMArena、Artificial Analysis 的模型名统一走同一套匹配�
 
 ### 7.1 列表
 
-`task_models` 以画像名为键，共 14 个列表（12 个二级类 + `code`、`data` 两个一级类）。每个列表包含所有满足覆盖要求的模型，按分数降序；同分时价格低的在前，再相同按 id。列表不截断。运行时在当前可用的模型里按第 7.3 节比较质量、成本、容量和成功率，比不出结果时取第一个可用的模型。
+`task_models` 以画像名为键，共 14 个列表（12 个二级类 + `code`、`data` 两个一级类）。每个列表包含所有满足覆盖要求的模型，按分数降序；同分时价格低的在前，再相同按 id。列表不截断。运行时在当前可用的模型里按第 7.3 节比较质量、成本和成功率，比不出结果时取第一个可用的模型。
 
 `default_models` 按 `general` 一级画像生成，同时充当 `general` 的一级列表：
 
 1. 先放分数 ≥ 最高分 0.9 倍、且在分数/价格帕累托前沿上的模型，按价格升序；
 2. 再放其余有 `general` 分数的模型，按分数降序。
 
-运行时 `default_models` 也用 `general` 画像的榜单分，按第 7.3 节比较质量、成本、容量和成功率；上面的顺序只在比较选不出结果时才起作用。
+运行时 `default_models` 也用 `general` 画像的榜单分，按第 7.3 节比较质量、成本和成功率；上面的顺序只在比较选不出结果时才起作用。
 
 ### 7.2 选择顺序
 
@@ -154,7 +154,7 @@ jev 返回各二级类的概率，并选出概率最高的一个，记为 `leaf`
 | `leaf` 是 `unknown` | 沿用上一次路由；没有上一次时用 `default_models` |
 | 没有合法判断 | 同 `unknown` |
 
-确定画像后按 `task_models[leaf] → task_models[parent] → default_models` 依次取模型。`general` 没有一级列表，这一步即 `default_models`。每一级 `task_models` 列表先按第 7.3 节比较质量、成本、容量和成功率；列表里没有带榜单分且可比价的可用模型时，取该列表第一个可用的模型；仍然没有才进入下一级。`default_models` 用 `general` 画像的榜单分，同样按第 7.3 节比较；比不出结果时取列表里第一个可用的模型。
+确定画像后按 `task_models[leaf] → task_models[parent] → default_models` 依次取模型。`general` 没有一级列表，这一步即 `default_models`。每一级 `task_models` 列表先按第 7.3 节比较质量、成本和成功率；列表里没有带榜单分且可比价的可用模型时，取该列表第一个可用的模型；仍然没有才进入下一级。`default_models` 用 `general` 画像的榜单分，同样按第 7.3 节比较；比不出结果时取列表里第一个可用的模型。
 
 jev 的回答分三种：
 
@@ -180,13 +180,13 @@ jev 的回答分三种：
 
 每一级 `task_models` 列表和 `default_models` 都对所有可服务、有榜单分且可按 token 计价的模型做一次整体比较。auto 只评估模型状态，不维护渠道级质量或成功率榜单；渠道能力与调度预览负责硬可用性过滤，渠道费用倍率进入比较成本。
 
-**偏好**：三档偏好共用一套效用公式。质量强度决定榜单分的尺度，成本强度映射为固定的成本容忍度，容量和成功率强度决定运行状态惩罚。温度字段保留用于兼容旧设置和旧日志，不参与新选路。
+**偏好**：三档偏好共用一套效用公式。质量强度决定榜单分的尺度，成本强度映射为固定的成本容忍度，成功率强度决定运行状态惩罚。温度字段保留用于兼容旧设置和旧日志，不参与新选路。
 
-| 偏好 | 质量强度 | 成本强度 | 成本容忍度 B（美元/百万 token） | 容量强度 | 成功率强度 |
-| --- | --- | --- | --- | --- | --- |
-| `capability` 能力优先 | 0.6 | 0 | 40 | 0.2 | 0.2 |
-| `balanced` 均衡 | 0.4 | 0.2 | 8.5 | 0.2 | 0.2 |
-| `cost` 成本优先 | 0.2 | 0.4 | 0.5 | 0.2 | 0.2 |
+| 偏好 | 质量强度 | 成本强度 | 成本容忍度 B（美元/百万 token） | 成功率强度 |
+| --- | --- | --- | --- | --- |
+| `capability` 能力优先 | 0.75 | 0 | 40 | 0.25 |
+| `balanced` 均衡 | 0.5 | 0.25 | 8.5 | 0.25 |
+| `cost` 成本优先 | 0.25 | 0.5 | 0.5 | 0.25 |
 
 令牌没设偏好（或值不认识）时用平台的 `default_preference`，出厂是 `balanced`；它也不认识时用 `balanced`。这个偏好只决定 auto 选哪个模型，和 Scheduler 的路由倾向互不相干。比价时会看候选会落到哪个渠道，Scheduler 只负责给比较成本提供渠道费用倍率。
 
@@ -201,24 +201,19 @@ jev 的回答分三种：
 **步骤**：
 
 1. 先按当前请求的能力、白名单、分组和价格过滤候选，再估算首次尝试的比较成本。Scheduler 预览明确没有渠道的模型直接排除。不按质量分差预先截断候选。
-2. 对每个候选计算统一效用分。质量、成本、容量和成功率始终在同一公式中发挥作用。
+2. 对每个候选计算统一效用分。质量、成本和成功率始终在同一公式中发挥作用。
 3. 按效用分降序排列，选第一名。效用相同先选比较成本较低者，再按模型名字稳定排序。没有随机抽样，候选数量不会稀释高分模型的选择机会。
 
-设 `Q` 为榜单分，`C` 为比较成本，`A` 为剩余容量，`S` 为平滑成功率，`B` 为当前偏好的成本容忍度：
+设 `Q` 为榜单分，`C` 为比较成本，`S` 为平滑成功率，`B` 为当前偏好的成本容忍度：
 
 ```text
-QualityScale = normalized_quality_strength / (0.6 - min(normalized_cost_strength, 0.4))
+QualityScale = normalized_quality_strength / (0.75 - min(normalized_cost_strength, 0.5))
 CostPenalty = (C / B)^2 + 0.02 × log2(1 + C)
-CapacityPenalty = (0.04 × ln(2) / 0.25) × normalized_capacity_strength / 0.2 × (1 - A)
-SuccessPenalty = (0.04 × ln(2) / 0.10) × normalized_success_strength / 0.2 × (1 - S)
-Utility = QualityScale × Q - CostPenalty - CapacityPenalty - SuccessPenalty
+SuccessPenalty = (0.04 × ln(2) / 0.10) × normalized_success_strength / 0.25 × (1 - S)
+Utility = QualityScale × Q - CostPenalty - SuccessPenalty
 ```
 
-`B` 由成本强度在三个内置锚点之间按对数插值，归一化成本强度达到 0.4 时取下限 0.5。比较成本为负，或成本惩罚无法表示为有限数时，该模型不参与评分比较。同等质量和运行状态下成本越低，效用越高。质量接近时，较贵模型需要足够的质量增益来覆盖额外成本。加入更便宜的模型时，其他模型的成本惩罚保持原值。
-
-**容量**：直接读取模型-渠道能力设置的 RPM、TPM、并发上限和当前用量。渠道选择沿用首次尝试的实际规则：调度器预览确定渠道时只计算该渠道，否则按会话亲和或渠道权重计算首次命中概率；已禁用、被能力门控排除的渠道不参与。相同容量池只计算一次；非资源池渠道只有至少设置一项上限时才参与。
-
-对每个候选模型，按渠道命中概率 `p` 聚合有效上限 `L` 和当前用量 `U`。对存在上限的维度计算 `R = clamp((L - U) / L, 0, 1)`，`Capacity` 取 RPM、TPM、并发三个 `R` 的最小值。没有任何有效上限时容量为 1；资源池耗尽时容量为 0。当前用量沿用模型-渠道能力页的 60 秒 RPM/TPM 窗口和在途并发口径。
+`B` 由成本强度在三个内置锚点之间按对数插值，归一化成本强度达到 0.5 时取下限 0.5。比较成本为负，或成本惩罚无法表示为有限数时，该模型不参与评分比较。同等质量和运行状态下成本越低，效用越高。质量接近时，较贵模型需要足够的质量增益来覆盖额外成本。加入更便宜的模型时，其他模型的成本惩罚保持原值。
 
 **成功率**：使用最近 15 分钟的模型级真实结果。样本不足 20 次时不参与评分，达到后加 4 次先验成功：
 
@@ -246,7 +241,7 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 
 **费用倍率**：在模型管理 → 能力设置的渠道卡上配，按用户请求的模型名（映射之前）存，和计费同侧：同一渠道里映射到同一上游的两个别名各配各的倍率。RPM/TPM/并发额度则按映射后发给上游的名字存，几个别名共用。没配倍率按 1。费用倍率不参与计费，只乘 `cost_actual` 和这里的比较成本；统一调高候选的倍率会增大绝对成本惩罚，也可能改变模型排序。
 
-**价格**：`price` 是用户侧混合报价，只进入 `cost = price × 渠道费用倍率` 和统一效用公式的 `CostPenalty`。费用倍率不改变真实计费；容量和成功率通过各自的惩罚项参与效用。
+**价格**：`price` 是用户侧混合报价，只进入 `cost = price × 渠道费用倍率` 和统一效用公式的 `CostPenalty`。费用倍率不改变真实计费；成功率通过惩罚项参与效用。
 
 **不做比较的情况**：
 
@@ -258,27 +253,27 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 
 ### 7.4 示例
 
-下面的数字只用来演示统一效用公式，不对应某份榜单快照。设均衡档质量强度为 0.4、成本强度为 0.2、容量和成功率强度均为 0.2，因此质量尺度为 1，成本容忍度 B 为 8.5。
+下面的数字只用来演示统一效用公式，不对应某份榜单快照。设均衡档质量强度为 0.5、成本强度为 0.25、成功率强度为 0.25，因此质量尺度为 1，成本容忍度 B 为 8.5。
 
 **例 1：同一组候选的 Utility**
 
-三个候选都可服务、可计价、有榜单分；比较成本已经乘过渠道费用倍率。容量和成功率使用现有定义。
+三个候选都可服务、可计价、有榜单分；比较成本已经乘过渠道费用倍率。成功率使用现有定义。
 
-| 模型 | Quality | 成本 | Capacity | Success |
-| --- | --- | --- | --- | --- |
-| strong | 0.98 | 10.00 | 0.70 | 100/104 |
-| cheap | 0.91 | 1.00 | 0.50 | 8/12 |
-| idle | 0.94 | 3.16 | 0.80 | 1 |
+| 模型 | Quality | 成本 | Success（成功/样本） |
+| --- | --- | --- | --- |
+| strong | 0.98 | 10.00 | 96/100 |
+| cheap | 0.91 | 1.00 | 12/24 |
+| idle | 0.94 | 3.16 | 0（不足 20 次） |
 
-`strong` 的成本惩罚为 `1.4533`，容量惩罚为 `0.0333`，成功率惩罚为 `0.0107`，最终效用为 `-0.5172`。按完整精度计算，三个模型的效用降序为 `idle`（0.7385）、`cheap`（0.7283）、`strong`（-0.5172），选择 `idle`。
+`strong` 的成本惩罚为 `1.4533`，成功率惩罚为 `0.0107`，最终效用为 `-0.4839`；`cheap` 的成功率为 `(12 + 4) / (24 + 4) = 0.5714`，成功率惩罚为 `0.1188`，最终效用为 `0.7573`；`idle` 样本不足 20 次，成功率按 1 计，最终效用为 `0.7607`。按完整精度计算，三个模型的效用降序为 `idle`、`cheap`、`strong`，选择 `idle`。
 
 **例 2：偏好改变成本容忍度**
 
-同样三个候选，能力优先的 B 为 40，均衡的 B 为 8.5，成本优先的 B 为 0.5。成本容忍度越低，价格惩罚越大，但质量、容量和成功率仍在同一个公式里计算。能力优先不会无条件选最高质量模型，质量差不足以覆盖价差时仍会选中等模型。
+同样三个候选，能力优先的 B 为 40，均衡的 B 为 8.5，成本优先的 B 为 0.5。成本容忍度越低，价格惩罚越大，但质量和成功率仍在同一个公式里计算。能力优先不会无条件选最高质量模型，质量差不足以覆盖价差时仍会选中等模型。
 
-**例 3：近期流量分散请求**
+**例 3：近期成功率改变选择**
 
-窗口内 `busy` 的 Capacity 为 0.1，`idle` 的 Capacity 为 0.9。两者其它输入相同，`idle` 少承担 `0.1109 × (0.9 - 0.1) ≈ 0.0887` 的容量惩罚，因此效用更高。下一次选路读取新的容量和成功率后，首选模型可以确定性换位，不需要随机抽样或失败重试来分散流量。
+窗口内 `busy` 和 `idle` 的榜单分与成本相同，`busy` 的成功率跌到 0.60，`idle` 为 1。`busy` 多承担 `0.2773 × (1 - 0.60) ≈ 0.1109` 的成功率惩罚，因此 `idle` 效用更高。下一次选路读取新的成功率后，首选模型可以确定性换位，不需要随机抽样或失败重试来分散流量。
 
 **例 4：从 jev 的概率到画像**
 
@@ -314,15 +309,14 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
   "effort_override": true,
   "pick": {
     "chosen": "idle",
-    "dimensions": {"quality": 0.4, "cost": 0.2, "capacity": 0.2, "success": 0.2, "temperature": 0},
+    "dimensions": {"quality": 0.5, "cost": 0.25, "success": 0.25, "temperature": 0},
     "quality_scale": 1,
     "cost_scale": 8.5,
-    "capacity_penalty": 0.1109,
     "success_penalty": 0.2773,
     "band": [
-      {"model": "idle", "score": 0.94, "price": 3.16, "cost_penalty": 0.1793, "capacity_penalty": 0.0222, "capacity": 0.8, "success": 1, "samples": 0, "utility": 0.7385},
-      {"model": "cheap", "score": 0.91, "price": 1, "cost_penalty": 0.0338, "capacity_penalty": 0.0555, "success_penalty": 0.0924, "capacity": 0.5, "success": 0.6667, "samples": 8, "utility": 0.7283},
-      {"model": "strong", "score": 0.98, "price": 10, "cost_penalty": 1.4533, "capacity_penalty": 0.0333, "success_penalty": 0.0107, "capacity": 0.7, "success": 0.9615, "samples": 100, "utility": -0.5172}
+      {"model": "idle", "score": 0.94, "price": 3.16, "cost_penalty": 0.1793, "success": 1, "samples": 0, "utility": 0.7607},
+      {"model": "cheap", "score": 0.91, "price": 1, "cost_penalty": 0.0338, "success_penalty": 0.1188, "success": 0.5714, "samples": 24, "utility": 0.7573},
+      {"model": "strong", "score": 0.98, "price": 10, "cost_penalty": 1.4533, "success_penalty": 0.0107, "success": 0.9615, "samples": 100, "utility": -0.4839}
     ]
   },
   "applied_effort": "high",
@@ -333,8 +327,8 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 - `profile` 是实际用的榜单；它和 `decision.task_type` 不一致，说明发生了回退（回到大类或默认）。
 - `source` 是 `jev`（本次调用）、`cache`（判断缓存命中）、`inherit`（沿用上一轮）或 `default`（没有可用信号）。
 - `preference` 是这次请求用的偏好：令牌自己设的，没设则是平台的 `default_preference`。
-- `pick` 只在做过比较时出现。`dimensions` 记录归一化后的策略强度，`quality_scale`、`cost_scale`、`capacity_penalty` 和 `success_penalty` 记录本次公式参数，`band` 保留历史字段名但按效用分降序排列，`utility` 是确定性选路分，`chosen` 是第一名。旧日志里的 `probability` 只作为历史字段保留。沿用上一轮模型和按列表顺序取第一个时没有 `pick`。线上日志里的数值是完整精度，不是示例里的四位小数。
-- `band` 的每一项还有 `cost_multiplier`（首次会落到的渠道的费用倍率）、`cost`（比较成本 = `price` × 倍率）、`cost_penalty`、`capacity_penalty`、`success_penalty`、`capacity`、`success`、`samples` 和 `utility`。旧日志可能只有 `cost_score` 和 `probability`。`cost_source` 为 `scheduler` 调度器预览、`affinity` 会话亲和或 `expected` 按命中概率的期望；`channel_id` 是确定会落到的渠道，`channels` 是参与期望的渠道个数。`price` 仍是用户侧价格。`channel_id` 来自预览时，和使用日志里实际落到的渠道对照，就能看出预览和正式调度有没有选得不一样。
+- `pick` 只在做过比较时出现。`dimensions` 记录归一化后的策略强度，`quality_scale`、`cost_scale` 和 `success_penalty` 记录本次公式参数，`band` 保留历史字段名但按效用分降序排列，`utility` 是确定性选路分，`chosen` 是第一名。旧日志里的 `probability` 只作为历史字段保留。沿用上一轮模型和按列表顺序取第一个时没有 `pick`。线上日志里的数值是完整精度，不是示例里的四位小数。
+- `band` 的每一项还有 `cost_multiplier`（首次会落到的渠道的费用倍率）、`cost`（比较成本 = `price` × 倍率）、`cost_penalty`、`success_penalty`、`success`、`samples` 和 `utility`。旧日志可能只有 `cost_score` 和 `probability`。`cost_source` 为 `scheduler` 调度器预览、`affinity` 会话亲和或 `expected` 按命中概率的期望；`channel_id` 是确定会落到的渠道，`channels` 是参与期望的渠道个数。`price` 仍是用户侧价格。`channel_id` 来自预览时，和使用日志里实际落到的渠道对照，就能看出预览和正式调度有没有选得不一样。
 - 配了 Scheduler 时，`pick.preview` 记这次比价问预览的结果：`status` 为 `answered` 表示 Scheduler 回答了；其余是没拿到回答的原因，`not_scheduler_decided`（这次不由 Scheduler 定渠道：影子模式、金丝雀没命中或紧急停用）、`not_configured`、`circuit_open`、`unsupported`（地址都回 404）、`timeout`、`failed`（带 `http_status`，连不上时没有）、`bad_response`。回答了、某个模型却没用上它的答案时，`band` 里那一项的 `preview` 写原因：`not_cached`（还没加载）、`error`、`unusable_channel`（给的渠道在 new-api 这边没法报价）、`over_limit`（超过 64 个）。选路过程里，整次的原因写在候选表上方，单个模型的原因写在它的“费用倍率”下面。
 - `effort` 是第 7.2 节定出的期望档位，`applied_effort` 是按模型的渠道声明收敛后真正写进请求体的档位，`effort_action` 是 `set`（写入）、`keep`（不碰客户端字段）或 `strip`（模型不支持推理，去掉客户端字段）。`effort_override` 为 true 表示档位由这次判断定下（`leaf` 是二级类，或 `unknown` 但收益达到提档阈值），覆盖了客户端的推理字段。`effort_in_body` 为 true 表示档位写进请求体、模型名保持裸名；为 false 时档位拼在模型名后缀上（如 `gpt-5-high`）。
 
@@ -349,7 +343,7 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 - 判断合不合法：合法时按哪些榜单选（`unknown` 没有榜单）；不合法或没有判断时的原因（jev 没答、答案没有难度、任务类型不在给定选项里）。
 - 有上一轮路由时，是否延续，以及任务变化值对阈值。
 - 难度怎么变成档位：难度对应的档位、是否被上一轮的档位抬高、是否因大模型收益再提了一档。
-- 各榜单依次试了什么，每一级的结果（四维比较选出、按列表顺序取第一个、没有可用的、沿用上一轮），以及榜单里分数够高却没被选中的模型各自的原因：令牌的模型白名单不允许、分组里没启用、没有启用的渠道、没有配价格、渠道能力不满足请求、按次计费没法比价、被客户端自己的推理设置排除、Scheduler 此刻没有能接它的渠道（强制模式下预览给出的）。每个榜单最多记 8 个，其余只计数。
+- 各榜单依次试了什么，每一级的结果（三维比较选出、按列表顺序取第一个、没有可用的、沿用上一轮），以及榜单里分数够高却没被选中的模型各自的原因：令牌的模型白名单不允许、分组里没启用、没有启用的渠道、没有配价格、渠道能力不满足请求、按次计费没法比价、被客户端自己的推理设置排除、Scheduler 此刻没有能接它的渠道（强制模式下预览给出的）。每个榜单最多记 8 个，其余只计数。
 - 没有任何模型能服务时，按原因汇总所有榜单里的模型个数，并各列几个例子。
 
 这些只进选路日志，不进消费日志的 `admin_info.auto_router`，免得每条消费日志都变大。
@@ -380,7 +374,7 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 | `autorouter_setting.task_scores` | 内置榜单 | 画像名 → 模型 → 榜单分，第 7.3 节比较用；与 `task_models` 一起生成、一起刷新 |
 | `autorouter_setting.default_models` | 内置榜单 | 默认模型列表 |
 | `autorouter_setting.default_preference` | `balanced` | 令牌没设 auto 偏好时用的偏好：`capability`、`balanced`、`cost`；不认识的值（包括已经下线的 `adaptive`）按 `balanced` |
-| `autorouter_setting.preference_weights` | 第 7.3 节三档默认强度 | 第 7.3 节三个固定偏好的效用公式参数；保存原始四维强度和兼容字段温度，选路时归一化四维强度并映射成本容忍度；JSON 里没写的偏好和维度用内置值，四维全零回退该档默认强度；直接写库的负数和 NaN 按 0，大于 1 按 1；只接受这三个键 |
+| `autorouter_setting.preference_weights` | 第 7.3 节三档默认强度 | 第 7.3 节三个固定偏好的效用公式参数；保存原始三维强度和兼容字段温度，选路时归一化三维强度并映射成本容忍度；JSON 里没写的偏好和维度用内置值，三维全零回退该档默认强度；直接写库的负数和 NaN 按 0，大于 1 按 1；只接受这三个键 |
 | `autorouter_setting.rank_sources` | 内置榜单 | 各来源快照日期、生成时间、`taxonomy_version`；手工编辑保存后多一项 `edited_at`，刷新和恢复内置会连同改动一起换掉 |
 | `autorouter_setting.jev_endpoint`、`jev_model`、`jev_api_key` | 空 | jev 的地址、模型和密钥；为空时分别回退到环境变量 `JEV_ENDPOINT`、`JEV_MODEL`、`JEV_API_KEY`。写入前服务端校验：地址必须是 http/https，密钥和模型不能含空白或换行 |
 | `autorouter_setting.artificial_analysis_api_key`、`design_arena_api_key`、`openrouter_api_key` | 空 | 三个榜单来源的 key；为空时回退到下面同名的环境变量 |
@@ -398,7 +392,7 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 
 - **校验**：画像必须正好是 12 个二级类加 `code`、`data`、`general`。`general` 的列表写进 `default_models` 和 `task_scores.general`，不写进 `task_models`（写进去会多出一份与 `default_models` 重复的一级列表）。`general` 不能清空，它是最后一层兜底；其它画像可以清空，清空后退到一级类的列表或 `default_models`。模型名去掉首尾空白，同一画像里不能重复，不能是 `auto`，不能含换行或控制字符；分数为空（只当兜底）或 0 到 1。库里存的是旧分类下的榜单时，编辑页看到和改的是运行时在用的内置那份，保存后直接生效。
 - **冲突与刷新**：保存要带进入编辑时看到的 `rank_sources.generated_at` 和 `edited_at`，与当前榜单对不上（期间被刷新、恢复内置或别人保存过）就拒绝，要重新加载再改；刷新任务进行中、或内容与当前榜单完全一样时也拒绝。审计动作 `autorouter.rank_edit` 记下改了哪些画像，以及新增、移除、改分的模型数。
-- **分数和顺序**：有分数的模型按第 7.3 节比较质量、成本、容量和成功率，列表顺序只在比不出结果时才起作用（第 7.2 节）。所以编辑页里有分数的模型自动按分数从高到低排（同分保持原顺序），没有分数的只当兜底、排在后面，顺序由管理员定。改过 `general` 之后，它的兜底顺序从“帕累托前沿按价格升序”（第 7.1 节）变成按分数排；没改过的画像原样写回。
+- **分数和顺序**：有分数的模型按第 7.3 节比较质量、成本和成功率，列表顺序只在比不出结果时才起作用（第 7.2 节）。所以编辑页里有分数的模型自动按分数从高到低排（同分保持原顺序），没有分数的只当兜底、排在后面，顺序由管理员定。改过 `general` 之后，它的兜底顺序从“帕累托前沿按价格升序”（第 7.1 节）变成按分数排；没改过的画像原样写回。
 - **私有模型**：要让 auto 选到一个榜单外的模型，它必须进列表并且有分数，只进列表不给分只能当兜底。分数按画像归一，尺度差很多（按 2026-10-28 的内置榜单，0.90 在 `code.frontend` 排第 2/114，在 `data.business` 排第 24/146），所以添加对话框让管理员选一个榜单里的参照模型，按“参照分 + 偏移”填各画像的分数，并显示会排第几、比网关上能用的最高分低多少。这个估算只看渠道启用与否，不看价格、令牌白名单和分组。**私有模型要先在网关定价**：没定价时自用模式按默认倍率报价（约 $75/M），手工给的分再高，均衡档和成本优先也可能因为价格选更便宜的模型。
 - **网关有没有**：`GET /api/autorouter/ranking` 的每个模型带 `served`：网关上有启用的渠道服务它（裸名或任一档位后缀名），判定与选路的 `ModelAvailable` 相同。编辑页用它标记模型，并可以只看网关有的模型。
 
@@ -411,7 +405,7 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 | `pkg/autorouter/modelrank/sources.go` | 新增 Artificial Analysis 免费接口与 Design Arena 接口加载，无 Design Arena key 时经 OpenRouter `/benchmarks` 读取；新增指标新鲜度统计；LMArena 增加 `creative_writing` 与两个 `industry_*` 分类；删除 OpenRouter 自测 benchmark（GPQA、τ-bench）、AA 指数转发、任务用量、端点延迟的加载 |
 | `pkg/autorouter/modelrank/rank.go` | 等权平均与按指标数的覆盖要求；删除用量加分；帕累托比较只看分数与价格 |
 | `pkg/autorouter/policy.go` | 按第 7.2 节的顺序选画像与列表，记录 `route_profile`、`route_fallback`；每一级列表和 `default_models` 都先按第 7.3 节比较，比不出再取第一个可用的 |
-| `pkg/autorouter/select.go`、`capacity.go` | 第 7.3 节的统一效用评分：质量尺度、固定成本容忍度、渠道能力剩余容量和低样本成功率；按效用降序确定选中模型并写进日志；偏好常量 `capability`、`balanced`、`cost` |
+| `pkg/autorouter/select.go` | 第 7.3 节的统一效用评分：质量尺度、固定成本容忍度和低样本成功率；按效用降序确定选中模型并写进日志；偏好常量 `capability`、`balanced`、`cost` |
 | `setting/autorouter_setting/` | 新的内置 `task_models.json`；`taxonomy_version` 校验；`task_scores` 从内置 `evidence` 播种，随 `task_models` 一起按版本退回内置；`default_preference`、`preference_weights`，`Policy(preference)` 按令牌的偏好取完整策略 |
 | `model/token.go`、`model/token_cache.go`、`controller/token.go`、`middleware/auth.go` | 令牌新增 `auto_preference` 列（可空，空为平台默认），随令牌创建/更新接口读写，更新时不传则保留原值，不认识的值返回错误；Redis 令牌缓存脚本多存一个字段；鉴权后放进请求上下文 |
 | `web/src/features/keys/` | 令牌表单新增“Auto 模型偏好”下拉，独立于“路由倾向”；审计日志的变更字段多一个标签 |
@@ -431,9 +425,9 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 | `model/channel_cache.go`、`model/ability.go` | `FirstAttemptChannelShares`：首次尝试落到各渠道的概率，与实际抽签共用 `retryTierLocked` / `databaseRetryTier` |
 | `service/channel_affinity.go`、`service/capability_gate.go`、`service/autorouter.go` | 只读的 `PeekPreferredChannelByAffinity`、`KeptChannels`；`AutoServingModel` 是最终解析和比价共用的服务名规则；Scheduler 的 workload 改在选路之前写 |
 | `service/scheduler_preview.go` | 调 Scheduler 的 `/v1/preview`：整次一个截止时间，只读熔断状态、失败不计入熔断；回 404 的地址一分钟内跳过、接着问下一个；一次最多问 64 个（不能比 Scheduler 的上限大，调大时先升级 Scheduler）；结果带状态写进选路留痕，问过没拿到回答时记 WARN |
-| `pkg/autorouter/select.go`、`policy.go`、`trace.go` | `Candidates.Costs`：一次取齐比较成本；`Excluded` 的模型不参与比较；跳过原因 `scheduler_no_candidate`；`band` 多出成本惩罚、容量惩罚、成功率惩罚和 Utility 字段 |
-| `middleware/auto_route_cost.go`、`middleware/distributor.go` | 实现 `Costs`：调度器预览或原生规则定渠道、按首次命中的分组报价、乘渠道费用倍率，并复用同一批渠道计算容量；预览说没有渠道的模型记进这次请求的拒绝原因 |
-| `web/src/features/system-settings/autorouter/route-log/` | 候选表显示费用倍率、比较成本、成本惩罚、四个运行维度和 Utility；没用上调度器预览时在表上方说明原因，单个模型没用上时写在它的倍率下面 |
+| `pkg/autorouter/select.go`、`policy.go`、`trace.go` | `Candidates.Costs`：一次取齐比较成本；`Excluded` 的模型不参与比较；跳过原因 `scheduler_no_candidate`；`band` 多出成本惩罚、成功率惩罚和 Utility 字段 |
+| `middleware/auto_route_cost.go`、`middleware/distributor.go` | 实现 `Costs`：调度器预览或原生规则定渠道、按首次命中的分组报价、乘渠道费用倍率；预览说没有渠道的模型记进这次请求的拒绝原因 |
+| `web/src/features/system-settings/autorouter/route-log/` | 候选表显示费用倍率、比较成本、成本惩罚、运行维度和 Utility；没用上调度器预览时在表上方说明原因，单个模型没用上时写在它的倍率下面 |
 | `pkg/autorouter/metrics.go`、`service/auto_model_metrics.go`、`controller/relay.go` | 按 base model 记录十五分钟结果样本；Redis 跨实例共享，读取失败退回节点内存；参数错误只计 auto 请求和 `model_not_found`，客户端取消只计 auto 请求等满 60 秒没收到内容的，上下文超限和额度耗尽不计结果样本 |
 | `pkg/autorouter/jev.go`、`setting/autorouter_setting/ranking_edit.go`、`config.go` | 第 8.1 节：`RankingProfiles()` 列出全部画像；`EditedRanking` 校验整份手工榜单、与当前榜单比出改动，返回要写的四项榜单和关掉的定时刷新；`Ranking.Profiles()` 是读写共用的画像列表；`encodeOptions` 与恢复内置共用 |
 | `controller/autorouter.go`、`controller/audit.go`、`router/api-router.go`、`middleware/access_token_routes.go` | `PUT /api/autorouter/ranking`（刷新进行中拒绝、审计 `autorouter.rank_edit`、访问令牌作用域 `option:write`）；`GET /api/autorouter/ranking` 按全部画像列出并给每个模型加 `served` |
@@ -445,9 +439,8 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 - **Artificial Analysis 免费接口只有指数**：单项 benchmark（如 Terminal-Bench、FrontierCode）需要付费接口，因此 `aa.*` 只用 Intelligence 指数（v5）和 Strategy & Ops 能力指数。接口仍返回 `coding_index`、`agentic_index` 字段，但它们已不在 v5 指数体系中、不再随新模型更新，不使用。Intelligence v5 只覆盖 2026-03 之后发布的模型。
 - **LMArena 分榜新旧不一**：文档、搜索榜可能比文本榜旧一个月以上，以 `rank_sources` 记录的日期为准。
 - **分类准确率待校准**：12 个二级类的判定标准需要用标注集验证 jev 的选择准确率。概率最高的二级类直接决定榜单，判错时就落在判错的那个榜单上。
-- **四维权重是全局的**：不同画像的榜单分尺度不同，同一个 w 对选择的影响也不同。权重需要通过真实选路日志按画像观察，按画像分别标定还没做。
-- **选路不再随机探索**：候选按统一效用分降序排列，第一名确定选中。容量和成功率变化会直接改变效用并触发首选换位。
-- **容量取决于渠道上限**：配置了 RPM、TPM 或并发上限时才有对应的余量信号。硬可用性由渠道过滤和调度预览确定。
+- **三维权重是全局的**：不同画像的榜单分尺度不同，同一个 w 对选择的影响也不同。权重需要通过真实选路日志按画像观察，按画像分别标定还没做。
+- **选路不再随机探索**：候选按统一效用分降序排列，第一名确定选中。成功率变化会直接改变效用并触发首选换位。
 - **偏好只管选哪个模型**：思考强度由难度、上一轮的档位和大模型收益决定（第 7.2 节），不随偏好变；Scheduler 的路由倾向也与它无关。对话中途换偏好，要到下一个新任务才生效（同任务延续沿用上一次的模型）。
 - **单指标画像的分数偏薄**：`general.browser`、`general.research` 只有一个指标；`general.design`、`general.search`、`general.writing` 在 2026-10-28 的快照里因 `da.slides`、`lma.search`、`lma.document` 停更，实际只剩一到两个有效指标。用很小的分差换很大的价差，依据比多指标画像弱。
 - **提档受模型声明的档位限制**：期望档位按模型渠道声明的档位收敛，声明里最高只到 `high` 的模型，期望档位提到 `xhigh` 也按 `high` 发出。提档只改思考强度，不换更强的模型。

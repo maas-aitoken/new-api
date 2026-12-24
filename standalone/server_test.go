@@ -391,6 +391,46 @@ func TestRouteUsesCatalogMetrics15mTtftPenalty(t *testing.T) {
 	assert.Equal(t, "coder-lite", resp.Decisions[0].Model, "显著更慢的 coder-pro 应因 TTFT 惩罚让位给 coder-lite")
 }
 
+func TestRouteIgnoresChannelCapacityScore(t *testing.T) {
+	_, jevURL := newCatalogAndJev(t)
+	snapshot := autorouter.CatalogSnapshot{
+		Version:     "catalog-capacity-v1",
+		GeneratedAt: time.Now().Unix(),
+		GroupRatios: map[string]float64{"default": 1},
+		Models: map[string]autorouter.CatalogModel{
+			"coder-pro": {
+				Pricing:  autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
+				Channels: []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 0, CapacityKnown: true}},
+			},
+			"coder-lite": {
+				Pricing:  autorouter.CatalogModelPricing{Kind: autorouter.CatalogPricePerToken, InputPricePerM: 2, OutputPricePerM: 2},
+				Channels: []autorouter.CatalogChannel{{ChannelID: 10, Priority: 0, Weight: 100, CostMultiplier: 1.0, CapacityScore: 1, CapacityKnown: true}},
+			},
+		},
+	}
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		raw, _ := jsonx.Marshal(snapshot)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	t.Cleanup(catalogSrv.Close)
+
+	svc := NewService(Config{
+		GatewayBaseURL: catalogSrv.URL,
+		JevEndpoint:    jevURL,
+		Ranking: &Ranking{
+			DefaultModels: []string{"coder-pro", "coder-lite"},
+			TaskModels:    map[string][]string{"code.build": {"coder-pro", "coder-lite"}},
+			TaskScores:    map[string]map[string]float64{"code.build": {"coder-pro": 0.92, "coder-lite": 0.89}},
+		},
+	})
+	require.NoError(t, svc.SyncCatalogOnce(context.Background()))
+
+	resp := svc.Route(context.Background(), newTestRequest())
+	require.NotEmpty(t, resp.Decisions)
+	assert.Equal(t, "coder-pro", resp.Decisions[0].Model, "渠道容量分不参与选路，榜单分更高的 coder-pro 仍应胜出")
+}
+
 func readAll(t *testing.T, body io.Reader) []byte {
 	t.Helper()
 	raw, err := io.ReadAll(body)

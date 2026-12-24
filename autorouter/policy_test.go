@@ -173,32 +173,24 @@ func runPick(entries []pickEntry, weight float64) (Pick, bool, []string) {
 	return pick, ok, probed
 }
 
-func TestPickModelsScoresAllDimensionsAndSamples(t *testing.T) {
+func TestPickModelsScoresSuccessAndSamples(t *testing.T) {
 	models := []string{"busy", "idle"}
 	scores := map[string]float64{"busy": 0.9, "idle": 0.9}
 	metrics := func([]string) map[string]MetricSample {
 		return map[string]MetricSample{"busy": {Failures: 100}, "idle": {Successes: 100}}
 	}
-	costs := func([]string) (map[string]Cost, *PreviewOutcome) {
-		return map[string]Cost{
-			"busy": {Price: 1, Capacity: 0.2, CapacityKnown: true},
-			"idle": {Price: 1, Capacity: 0.8, CapacityKnown: true},
-		}, nil
-	}
-	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Temperature: 0.1}
+	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Success: 0.2, Temperature: 0.1}
 	pick, ok := pickModels(models, scores, weights, func(string) bool { return true },
-		func(string) (float64, bool) { return 1, true }, costs, metrics, nil)
+		func(string) (float64, bool) { return 1, true }, nil, metrics, nil)
 	require.True(t, ok)
 	require.Len(t, pick.Band, 2)
 	assert.Equal(t, "idle", pick.Chosen)
 	idle, busy := pick.Band[0], pick.Band[1]
-	assert.InDelta(t, 0.8, idle.Capacity, 1e-9)
-	assert.InDelta(t, 0.2, busy.Capacity, 1e-9)
 	assert.Equal(t, 1.0, idle.Success)
 	assert.InDelta(t, 4.0/104, busy.Success, 1e-9)
 	assert.Equal(t, int64(100), busy.Samples)
-	assert.InDelta(t, 0.8439784598, idle.Utility, 1e-9)
-	assert.InDelta(t, 0.5108412610, busy.Utility, 1e-9)
+	assert.InDelta(t, 0.8661591696, idle.Utility, 1e-9)
+	assert.InDelta(t, 0.5995641001, busy.Utility, 1e-9)
 }
 
 func TestPickModelsScoresTtftAgainstTheFastestModel(t *testing.T) {
@@ -267,7 +259,7 @@ func TestPickModelsScoresTtftAgainstTheFastestModel(t *testing.T) {
 				}
 				return result
 			}
-			weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2, Latency: tt.latency}
+			weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Success: 0.2, Latency: tt.latency}
 			pick, ok := pickModels(models, tt.scores, weights, func(string) bool { return true },
 				func(string) (float64, bool) { return 1, true }, nil, metrics, nil)
 			require.True(t, ok)
@@ -290,7 +282,7 @@ func TestPickModelsScoresTtftAgainstTheFastestModel(t *testing.T) {
 func TestPickModelsWaitsForEnoughSamples(t *testing.T) {
 	models := []string{"flaky", "steady"}
 	scores := map[string]float64{"flaky": 0.9, "steady": 0.89}
-	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2}
+	weights := DimensionWeights{Quality: 0.4, Cost: 0.2, Success: 0.2}
 	pickWith := func(flaky, steady MetricSample) Pick {
 		metrics := func([]string) map[string]MetricSample {
 			return map[string]MetricSample{"flaky": flaky, "steady": steady}
@@ -361,9 +353,9 @@ func TestPickModelsUsesCandidateIndependentCostPenalty(t *testing.T) {
 		weights DimensionWeights
 		want    string
 	}{
-		{"capability", DimensionWeights{Quality: 0.6, Capacity: 0.2, Success: 0.2}, "mid"},
-		{"balanced", DimensionWeights{Quality: 0.4, Cost: 0.2, Capacity: 0.2, Success: 0.2}, "mid"},
-		{"cost", DimensionWeights{Quality: 0.2, Cost: 0.4, Capacity: 0.2, Success: 0.2}, "budget"},
+		{"capability", DimensionWeights{Quality: 0.75, Success: 0.25}, "mid"},
+		{"balanced", DimensionWeights{Quality: 0.5, Cost: 0.25, Success: 0.25}, "mid"},
+		{"cost", DimensionWeights{Quality: 0.25, Cost: 0.5, Success: 0.25}, "budget"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pick, ok := pickModels(models, scores, tc.weights, available, price, nil, nil, nil)
@@ -391,7 +383,6 @@ func TestPickModelsNormalizesCost(t *testing.T) {
 	assert.Equal(t, "free", pick.Chosen)
 	assert.Zero(t, pick.Band[0].CostPenalty)
 	for i, candidate := range pick.Band {
-		assert.Equal(t, 1.0, candidate.Capacity)
 		assert.Equal(t, 1.0, candidate.Success)
 		if i > 0 {
 			assert.Greater(t, candidate.CostPenalty, pick.Band[i-1].CostPenalty)
@@ -420,7 +411,7 @@ func TestPickModelsKeepsQualityRelevantAboveDefaultCostWeight(t *testing.T) {
 	models := []string{"cheap", "strong"}
 	scores := map[string]float64{"cheap": 0.7, "strong": 0.95}
 	prices := map[string]float64{"cheap": 0.2, "strong": 0.21}
-	weights := DimensionWeights{Quality: 0.2, Cost: 0.6, Capacity: 0.1, Success: 0.1}
+	weights := DimensionWeights{Quality: 0.2, Cost: 0.6, Success: 0.2}
 	pick, ok := pickModels(models, scores, weights, func(string) bool { return true },
 		func(model string) (float64, bool) { return prices[model], true }, nil, nil, nil)
 	require.True(t, ok)
@@ -526,7 +517,7 @@ func TestSelectRouteBalancedWeighsByDifficulty(t *testing.T) {
 		UpgradeBenefit:    0.5,
 		Preference:        PreferenceBalanced,
 		// 质量和成本故意配成能力优先，验证均衡不再使用它们。
-		DimensionWeights: DimensionWeights{Quality: 1, Capacity: 0.2, Success: 0.2},
+		DimensionWeights: DimensionWeights{Quality: 1, Success: 0.25},
 		Adaptive:         true,
 	}
 	prices := map[string]float64{"top": 8, "mid": 2, "budget": 0.1}
@@ -545,11 +536,11 @@ func TestSelectRouteBalancedWeighsByDifficulty(t *testing.T) {
 		fromJev  bool
 		cost     float64
 	}{
-		{"the easiest task picks like cost first", decide(0), "budget", 0, true, 0.4},
-		{"a middling task picks like the former balanced", decide(1.5), "mid", 0.5, true, 0.2},
+		{"the easiest task picks like cost first", decide(0), "budget", 0, true, 0.5},
+		{"a middling task picks like the former balanced", decide(1.5), "mid", 0.5, true, 0.25},
 		{"the hardest task picks like capability first", decide(3), "top", 1, true, 0},
 		{"the rung is used when jev gave no score", &Decision{TaskType: "code.build", Difficulty: 4, TaskChange: &one}, "top", 1, true, 0},
-		{"no decision takes the neutral need", nil, "mid", NeutralNeed, false, 0.2},
+		{"no decision takes the neutral need", nil, "mid", NeutralNeed, false, 0.25},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route, _, ok, pick := SelectRoute(tc.decision, nil, policy, priced, nil)
@@ -566,7 +557,7 @@ func TestSelectRouteBalancedWeighsByDifficulty(t *testing.T) {
 	t.Run("fixed preferences ignore difficulty", func(t *testing.T) {
 		cost := policy
 		cost.Preference, cost.Adaptive = PreferenceCost, false
-		cost.DimensionWeights = DimensionWeights{Quality: 0.2, Cost: 0.4, Capacity: 0.2, Success: 0.2}
+		cost.DimensionWeights = DimensionWeights{Quality: 0.25, Cost: 0.5, Success: 0.25}
 		route, _, ok, pick := SelectRoute(decide(3), nil, cost, priced, nil)
 		require.True(t, ok)
 		assert.Equal(t, "budget", route.Model)
@@ -575,7 +566,7 @@ func TestSelectRouteBalancedWeighsByDifficulty(t *testing.T) {
 	})
 }
 
-// 按榜单选模型时在同一榜单的候选里一次比较质量、成本、容量和成功率；沿用上一轮模型、
+// 按榜单选模型时在同一榜单的候选里一次比较质量、成本和成功率；沿用上一轮模型、
 // 默认模型以外的退路和没有价格时都不做这个比较。
 func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 	policy := Policy{
@@ -615,7 +606,7 @@ func TestSelectRoutePicksByQualityAndPrice(t *testing.T) {
 		assert.Equal(t, 0.07, pick.Dimensions.Cost)
 	})
 	t.Run("the weight decides how far down the ladder the pick goes", func(t *testing.T) {
-		for weight, want := range map[float64]string{0: "mid", 0.07: "cheap", 0.3: "weak"} {
+		for weight, want := range map[float64]string{0: "mid", 0.07: "cheap", 0.4: "weak"} {
 			withWeight := policy
 			withWeight.DimensionWeights = DimensionWeights{Quality: 1 - weight, Cost: weight}
 			route, _, ok, _ := SelectRoute(decide("code.build", 1), nil, withWeight, priced, nil)
