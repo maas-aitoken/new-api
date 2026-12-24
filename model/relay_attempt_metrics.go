@@ -25,16 +25,6 @@ type RelayAttemptPerfBucket struct {
 	GenerationMs   int64  `gorm:"column:generation_ms"`
 }
 
-// AutoAttemptMetric is a model's scored attempt outcomes for the auto router's
-// success-rate window.
-type AutoAttemptMetric struct {
-	ModelName string `gorm:"column:model_name"`
-	Successes int64  `gorm:"column:successes"`
-	Failures  int64  `gorm:"column:failures"`
-	TtftSumMs int64  `gorm:"column:ttft_sum_ms"`
-	TtftCount int64  `gorm:"column:ttft_count"`
-}
-
 func relayAttemptBucketExpr(column string, bucketSeconds int64) (string, bool) {
 	if bucketSeconds <= 0 {
 		bucketSeconds = 3600
@@ -119,30 +109,6 @@ func queryRelayAttemptModelAvailability(startTimestamp, endTimestamp int64) ([]M
 		Where("model_name <> ''").
 		Group("model_name").
 		Scan(&rows).Error
-	return rows, err
-}
-
-// QueryAutoAttemptMetrics aggregates model-scored attempts by the model each
-// attempt requested. Client faults are excluded so the result has the same
-// meaning as the auto router's success rate.
-func QueryAutoAttemptMetrics(startTimestamp, endTimestamp int64, models []string) ([]AutoAttemptMetric, error) {
-	if models != nil && len(models) == 0 {
-		return nil, nil
-	}
-	query := relayAttemptMetricReadDB().
-		Select("model_name, "+
-			"COALESCE(SUM(CASE WHEN ok = true THEN 1 ELSE 0 END), 0) AS successes, "+
-			"COALESCE(SUM(CASE WHEN ok = false THEN 1 ELSE 0 END), 0) AS failures, "+
-			"COALESCE(SUM(CASE WHEN ttft_ms IS NOT NULL THEN COALESCE(ttft_ms, 0) ELSE 0 END), 0) AS ttft_sum_ms, "+
-			"COALESCE(SUM(CASE WHEN ttft_ms IS NOT NULL THEN 1 ELSE 0 END), 0) AS ttft_count").
-		Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
-		Where("model_name <> ''").
-		Where("NOT (" + relayAttemptClientFaultExpr() + ")")
-	if len(models) > 0 {
-		query = query.Where("model_name IN ?", models)
-	}
-	var rows []AutoAttemptMetric
-	err := query.Group("model_name").Scan(&rows).Error
 	return rows, err
 }
 

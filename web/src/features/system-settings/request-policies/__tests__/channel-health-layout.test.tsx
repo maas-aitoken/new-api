@@ -73,7 +73,9 @@ describe('channel health layout', () => {
     for (const name of [
       'Scheduled channel tests',
       'Re-enable on success',
-      'Disable on failure',
+      'Disable by failure rate',
+      'Disable by failure status or keyword',
+      'Enable WeCom bot notifications',
     ]) {
       expect(formItemOf(screen.getByRole('switch', { name }))).toHaveAttribute(
         'data-settings-form-span',
@@ -85,7 +87,9 @@ describe('channel health layout', () => {
   it('lays out the auto-disable switch, inputs and keyword list in one shared grid', () => {
     show()
     const grid = formItemOf(
-      screen.getByRole('switch', { name: 'Disable on failure' })
+      screen.getByRole('switch', {
+        name: 'Disable by failure status or keyword',
+      })
     )?.parentElement
     expect(grid).toHaveAttribute('data-settings-form-span', 'full')
     for (const control of [

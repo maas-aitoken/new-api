@@ -21,13 +21,14 @@ import (
 // settings API. It is rebuilt from the option map on every option write, so
 // the runtime globals updated by the same write never disagree with it.
 type RequestPolicySnapshot struct {
-	Affinity        operation_setting.ChannelAffinitySetting
-	RetryTimes      int
-	RetryCodes      []operation_setting.StatusCodeRange
-	DisableCodes    []operation_setting.StatusCodeRange
-	DisableKeywords []string
-	AutoDisable     bool
-	Options         map[string]string
+	Affinity           operation_setting.ChannelAffinitySetting
+	RetryTimes         int
+	RetryCodes         []operation_setting.StatusCodeRange
+	DisableCodes       []operation_setting.StatusCodeRange
+	DisableKeywords    []string
+	AutoDisable        bool
+	FailureRateDisable bool
+	Options            map[string]string
 }
 
 var requestPolicySnapshot atomic.Pointer[RequestPolicySnapshot]
@@ -56,6 +57,9 @@ func requestPolicyDefaultOptions() map[string]string {
 	defaults["UpstreamRefusalRetryAutoOnly"] = strconv.FormatBool(operation_setting.UpstreamRefusalRetryAutoOnly)
 	defaults["UpstreamRefusalOpeningTexts"] = operation_setting.UpstreamRefusalOpeningTextsToString()
 	defaults["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
+	defaults["AutomaticDisableFailureRateEnabled"] = strconv.FormatBool(common.AutomaticDisableFailureRateEnabled)
+	defaults["AutomaticDisableFailureRateWindowMinutes"] = strconv.Itoa(common.AutomaticDisableFailureRateWindowMinutes)
+	defaults["AutomaticDisableFailureRateThreshold"] = strconv.Itoa(common.AutomaticDisableFailureRateThreshold)
 	defaults["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	defaults["ChannelDisableThreshold"] = strconv.FormatFloat(common.ChannelDisableThreshold, 'f', -1, 64)
 	return defaults
@@ -66,7 +70,7 @@ func IsRequestPolicyOption(key string) bool {
 		return true
 	}
 	switch key {
-	case "AutomaticEnableChannelEnabled", "ChannelDisableThreshold", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_channel_minutes", "monitor_setting.channel_test_concurrency", "monitor_setting.channel_test_mode", "RetryTimes", "AutomaticRetryStatusCodes", "AutomaticDisableChannelEnabled", "AutomaticDisableStatusCodes", "AutomaticDisableKeywords", "UpstreamRefusalRetryEnabled", "UpstreamRefusalRetryAutoOnly", "UpstreamRefusalOpeningTexts":
+	case "AutomaticEnableChannelEnabled", "ChannelDisableThreshold", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_channel_minutes", "monitor_setting.channel_test_concurrency", "monitor_setting.channel_test_mode", "RetryTimes", "AutomaticRetryStatusCodes", "AutomaticDisableChannelEnabled", "AutomaticDisableFailureRateEnabled", "AutomaticDisableFailureRateWindowMinutes", "AutomaticDisableFailureRateThreshold", "AutomaticDisableStatusCodes", "AutomaticDisableKeywords", "UpstreamRefusalRetryEnabled", "UpstreamRefusalRetryAutoOnly", "UpstreamRefusalOpeningTexts":
 		return true
 	}
 	return false
@@ -131,6 +135,21 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 	if err != nil {
 		return nil, err
 	}
+	snapshot.FailureRateDisable, err = strconv.ParseBool(raw["AutomaticDisableFailureRateEnabled"])
+	if err != nil {
+		return nil, err
+	}
+	if snapshot.AutoDisable && snapshot.FailureRateDisable {
+		return nil, fmt.Errorf("only one automatic disable mode can be enabled")
+	}
+	failureRateWindow, err := strconv.Atoi(raw["AutomaticDisableFailureRateWindowMinutes"])
+	if err != nil || failureRateWindow < 1 {
+		return nil, fmt.Errorf("failure rate window must be a positive integer")
+	}
+	failureRateThreshold, err := strconv.Atoi(raw["AutomaticDisableFailureRateThreshold"])
+	if err != nil || failureRateThreshold < 1 || failureRateThreshold > 100 {
+		return nil, fmt.Errorf("failure rate threshold must be between 1 and 100")
+	}
 	snapshot.RetryCodes, err = operation_setting.ParseHTTPStatusCodeRanges(raw["AutomaticRetryStatusCodes"])
 	if err != nil {
 		return nil, err
@@ -140,7 +159,7 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 		return nil, err
 	}
 	snapshot.DisableKeywords = strings.Split(raw["AutomaticDisableKeywords"], "\n")
-	for _, key := range []string{"AutomaticEnableChannelEnabled", "monitor_setting.auto_test_channel_enabled", "UpstreamRefusalRetryEnabled", "UpstreamRefusalRetryAutoOnly"} {
+	for _, key := range []string{"AutomaticEnableChannelEnabled", "AutomaticDisableFailureRateEnabled", "monitor_setting.auto_test_channel_enabled", "UpstreamRefusalRetryEnabled", "UpstreamRefusalRetryAutoOnly"} {
 		if _, err := strconv.ParseBool(raw[key]); err != nil {
 			return nil, fmt.Errorf("invalid boolean: %s", key)
 		}

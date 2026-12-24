@@ -208,12 +208,13 @@ type CatalogPerfSummary struct {
 
 // CatalogModel 汇总一个基础模型的分词家族、定价、容量上限、渠道分布与运行时指标。
 type CatalogModel struct {
-	TokenizerFamily string              `json:"tokenizer_family"`
-	MaxInputTokens  *int64              `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens *int64              `json:"max_output_tokens,omitempty"`
-	DeclaredEfforts []string            `json:"declared_efforts,omitempty"`
-	Pricing         CatalogModelPricing `json:"pricing"`
-	Channels        []CatalogChannel    `json:"channels,omitempty"`
-	Perf1h          *CatalogPerfSummary `json:"perf_1h,omitempty"`
-	Metrics15m      MetricSample        `json:"metrics_15m"`
+	TokenizerFamily string               `json:"tokenizer_family"`
+	MaxInputTokens  *int64               `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int64               `json:"max_output_tokens,omitempty"`
+	DeclaredEfforts []string             `json:"declared_efforts,omitempty"`
+	Pricing         CatalogModelPricing  `json:"pricing"`
+	Channels        []CatalogChannel     `json:"channels,omitempty"`
+	Perf1h          *CatalogPerfSummary  `json:"perf_1h,omitempty"`
+	Metrics10m      *CatalogModelMetrics `json:"metrics_10m,omitempty"`
+	Metrics30m      *CatalogModelMetrics `json:"metrics_30m,omitempty"`
 }

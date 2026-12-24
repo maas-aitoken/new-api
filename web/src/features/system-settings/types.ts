@@ -375,6 +375,9 @@ export type ModelSettings = {
   RetryTimes: number
   ChannelDisableThreshold: string
   AutomaticDisableChannelEnabled: boolean
+  AutomaticDisableFailureRateEnabled: boolean
+  AutomaticDisableFailureRateWindowMinutes: number
+  AutomaticDisableFailureRateThreshold: number
   AutomaticEnableChannelEnabled: boolean
   AutomaticDisableKeywords: string
   AutomaticDisableStatusCodes: string

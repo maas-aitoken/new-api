@@ -109,3 +109,45 @@ func TestNotifyChannelModelWeComBotRejectsNonZeroErrCode(t *testing.T) {
 	assert.ErrorContains(t, err, "errcode 40001")
 	assert.NotContains(t, err.Error(), "webhook-secret")
 }
+
+func TestChannelWeComNotificationsUseChannelHealthBotSettings(t *testing.T) {
+	setting := setupChannelModelWeComBotTest(t)
+	setting.ChannelModelWeComBotEnabled = false
+	setting.ChannelWeComBotEnabled = true
+	setting.ChannelWeComBotURL = "https://alert.example/api/alarm/receive/"
+	setting.ChannelWeComBotWebhookKey = "health-secret"
+	setting.ChannelWeComBotContact = "ops@example.com"
+	var payloads []channelModelWeComBotPayload
+	channelModelWeComBotHTTPClient = func() *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var payload channelModelWeComBotPayload
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.NoError(t, common.Unmarshal(body, &payload))
+			payloads = append(payloads, payload)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"errcode":0,"errmsg":"ok"}`)),
+				Header:     make(http.Header),
+			}, nil
+		})}
+	}
+
+	notifyChannelDisabledWeCom(12, "channel-x", "upstream failed")
+	notifyChannelRecoveredWeCom(12, "channel-x")
+	require.NoError(t, NotifyChannelModelWeComBot("model event"), "the circuit breaker bot is off")
+
+	require.Len(t, payloads, 2)
+	for _, payload := range payloads {
+		assert.Equal(t, "health-secret", payload.WebhookKey)
+		assert.Equal(t, "ops@example.com", payload.Contact)
+	}
+	assert.Contains(t, payloads[0].Content, "[渠道自动禁用]")
+	assert.Contains(t, payloads[0].Content, "channel-x (#12)")
+	assert.Contains(t, payloads[0].Content, "upstream failed")
+	assert.Contains(t, payloads[1].Content, "[渠道自动恢复]")
+
+	setting.ChannelWeComBotEnabled = false
+	notifyChannelDisabledWeCom(12, "channel-x", "upstream failed")
+	assert.Len(t, payloads, 2, "the channel health bot switch is off")
+}

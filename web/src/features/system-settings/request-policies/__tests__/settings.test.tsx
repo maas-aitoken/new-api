@@ -231,6 +231,90 @@ describe('request policy settings', () => {
     }
   )
 
+  it('saving a changed failure rate gate writes only that option', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    fireEvent.change(
+      await screen.findByRole('spinbutton', {
+        name: 'Failure rate gate (%)',
+      }),
+      { target: { value: '80' } }
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        { options: { AutomaticDisableFailureRateThreshold: '80' } }
+      )
+    )
+  })
+
+  it('turning on one auto-disable rule turns the other off and saves both', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    const statusSwitch = await screen.findByRole('switch', {
+      name: 'Disable by failure status or keyword',
+    })
+    const rateSwitch = screen.getByRole('switch', {
+      name: 'Disable by failure rate',
+    })
+    expect(statusSwitch).toBeChecked()
+    await userEvent.click(rateSwitch)
+    expect(statusSwitch).not.toBeChecked()
+    expect(rateSwitch).toBeChecked()
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        {
+          options: {
+            AutomaticDisableChannelEnabled: 'false',
+            AutomaticDisableFailureRateEnabled: 'true',
+          },
+        }
+      )
+    )
+  })
+
+  it('channel health WeCom bot saves its own options with the switch last', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    await userEvent.click(
+      await screen.findByRole('switch', {
+        name: 'Enable WeCom bot notifications',
+      })
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    expect(
+      await screen.findByText(
+        'Webhook Key is required before enabling notifications'
+      )
+    ).toBeVisible()
+    expect(api.put).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByPlaceholderText('Enter new key to update'), {
+      target: { value: 'health-key' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(api.put).mock.calls.map((call) => call[1])).toEqual([
+      {
+        key: 'monitor_setting.channel_wecom_bot_webhook_key',
+        value: 'health-key',
+      },
+      { key: 'monitor_setting.channel_wecom_bot_enabled', value: true },
+    ])
+    expect(api.patch).not.toHaveBeenCalled()
+  })
+
+  it('failure rate gate outside 1-100 is rejected', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    const gate = await screen.findByRole('spinbutton', {
+      name: 'Failure rate gate (%)',
+    })
+    fireEvent.change(gate, { target: { value: '101' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(gate).toHaveAttribute('aria-invalid', 'true'))
+    expect(api.patch).not.toHaveBeenCalled()
+  })
+
   it('invalid retry status ranges show validation and do not write options', async () => {
     await renderPolicies('/system-settings/request-policies/retry')
     const codes = await screen.findByRole('textbox', {

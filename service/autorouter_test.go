@@ -22,8 +22,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func newAutoRouterContext(tokenID int, body string) *gin.Context {
@@ -1099,4 +1101,39 @@ func TestCollectCatalogChannelsFallsBackToBaseModelCapacity(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, 0.4, got[0].CapacityScore)
 	assert.True(t, got[0].CapacityKnown)
+}
+
+func TestQueryCatalogMetricsReusesAvailabilityWindows(t *testing.T) {
+	logDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, logDB.AutoMigrate(&model.RelayAttempt{}))
+	oldLogDB, oldLogType := model.LOG_DB, common.LogDatabaseType()
+	model.LOG_DB = logDB
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.LOG_DB = oldLogDB
+		common.SetLogDatabaseType(oldLogType)
+	})
+
+	recent := time.Now().Unix()/60*60 - 120
+	earlier := recent - 15*60
+	ttft := func(ms int64) *int64 { return &ms }
+	require.NoError(t, logDB.Create(&[]model.RelayAttempt{
+		{ModelName: "catalog-m", CreatedAt: recent, Ok: true, TtftMs: ttft(200)},
+		{ModelName: "catalog-m", CreatedAt: recent, Ok: true, TtftMs: ttft(400)},
+		{ModelName: "catalog-m", CreatedAt: recent, Ok: false, OutcomeCode: "upstream_5xx"},
+		{ModelName: "catalog-m", CreatedAt: recent, Ok: false, OutcomeCode: "stream_interrupted", TtftMs: ttft(600)},
+		// 调用方问题不计入成功率分母。
+		{ModelName: "catalog-m", CreatedAt: recent, Ok: false, OutcomeCode: "context_length_exceeded"},
+		// 只落在 30 分钟窗口。
+		{ModelName: "catalog-m", CreatedAt: earlier, Ok: false, OutcomeCode: "upstream_5xx"},
+		{ModelName: "catalog-caller-only", CreatedAt: recent, Ok: false, OutcomeCode: "quota_exhausted"},
+	}).Error)
+
+	tenMinutes := queryCatalogMetrics(10)
+	assert.Equal(t, &autorouter.CatalogModelMetrics{SuccessRate: 50, Samples: 4, AvgTtftMs: 400, TtftSamples: 3}, tenMinutes["catalog-m"])
+	assert.NotContains(t, tenMinutes, "catalog-caller-only")
+
+	thirtyMinutes := queryCatalogMetrics(30)
+	assert.Equal(t, &autorouter.CatalogModelMetrics{SuccessRate: 40, Samples: 5, AvgTtftMs: 400, TtftSamples: 3}, thirtyMinutes["catalog-m"])
 }

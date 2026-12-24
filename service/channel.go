@@ -180,6 +180,7 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason)
 	if success {
+		ClearChannelFailureRateCounters(channelError.ChannelId)
 		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
 		if closeWebSockets {
 			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
@@ -188,6 +189,7 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 		NotifyChannelWatchers(formatNotifyType(channelError.ChannelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
 		})
+		notifyChannelDisabledWeCom(channelError.ChannelId, channelError.ChannelName, reason)
 		if common.IsMasterNode && channel != nil {
 			scheduledPlugins.disabled(channel, channelError.UsingKey, time.Now())
 		}
@@ -197,10 +199,32 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 func EnableChannel(channelId int, usingKey string, channelName string) {
 	success := model.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "")
 	if success {
+		ClearChannelFailureRateCounters(channelId)
 		params := map[string]any{"Name": channelName, "Id": channelId}
 		NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusEnabled), func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelNotifyEnabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyEnabledContent, params)
 		})
+		notifyChannelRecoveredWeCom(channelId, channelName)
+	}
+}
+
+func notifyChannelDisabledWeCom(channelID int, channelName string, reason string) {
+	content := fmt.Sprintf(
+		"[渠道自动禁用]\n站点：%s\n渠道：%s (#%d)\n原因：%s\n时间：%s",
+		common.SystemName, channelName, channelID, common.LocalLogPreview(reason), time.Now().Format(time.DateTime),
+	)
+	if err := NotifyChannelWeComBot(content); err != nil {
+		common.SysError("failed to send channel disabled WeCom notification: " + err.Error())
+	}
+}
+
+func notifyChannelRecoveredWeCom(channelID int, channelName string) {
+	content := fmt.Sprintf(
+		"[渠道自动恢复]\n站点：%s\n渠道：%s (#%d)\n时间：%s",
+		common.SystemName, channelName, channelID, time.Now().Format(time.DateTime),
+	)
+	if err := NotifyChannelWeComBot(content); err != nil {
+		common.SysError("failed to send channel recovered WeCom notification: " + err.Error())
 	}
 }
 

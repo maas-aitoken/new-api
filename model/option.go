@@ -61,6 +61,9 @@ func InitOptionMap() {
 	common.OptionMap["TurnstileCheckEnabled"] = strconv.FormatBool(common.TurnstileCheckEnabled)
 	common.OptionMap["RegisterEnabled"] = strconv.FormatBool(common.RegisterEnabled)
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
+	common.OptionMap["AutomaticDisableFailureRateEnabled"] = strconv.FormatBool(common.AutomaticDisableFailureRateEnabled)
+	common.OptionMap["AutomaticDisableFailureRateWindowMinutes"] = strconv.Itoa(common.AutomaticDisableFailureRateWindowMinutes)
+	common.OptionMap["AutomaticDisableFailureRateThreshold"] = strconv.Itoa(common.AutomaticDisableFailureRateThreshold)
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	common.OptionMap["LogConsumeEnabled"] = strconv.FormatBool(common.LogConsumeEnabled)
 	common.OptionMap["DisplayInCurrencyEnabled"] = strconv.FormatBool(common.DisplayInCurrencyEnabled)
@@ -641,6 +644,8 @@ func updateOptionMap(key string, value string) (err error) {
 			common.EmailAliasRestrictionEnabled = boolValue
 		case "AutomaticDisableChannelEnabled":
 			common.AutomaticDisableChannelEnabled = boolValue
+		case "AutomaticDisableFailureRateEnabled":
+			common.AutomaticDisableFailureRateEnabled = boolValue
 		case "AutomaticEnableChannelEnabled":
 			common.AutomaticEnableChannelEnabled = boolValue
 		case "UpstreamRefusalRetryEnabled":
@@ -909,6 +914,10 @@ func updateOptionMap(key string, value string) (err error) {
 	//	common.ChatLink2 = value
 	case "ChannelDisableThreshold":
 		common.ChannelDisableThreshold, _ = strconv.ParseFloat(value, 64)
+	case "AutomaticDisableFailureRateWindowMinutes":
+		common.AutomaticDisableFailureRateWindowMinutes, _ = strconv.Atoi(value)
+	case "AutomaticDisableFailureRateThreshold":
+		common.AutomaticDisableFailureRateThreshold, _ = strconv.Atoi(value)
 	case "QuotaPerUnit":
 		common.QuotaPerUnit, _ = strconv.ParseFloat(value, 64)
 	case "ChannelLockEnabledGroups":
