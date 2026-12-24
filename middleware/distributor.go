@@ -71,6 +71,8 @@ func Distribute() func(c *gin.Context) {
 		}
 
 		var channel *model.Channel
+		// 请求完全结束（含长流）后归还未提交的用户渠道限流预占，并发切换通知。
+		defer service.FinishUserChannelRPM(c)
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				service.FailAutoRouteLogOnPanic(c)
@@ -256,6 +258,8 @@ func Distribute() func(c *gin.Context) {
 						channelIDs, seen := channels[candidate]
 						if !seen {
 							channelIDs = usableChannelIDs(c, candidate, usingGroup, requestPath, model.GetEnabledChannelIDsForGroupModel)
+							// 用户渠道限流只读预判：按这次会走的自建或第三方集合估价，不计数。
+							channelIDs = service.PreviewUserChannelRPMChannels(c, candidate, usingGroup, channelIDs)
 							channels[candidate] = channelIDs
 						}
 						return channelIDs
@@ -375,11 +379,16 @@ func Distribute() func(c *gin.Context) {
 					}
 					modelRequest.Model = result.ResolvedModel
 					c.Set(ginKeyAutoRetryReroute, func() (string, *types.NewAPIError) {
+						// 上一个模型的用户渠道限流范围不能约束新候选的可用渠道（首轮没评估过的候选在这里才求渠道）；
+						// 没换成时恢复原范围，后续重试仍受它约束。
+						restoreRPMScope := service.SuspendUserChannelRPMScope(c)
 						next, found := service.ResolveAutoRetryModel(c, candidates)
 						if !found {
+							restoreRPMScope()
 							return "", nil
 						}
 						if err := patchAutoRoutedBody(c, next); err != nil {
+							restoreRPMScope()
 							return "", types.NewError(err, types.ErrorCodeInvalidRequest)
 						}
 						allowedChannels := usableChannelIDs(c, next.ResolvedModel, usingGroup, requestPath, model.GetRoutableChannelIDsForGroupModel)
@@ -391,6 +400,11 @@ func Distribute() func(c *gin.Context) {
 							if len(narrowed) != len(allowedChannels) {
 								constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterCapability, AllowedChannelIDs: narrowed})
 							}
+							allowedChannels = narrowed
+						}
+						// 同策略沿用已确认的决定，跨策略单独准入；限流拒绝直接结束请求，不再换下一个模型绕过。
+						if _, rpmErr := service.ApplyUserChannelRPM(c, next.ResolvedModel, usingGroup, allowedChannels); rpmErr != nil {
+							return "", rpmErr
 						}
 						return next.ResolvedModel, nil
 					})
@@ -435,6 +449,14 @@ func Distribute() func(c *gin.Context) {
 				}
 				capabilityGate.LogSummary(c)
 			}
+			// 用户渠道限流：在授权、路由、锁定与能力求交之后决定走自建还是第三方集合，
+			// 同一集合写入网关硬过滤和调度器白名单。业务 Key、未命中策略时原样返回。
+			scoped, rpmErr := service.ApplyUserChannelRPM(c, modelRequest.Model, usingGroup, allowedChannels)
+			if rpmErr != nil {
+				abortWithOpenAiMessage(c, rpmErr.StatusCode, rpmErr.Error(), rpmErr.GetErrorCode())
+				return
+			}
+			allowedChannels = scoped
 			if len(allowedChannels) == 0 && service.SchedulerEnforcedForRequest(c) {
 				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "no candidate endpoint", types.ErrorCodeModelNotFound)
 				return
@@ -443,7 +465,8 @@ func Distribute() func(c *gin.Context) {
 				common.SetContextKey(c, constant.ContextKeySchedulerAllowedChannelIDs, allowedChannels)
 			}
 			if service.SchedulerEnforcedForRequest(c) {
-				if preferredChannelID, found := service.GetPreferredChannelByAffinity(c, modelRequest.Model, usingGroup); found {
+				if preferredChannelID, found := service.GetPreferredChannelByAffinity(c, modelRequest.Model, usingGroup); found &&
+					(!service.UserChannelRPMScopeActive(c) || slices.Contains(allowedChannels, preferredChannelID)) {
 					common.SetContextKey(c, constant.ContextKeySchedulerAffinityChannelID, preferredChannelID)
 				}
 				if err := service.RunSchedulerShadow(c, modelRequest.Model, usingGroup); err != nil {
@@ -461,6 +484,12 @@ func Distribute() func(c *gin.Context) {
 					candidate, found := service.SchedulerCandidateForInitial(c)
 					if !found {
 						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "scheduler returned no usable candidate", types.ErrorCodeModelNotFound)
+						return
+					}
+					// 调度器只能在白名单内排序；越界候选是契约异常，不发送、不跳出授权集兜底。
+					if service.UserChannelRPMScopeActive(c) && !slices.Contains(allowedChannels, candidate.ChannelID) {
+						service.RecordUserChannelRPMSchedulerOutOfScope(c, candidate.ChannelID)
+						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, fmt.Sprintf("scheduler candidate channel %d is outside the allowed channels", candidate.ChannelID), service.ErrorCodeUserChannelRPMScopeViolation)
 						return
 					}
 					candidateChannel, candidateErr := model.GetChannelById(candidate.ChannelID, true)
@@ -504,6 +533,13 @@ func Distribute() func(c *gin.Context) {
 		if pinned || (shouldSelectChannel && channel == nil) {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
+			// 固定到受限自建渠道的个人请求同样计数；固定渠道不能改道，超限只能拒绝。
+			if pinned && shouldSelectChannel {
+				if _, rpmErr := service.ApplyUserChannelRPM(c, modelRequest.Model, usingGroup, []int{pin.ChannelId}); rpmErr != nil {
+					abortWithOpenAiMessage(c, rpmErr.StatusCode, rpmErr.Error(), rpmErr.GetErrorCode())
+					return
+				}
+			}
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
 					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {

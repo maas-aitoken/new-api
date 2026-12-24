@@ -518,6 +518,9 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
+	if rpmErr := service.UserChannelRPMBeforeUpstream(c); rpmErr != nil {
+		return nil, rpmErr
+	}
 	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
 	if err != nil {
 		statusCode := http.StatusInternalServerError
@@ -573,6 +576,11 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			policy.Protocol,
 			policy.Shards,
 			policy.String())
+	}
+
+	// 用户渠道限流的发送边界：本地准备已完成，还没写客户端字节、没启动 SSE 保活；拒绝时按协议返回 429/503。
+	if rpmErr := service.UserChannelRPMBeforeUpstream(c); rpmErr != nil {
+		return nil, rpmErr
 	}
 
 	if info.IsStream {

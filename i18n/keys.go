@@ -164,6 +164,25 @@ const (
 	MsgQuotaTierLocked = "quota.tier_locked"
 
 	MsgNotifyTokenDailySpend = "notify.token_daily_spend"
+
+	// User channel rate limit: notices to the employee, in DEFAULT_LANGUAGE.
+	MsgNotifyUserChannelRPMWarningFallback = "notify.user_channel_rpm_warning_fallback"
+	MsgNotifyUserChannelRPMWarningSelfOnly = "notify.user_channel_rpm_warning_self_only"
+	MsgNotifyUserChannelRPMSwitched        = "notify.user_channel_rpm_switched"
+	MsgUserChannelRPMDurationMinutes       = "user_channel_rpm.duration_minutes"
+	MsgUserChannelRPMDurationSeconds       = "user_channel_rpm.duration_seconds"
+)
+
+// User channel rate limit: errors returned to AI clients.
+const (
+	MsgUserChannelRPMExceeded             = "user_channel_rpm.exceeded"
+	MsgUserChannelRPMHold                 = "user_channel_rpm.hold"
+	MsgUserChannelRPMBusy                 = "user_channel_rpm.busy"
+	MsgUserChannelRPMFallbackUnavailable  = "user_channel_rpm.fallback_unavailable"
+	MsgUserChannelRPMSelfUnavailable      = "user_channel_rpm.self_unavailable"
+	MsgUserChannelRPMUnavailable          = "user_channel_rpm.unavailable"
+	MsgUserChannelRPMScopeViolation       = "user_channel_rpm.scope_violation"
+	MsgUserChannelRPMWebSocketUnsupported = "user_channel_rpm.websocket_unsupported"
 )
 
 // Resource pool water level notices sent to the WeCom group bot, in

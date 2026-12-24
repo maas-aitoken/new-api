@@ -59,6 +59,10 @@ const (
 	// the quota already billed to the key this month.
 	ContextKeyTokenMonthlyQuotaLimit ContextKey = "token_monthly_quota_limit"
 	ContextKeyTokenGrantedGroups     ContextKey = "token_granted_groups"
+	// ContextKeyUserChannelRPMAffinityScope is "fallback" while the user channel
+	// rate limit sends a personal request to fallback channels; affinity then uses
+	// separate keys, so the self-built binding is kept.
+	ContextKeyUserChannelRPMAffinityScope ContextKey = "user_channel_rpm_affinity_scope"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"
