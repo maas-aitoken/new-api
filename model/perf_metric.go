@@ -7,12 +7,18 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// PerfMetric stores aggregated relay performance metrics for the model square.
+// PerfMetricSourceTask identifies samples recorded by async task flows.
+// Relay attempts are not stored here; their metrics come from relay_attempts.
+const PerfMetricSourceTask = "task"
+
+// PerfMetric stores aggregated performance metrics for the model square.
+// Relay samples are served from relay_attempts; this table holds task samples.
 type PerfMetric struct {
 	Id             int    `json:"id" gorm:"primaryKey"`
 	ModelName      string `json:"model_name" gorm:"size:128;uniqueIndex:idx_perf_model_group_bucket,priority:1"`
 	Group          string `json:"group" gorm:"column:group;size:64;uniqueIndex:idx_perf_model_group_bucket,priority:2"`
 	BucketTs       int64  `json:"bucket_ts" gorm:"uniqueIndex:idx_perf_model_group_bucket,priority:3;index:idx_perf_bucket_ts"`
+	Source         string `json:"source" gorm:"size:32;index:idx_perf_source"`
 	RequestCount   int64  `json:"-" gorm:"default:0"`
 	SuccessCount   int64  `json:"-" gorm:"default:0"`
 	TotalLatencyMs int64  `json:"-" gorm:"default:0"`
@@ -20,6 +26,12 @@ type PerfMetric struct {
 	TtftCount      int64  `json:"-" gorm:"default:0"`
 	OutputTokens   int64  `json:"-" gorm:"default:0"`
 	GenerationMs   int64  `json:"-" gorm:"default:0"`
+}
+
+// perfMetricUpsertExpr adds the new sample to an existing task bucket, but
+// replaces a legacy bucket whose counts mixed relay and task samples.
+func perfMetricUpsertExpr(column string) string {
+	return "CASE WHEN COALESCE(perf_metrics.source, '') = ? THEN perf_metrics." + column + " + ? ELSE ? END"
 }
 
 func (PerfMetric) TableName() string {
@@ -30,28 +42,36 @@ func UpsertPerfMetric(metric *PerfMetric) error {
 	if metric == nil || metric.RequestCount == 0 {
 		return nil
 	}
+	if metric.Source == "" {
+		metric.Source = PerfMetricSourceTask
+	}
+	// source is assigned last: MySQL evaluates ON DUPLICATE KEY UPDATE
+	// assignments left to right, and the counter expressions read the old
+	// source to decide between adding and replacing.
+	updates := clause.Set{
+		{Column: clause.Column{Name: "request_count"}, Value: gorm.Expr(perfMetricUpsertExpr("request_count"), metric.Source, metric.RequestCount, metric.RequestCount)},
+		{Column: clause.Column{Name: "success_count"}, Value: gorm.Expr(perfMetricUpsertExpr("success_count"), metric.Source, metric.SuccessCount, metric.SuccessCount)},
+		{Column: clause.Column{Name: "total_latency_ms"}, Value: gorm.Expr(perfMetricUpsertExpr("total_latency_ms"), metric.Source, metric.TotalLatencyMs, metric.TotalLatencyMs)},
+		{Column: clause.Column{Name: "ttft_sum_ms"}, Value: gorm.Expr(perfMetricUpsertExpr("ttft_sum_ms"), metric.Source, metric.TtftSumMs, metric.TtftSumMs)},
+		{Column: clause.Column{Name: "ttft_count"}, Value: gorm.Expr(perfMetricUpsertExpr("ttft_count"), metric.Source, metric.TtftCount, metric.TtftCount)},
+		{Column: clause.Column{Name: "output_tokens"}, Value: gorm.Expr(perfMetricUpsertExpr("output_tokens"), metric.Source, metric.OutputTokens, metric.OutputTokens)},
+		{Column: clause.Column{Name: "generation_ms"}, Value: gorm.Expr(perfMetricUpsertExpr("generation_ms"), metric.Source, metric.GenerationMs, metric.GenerationMs)},
+		{Column: clause.Column{Name: "source"}, Value: metric.Source},
+	}
 	return DB.Clauses(clause.OnConflict{
 		Columns: []clause.Column{
 			{Name: "model_name"},
 			{Name: "group"},
 			{Name: "bucket_ts"},
 		},
-		DoUpdates: clause.Assignments(map[string]any{
-			"request_count":    gorm.Expr("perf_metrics.request_count + ?", metric.RequestCount),
-			"success_count":    gorm.Expr("perf_metrics.success_count + ?", metric.SuccessCount),
-			"total_latency_ms": gorm.Expr("perf_metrics.total_latency_ms + ?", metric.TotalLatencyMs),
-			"ttft_sum_ms":      gorm.Expr("perf_metrics.ttft_sum_ms + ?", metric.TtftSumMs),
-			"ttft_count":       gorm.Expr("perf_metrics.ttft_count + ?", metric.TtftCount),
-			"output_tokens":    gorm.Expr("perf_metrics.output_tokens + ?", metric.OutputTokens),
-			"generation_ms":    gorm.Expr("perf_metrics.generation_ms + ?", metric.GenerationMs),
-		}),
+		DoUpdates: updates,
 	}).Create(metric).Error
 }
 
 func GetPerfMetrics(modelName string, group string, startTs int64, endTs int64) ([]PerfMetric, error) {
 	var metrics []PerfMetric
 	query := DB.Model(&PerfMetric{}).
-		Where("model_name = ? AND bucket_ts >= ? AND bucket_ts <= ?", modelName, startTs, endTs)
+		Where("model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND source = ?", modelName, startTs, endTs, PerfMetricSourceTask)
 	if group != "" {
 		query = query.Where(commonGroupCol+" = ?", group)
 	}
@@ -82,7 +102,7 @@ func GetPerfMetricsSummaryAll(startTs int64, endTs int64, groups []string) ([]Pe
 	var summaries []PerfMetricSummary
 	query := DB.Model(&PerfMetric{}).
 		Select("model_name, SUM(request_count) as request_count, SUM(success_count) as success_count, SUM(total_latency_ms) as total_latency_ms, SUM(output_tokens) as output_tokens, SUM(generation_ms) as generation_ms").
-		Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
+		Where("bucket_ts >= ? AND bucket_ts <= ? AND source = ?", startTs, endTs, PerfMetricSourceTask)
 	if groups != nil {
 		if len(groups) == 0 {
 			return summaries, nil
@@ -97,15 +117,29 @@ func GetPerfMetricsSummaryAll(startTs int64, endTs int64, groups []string) ([]Pe
 }
 
 func GetPerfMetricsSummaryBucketsAll(startTs int64, endTs int64, groups []string) ([]PerfMetricSummaryBucket, error) {
+	return getPerfMetricsSummaryBuckets(startTs, endTs, groups, nil)
+}
+
+func GetPerfMetricsSummaryBucketsForModels(startTs int64, endTs int64, groups, models []string) ([]PerfMetricSummaryBucket, error) {
+	if models != nil && len(models) == 0 {
+		return nil, nil
+	}
+	return getPerfMetricsSummaryBuckets(startTs, endTs, groups, models)
+}
+
+func getPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups, models []string) ([]PerfMetricSummaryBucket, error) {
 	var summaries []PerfMetricSummaryBucket
 	query := DB.Model(&PerfMetric{}).
 		Select("model_name, bucket_ts, SUM(request_count) as request_count, SUM(success_count) as success_count, SUM(total_latency_ms) as total_latency_ms, SUM(output_tokens) as output_tokens, SUM(generation_ms) as generation_ms").
-		Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
+		Where("bucket_ts >= ? AND bucket_ts <= ? AND source = ?", startTs, endTs, PerfMetricSourceTask)
 	if groups != nil {
 		if len(groups) == 0 {
 			return summaries, nil
 		}
 		query = query.Where(commonGroupCol+" IN ?", groups)
+	}
+	if len(models) > 0 {
+		query = query.Where("model_name IN ?", models)
 	}
 	err := query.
 		Group("model_name, bucket_ts").
@@ -124,7 +158,7 @@ func GetRecentPerfMetricSuccessBuckets(modelName string, startTs int64, endTs in
 	const hourBucket = "bucket_ts - (bucket_ts % 3600)"
 	query := DB.Model(&PerfMetric{}).
 		Select("model_name, "+hourBucket+" AS bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count").
-		Where("model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0", modelName, startTs, endTs)
+		Where("model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0 AND source = ?", modelName, startTs, endTs, PerfMetricSourceTask)
 	if groups != nil {
 		query = query.Where(commonGroupCol+" IN ?", groups)
 	}
