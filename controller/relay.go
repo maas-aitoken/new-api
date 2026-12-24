@@ -454,6 +454,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			if outcome != attemptlog.OutcomeClientCancelled {
 				service.ResetChannelModelFailureConsecutive(channel.Id, relayInfo.OriginModelName)
+				service.ResetAllChannelErrorAlertRuleConsecutive(channel.Id, relayInfo.OriginModelName)
 			}
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil

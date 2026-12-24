@@ -213,7 +213,7 @@ func UpdateOption(c *gin.Context) {
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
 	switch option.Key {
-	case "monitor_setting.channel_model_circuit_breaker_enabled", "monitor_setting.channel_model_recovery_enabled":
+	case "monitor_setting.channel_model_circuit_breaker_enabled", "monitor_setting.channel_model_recovery_enabled", "monitor_setting.channel_error_alert_rules_enabled", "monitor_setting.channel_error_alert_rules_allow_disable":
 		if _, parseErr := strconv.ParseBool(option.Value.(string)); parseErr != nil {
 			common.ApiErrorMsg(c, "渠道模型熔断开关必须是布尔值")
 			return
@@ -230,6 +230,13 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorMsg(c, parseErr.Error())
 			return
 		}
+	case "monitor_setting.channel_error_alert_rules":
+		_, normalized, parseErr := operation_setting.ParseChannelErrorAlertRules(option.Value.(string))
+		if parseErr != nil {
+			common.ApiErrorMsg(c, parseErr.Error())
+			return
+		}
+		option.Value = normalized
 	case "monitor_setting.channel_model_wecom_bot_enabled":
 		enabled, parseErr := strconv.ParseBool(option.Value.(string))
 		if parseErr != nil {

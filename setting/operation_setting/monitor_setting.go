@@ -22,6 +22,9 @@ type MonitorSetting struct {
 	ChannelErrorThreshold                int     `json:"channel_error_threshold"`
 	ChannelErrorConsecutiveThreshold     int     `json:"channel_error_consecutive_threshold"`
 	ChannelErrorStatusCodes              string  `json:"channel_error_status_codes"`
+	ChannelErrorAlertRules               string  `json:"channel_error_alert_rules"`
+	ChannelErrorAlertRulesEnabled        bool    `json:"channel_error_alert_rules_enabled"`
+	ChannelErrorAlertRulesAllowDisable   bool    `json:"channel_error_alert_rules_allow_disable"`
 	ChannelModelRecoveryEnabled          bool    `json:"channel_model_recovery_enabled"`
 	ChannelModelRecoverySuccessThreshold int     `json:"channel_model_recovery_success_threshold"`
 	ChannelModelRecoveryDelayMinutes     int     `json:"channel_model_recovery_delay_minutes"`
@@ -74,6 +77,9 @@ var monitorSetting = MonitorSetting{
 	ChannelErrorThreshold:                DefaultChannelErrorThreshold,
 	ChannelErrorConsecutiveThreshold:     DefaultChannelErrorConsecutiveThreshold,
 	ChannelErrorStatusCodes:              DefaultChannelErrorStatusCodes,
+	ChannelErrorAlertRules:               "",
+	ChannelErrorAlertRulesEnabled:        false,
+	ChannelErrorAlertRulesAllowDisable:   false,
 	ChannelModelRecoveryEnabled:          DefaultChannelModelRecoveryEnabled,
 	ChannelModelRecoverySuccessThreshold: DefaultChannelModelRecoverySuccessThreshold,
 	ChannelModelRecoveryDelayMinutes:     DefaultChannelModelRecoveryDelayMinutes,

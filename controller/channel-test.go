@@ -1059,19 +1059,31 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 	summary.Tested++
 
 	shouldBanChannel := false
+	alertRuleShouldDisableChannel := false
 	newAPIError := result.newAPIError
 	modelFailureThresholdReached := false
 	if newAPIError != nil {
 		shouldBanChannel = service.ShouldDisableChannel(result.newAPIError)
-		if operation_setting.IsChannelModelCircuitBreakerEnabled() && !operation_setting.IsChannelModelCircuitBreakerExcluded(channel.Id) &&
-			channel.GetAutoBan() && service.IsChannelModelFailureMatch(newAPIError) {
-			modelFailureThresholdReached = service.RecordChannelModelFailure(channel.Id, testModel)
+		breakerCanDisable := operation_setting.IsChannelModelCircuitBreakerEnabled() &&
+			!operation_setting.IsChannelModelCircuitBreakerExcluded(channel.Id) && channel.GetAutoBan()
+		alertRuleMatched, alertRuleDisableChannel := service.EvaluateChannelErrorAlertRules(
+			channel.Id, channel.Name, testModel, newAPIError, newAPIError.ErrorWithStatusCode(), allowDisable && channel.GetAutoBan(),
+		)
+		alertRuleShouldDisableChannel = alertRuleDisableChannel
+		if alertRuleMatched || alertRuleShouldDisableChannel {
 			shouldBanChannel = false
-		} else {
-			service.ResetChannelModelFailureConsecutive(channel.Id, testModel)
+		}
+		if !alertRuleShouldDisableChannel {
+			if breakerCanDisable && service.IsChannelModelFailureMatch(newAPIError) {
+				modelFailureThresholdReached = service.RecordChannelModelFailure(channel.Id, testModel)
+				shouldBanChannel = false
+			} else {
+				service.ResetChannelModelFailureConsecutive(channel.Id, testModel)
+			}
 		}
 	} else {
 		service.ResetChannelModelFailureConsecutive(channel.Id, testModel)
+		service.ResetAllChannelErrorAlertRuleConsecutive(channel.Id, testModel)
 	}
 
 	if common.AutomaticDisableChannelEnabled && !shouldBanChannel {
@@ -1093,7 +1105,10 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 		summary.Failed++
 	}
 
-	if allowDisable && isChannelEnabled && modelFailureThresholdReached && channel.GetAutoBan() {
+	if allowDisable && isChannelEnabled && alertRuleShouldDisableChannel && channel.GetAutoBan() {
+		service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError.ErrorWithStatusCode())
+		summary.Disabled++
+	} else if allowDisable && isChannelEnabled && modelFailureThresholdReached && channel.GetAutoBan() {
 		service.DisableChannelModel(channel.Id, testModel, channel.Name, newAPIError.ErrorWithStatusCode(), newAPIError.UpstreamStatusCode(), channel.GetAutoBan())
 		summary.Disabled++
 	} else if allowDisable && isChannelEnabled && shouldBanChannel && channel.GetAutoBan() {

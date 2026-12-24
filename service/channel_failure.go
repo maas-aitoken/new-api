@@ -115,6 +115,9 @@ func ClearChannelModelFailureCountersByChannelIDs(channelIDs []int) error {
 		}
 	}
 	channelFailureStates.Unlock()
+	if err := ClearChannelErrorAlertRuleStatesByChannelIDs(channelIDs); err != nil {
+		return err
+	}
 
 	if !common.RedisEnabled || common.RDB == nil {
 		return nil
@@ -152,6 +155,9 @@ func ClearChannelModelFailureCounters(channelID int, modelName string) {
 	channelFailureStates.Lock()
 	delete(channelFailureStates.values, key)
 	channelFailureStates.Unlock()
+	if err := ClearChannelErrorAlertRuleStates(channelID, modelName); err != nil {
+		common.SysLog(fmt.Sprintf("failed to clear channel error alert rule state in Redis: channel_id=%d, model=%s, error=%v", channelID, modelName, err))
+	}
 
 	if common.RedisEnabled && common.RDB != nil {
 		for _, kind := range []string{"window", "consecutive"} {
@@ -166,6 +172,9 @@ func ClearAllChannelModelFailureCounters() error {
 	channelFailureStates.Lock()
 	channelFailureStates.values = make(map[channelModelFailureKey]channelFailureState)
 	channelFailureStates.Unlock()
+	if err := ClearAllChannelErrorAlertRuleStates(); err != nil {
+		return err
+	}
 
 	if !common.RedisEnabled || common.RDB == nil {
 		return nil
