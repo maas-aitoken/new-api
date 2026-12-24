@@ -12,6 +12,7 @@ const (
 	clickHouseLogsReadTable              = "view_logs_distri"
 	clickHouseLogsReadTableExpr          = "`view_logs_distri` AS `logs`"
 	clickHouseRelayAttemptsWriteTable    = "buffer_relay_attempts"
+	clickHouseRelayAttemptsReadTable     = "view_relay_attempts_distri"
 	clickHouseCapabilityEventsReadTable  = "view_capability_gate_events_distri"
 	clickHouseAutoRouteLogsReadTable     = "view_auto_route_logs_distri"
 	clickHouseAutoRouteFeedbackReadTable = "view_auto_route_feedbacks_distri"
@@ -55,6 +56,13 @@ func relayAttemptWriteDB() *gorm.DB {
 		return LOG_DB.Table(clickHouseRelayAttemptsWriteTable)
 	}
 	return LOG_DB
+}
+
+func relayAttemptReadDB() *gorm.DB {
+	if clickHouseRWSplitEnabled() {
+		return LOG_DB.Table(clickHouseRelayAttemptsReadTable)
+	}
+	return LOG_DB.Table("relay_attempts")
 }
 
 func capabilityGateEventReadDB() *gorm.DB {

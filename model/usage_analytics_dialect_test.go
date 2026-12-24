@@ -30,8 +30,10 @@ func useDialectAnalyticsDB(t *testing.T, mainDB, logDB *gorm.DB, dbType common.D
 	})
 
 	require.NoError(t, mainDB.AutoMigrate(&User{}, &Channel{}, &Token{}, &QuotaData{}, &Log{}))
-	if logDB != mainDB {
-		require.NoError(t, logDB.AutoMigrate(&Log{}))
+	if logDB == mainDB {
+		require.NoError(t, mainDB.AutoMigrate(&RelayAttempt{}))
+	} else {
+		require.NoError(t, logDB.AutoMigrate(&Log{}, &RelayAttempt{}))
 	}
 }
 
@@ -98,40 +100,39 @@ func runUsageAnalyticsDialectSuite(t *testing.T, dbType common.DatabaseType, mai
 func testModelAvailabilityOnLogDB(t *testing.T) {
 	clearDialectTestLogs(t)
 	t.Cleanup(func() { clearDialectTestLogs(t) })
-	streamError := common.MapToJsonStr(map[string]interface{}{"stream_status": map[string]interface{}{"status": "error"}})
-	streamOk := common.MapToJsonStr(map[string]interface{}{"stream_status": map[string]interface{}{"status": "ok"}})
-	require.NoError(t, LOG_DB.Create(&[]Log{
-		{RequestId: "retry", Type: LogTypeError, ModelName: "m-retry", CreatedAt: 1100},
-		{RequestId: "retry", Type: LogTypeError, ModelName: "m-retry", CreatedAt: 1101},
-		{RequestId: "retry", Type: LogTypeConsume, ModelName: "m-retry", CreatedAt: 1102, PromptTokens: 10, CompletionTokens: 5},
-		{RequestId: "fail", Type: LogTypeError, ModelName: "m-fail", CreatedAt: 1200},
-		{RequestId: "fail", Type: LogTypeError, ModelName: "m-fail", CreatedAt: 1201},
-		{RequestId: "late", Type: LogTypeError, ModelName: "m-fail", CreatedAt: 1990},
-		{RequestId: "late", Type: LogTypeConsume, ModelName: "m-fail", CreatedAt: 2040},
-		{RequestId: "stream-error", Type: LogTypeConsume, ModelName: "m-stream", CreatedAt: 1300, PromptTokens: 3, CompletionTokens: 4, Other: streamError},
-		{RequestId: "stream-ok", Type: LogTypeConsume, ModelName: "m-stream", CreatedAt: 1301, PromptTokens: 1, CompletionTokens: 2, Other: streamOk},
-		{RequestId: "legacy", Type: LogTypeConsume, ModelName: "m-stream", CreatedAt: 1302, PromptTokens: 5},
-		{RequestId: "not-json", Type: LogTypeConsume, ModelName: "m-stream", CreatedAt: 1303, Other: "not json"},
-		{RequestId: "refund", Type: LogTypeRefund, ModelName: "m-stream", CreatedAt: 1500},
+	inputTokens := int32(10)
+	outputTokens := int32(5)
+	require.NoError(t, LOG_DB.Create(&[]RelayAttempt{
+		{ModelName: "m-ok", CreatedAt: 1100, Ok: true, InputTokensActual: &inputTokens, OutputTokensActual: &outputTokens},
+		{ModelName: "m-fail", CreatedAt: 1200, Ok: false, OutcomeCode: "upstream_5xx"},
+		{ModelName: "m-fault", CreatedAt: 1300, Ok: false, OutcomeCode: "invalid_request", InternalErrCode: "400"},
+		{ModelName: "m-auto", CreatedAt: 1400, Ok: false, OutcomeCode: "invalid_request", InternalErrCode: "400", AutoRouted: true},
 	}).Error)
 
 	models, err := queryModelAvailability(1000, 2000)
 	require.NoError(t, err)
 	assert.Equal(t, []ModelAvailability{
-		{ModelName: "m-fail", FailedCount: 1, LastCalledAt: 1201},
-		{ModelName: "m-retry", SuccessCount: 1, TotalTokens: 15, LastCalledAt: 1102},
-		{ModelName: "m-stream", SuccessCount: 3, StreamErrorCount: 1, TotalTokens: 15, LastCalledAt: 1303},
+		{ModelName: "m-auto", FailedCount: 1, LastCalledAt: 1400},
+		{ModelName: "m-fail", FailedCount: 1, LastCalledAt: 1200},
+		{ModelName: "m-fault", ClientFaultCount: 1, LastCalledAt: 1300},
+		{ModelName: "m-ok", SuccessCount: 1, TotalTokens: 15, LastCalledAt: 1100},
 	}, models)
 }
 
 // ClickHouse DELETE is asynchronous; TRUNCATE keeps test cleanup synchronous.
 func clearDialectTestLogs(t *testing.T) {
 	t.Helper()
-	statement := "DELETE FROM logs"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		statement = "TRUNCATE TABLE logs"
+		require.NoError(t, LOG_DB.Exec("TRUNCATE TABLE logs").Error)
+		if LOG_DB.Migrator().HasTable(&RelayAttempt{}) {
+			require.NoError(t, LOG_DB.Exec("TRUNCATE TABLE relay_attempts").Error)
+		}
+	} else {
+		require.NoError(t, LOG_DB.Exec("DELETE FROM logs").Error)
+		if LOG_DB.Migrator().HasTable(&RelayAttempt{}) {
+			require.NoError(t, LOG_DB.Exec("DELETE FROM relay_attempts").Error)
+		}
 	}
-	require.NoError(t, LOG_DB.Exec(statement).Error)
 	resetIselfMoveCache()
 }
 
