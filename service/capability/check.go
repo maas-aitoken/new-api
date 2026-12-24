@@ -98,6 +98,13 @@ func Evaluate(spec Spec, needs *Needs) []Violation {
 			add("tools.builtin", tool, spec.Tools.Builtin)
 		}
 	}
+	if len(spec.Tools.Types) > 0 {
+		for _, toolType := range needs.ToolTypes {
+			if !containsValue(spec.Tools.Types, toolType) {
+				add("tools.types", toolType, spec.Tools.Types)
+			}
+		}
+	}
 
 	if needs.JSONMode && !Supports(spec.Structured.JSONMode) {
 		add("structured_output.json_mode", true, false)

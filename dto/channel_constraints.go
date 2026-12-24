@@ -3,15 +3,13 @@ package dto
 type ChannelPinSource string
 
 const (
-	PinSourceToken       ChannelPinSource = "token"
-	PinSourceTokenConfig ChannelPinSource = "token_config"
-	PinSourceOriginTask  ChannelPinSource = "origin_task"
+	PinSourceToken      ChannelPinSource = "token"
+	PinSourceOriginTask ChannelPinSource = "origin_task"
 )
 
 const (
-	PinRankToken       = 0
-	PinRankTokenConfig = 5
-	PinRankOriginTask  = 10
+	PinRankToken      = 0
+	PinRankOriginTask = 10
 )
 
 type PinRetryMode int
@@ -45,6 +43,9 @@ const (
 	// FilterCapability 把候选渠道限制在能力判定通过的集合内。
 	// 与其它过滤器一样由请求级约束驱动，因此重试也沿用同一条过滤链。
 	FilterCapability ChannelFilterKind = "capability"
+	// FilterUserChannelRPM 是用户渠道限流这一次决定的硬范围（自建或第三方集合），与发给调度器的
+	// allowed_channel_ids 相同。换模型重建能力过滤时不会被清掉，只由本功能替换。
+	FilterUserChannelRPM ChannelFilterKind = "user_channel_rpm"
 )
 
 type ChannelFilter struct {
@@ -53,7 +54,7 @@ type ChannelFilter struct {
 	TaskPluginKey          string
 	TaskPluginKeys         []string
 	TaskPluginChannelTypes []int
-	// AllowedChannelIDs 仅 FilterCapability 使用；nil 表示本次请求没有能力约束。
+	// AllowedChannelIDs 供 FilterCapability 与 FilterUserChannelRPM 使用；nil 表示没有这类约束。
 	AllowedChannelIDs []int
 	// TaskPluginRelayOnly excludes endpoint candidates after an ordinary relay
 	// channel wins selection, so retries keep using the same protocol handler.

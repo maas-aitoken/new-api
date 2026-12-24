@@ -94,6 +94,10 @@ async function renderPolicies(path: string) {
     }),
     createRoute({
       getParentRoute: () => authenticated,
+      path: '/request-processing',
+    }),
+    createRoute({
+      getParentRoute: () => authenticated,
       path: '/system-settings/operations/$section',
       beforeLoad: OperationsRoute.options.beforeLoad as PolicyBeforeLoad,
     }),
@@ -123,9 +127,6 @@ beforeEach(() => {
     AutomaticDisableChannelEnabled: true,
     AutomaticEnableChannelEnabled: true,
     'monitor_setting.auto_test_channel_enabled': true,
-    CheckSensitiveEnabled: true,
-    CheckSensitiveOnPromptEnabled: true,
-    SensitiveWords: 'blocked',
     'channel_affinity_setting.rules': JSON.stringify([
       {
         name: 'Existing session rule',
@@ -190,7 +191,6 @@ describe('request policy settings', () => {
   it.each([
     ['retry', 'Save Changes'],
     ['health', 'Save Changes'],
-    ['filtering', 'Save sensitive words'],
     ['affinity', 'Save Changes'],
   ])(
     'opening %s and saving unchanged values does not write options',
@@ -231,39 +231,88 @@ describe('request policy settings', () => {
     }
   )
 
-  it('turning filtering off preserves the prompt switch and keyword list', async () => {
-    await renderPolicies('/system-settings/request-policies/filtering')
-    await userEvent.click(
-      await screen.findByRole('switch', { name: 'Enable filtering' })
+  it('saving a changed failure rate gate writes only that option', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    fireEvent.change(
+      await screen.findByRole('spinbutton', {
+        name: 'Failure rate gate (%)',
+      }),
+      { target: { value: '80' } }
     )
-    const prompt = screen.getByRole('switch', { name: 'Inspect user prompts' })
-    expect(prompt).toHaveAttribute('aria-disabled', 'true')
-    expect(prompt).toBeChecked()
-    expect(
-      screen.getByRole('textbox', { name: 'Blocked keywords' })
-    ).toHaveValue('blocked')
-    await userEvent.click(
-      screen.getByRole('button', { name: 'Save sensitive words' })
-    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() =>
       expect(api.patch).toHaveBeenCalledExactlyOnceWith(
         '/api/option/request_policy',
-        { options: { CheckSensitiveEnabled: 'false' } }
+        { options: { AutomaticDisableFailureRateThreshold: '80' } }
       )
     )
   })
 
-  it('refreshing another policy keeps unsaved filter text', async () => {
-    await renderPolicies('/system-settings/request-policies/filtering')
-    const keywords = await screen.findByRole('textbox', {
-      name: 'Blocked keywords',
+  it('turning on one auto-disable rule turns the other off and saves both', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    const statusSwitch = await screen.findByRole('switch', {
+      name: 'Disable by failure status or keyword',
     })
-    fireEvent.change(keywords, { target: { value: 'unsaved' } })
-    settings.RetryTimes = 5
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: ['system-options'] })
+    const rateSwitch = screen.getByRole('switch', {
+      name: 'Disable by failure rate',
     })
-    expect(keywords).toHaveValue('unsaved')
+    expect(statusSwitch).toBeChecked()
+    await userEvent.click(rateSwitch)
+    expect(statusSwitch).not.toBeChecked()
+    expect(rateSwitch).toBeChecked()
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        {
+          options: {
+            AutomaticDisableChannelEnabled: 'false',
+            AutomaticDisableFailureRateEnabled: 'true',
+          },
+        }
+      )
+    )
+  })
+
+  it('channel health WeCom bot saves its own options with the switch last', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    await userEvent.click(
+      await screen.findByRole('switch', {
+        name: 'Enable WeCom bot notifications',
+      })
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    expect(
+      await screen.findByText(
+        'Webhook Key is required before enabling notifications'
+      )
+    ).toBeVisible()
+    expect(api.put).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByPlaceholderText('Enter new key to update'), {
+      target: { value: 'health-key' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(api.put).mock.calls.map((call) => call[1])).toEqual([
+      {
+        key: 'monitor_setting.channel_wecom_bot_webhook_key',
+        value: 'health-key',
+      },
+      { key: 'monitor_setting.channel_wecom_bot_enabled', value: true },
+    ])
+    expect(api.patch).not.toHaveBeenCalled()
+  })
+
+  it('failure rate gate outside 1-100 is rejected', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    const gate = await screen.findByRole('spinbutton', {
+      name: 'Failure rate gate (%)',
+    })
+    fireEvent.change(gate, { target: { value: '101' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(gate).toHaveAttribute('aria-invalid', 'true'))
+    expect(api.patch).not.toHaveBeenCalled()
   })
 
   it('invalid retry status ranges show validation and do not write options', async () => {
@@ -350,9 +399,21 @@ describe('request policy settings', () => {
   })
 
   it.each([
+    '/system-settings/security/sensitive-words',
+    '/system-settings/request-policies/filtering',
+  ])(
+    '%s opens request processing, where sensitive words live now',
+    async (path) => {
+      const router = await renderPolicies(path)
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe('/request-processing')
+      )
+    }
+  )
+
+  it.each([
     ['/system-settings/models/channel-affinity', 'routing'],
     ['/system-settings/models/routing-reliability', 'routing'],
-    ['/system-settings/security/sensitive-words', 'filtering'],
     ['/system-settings/operations/monitoring', 'health'],
     ['/system-settings/request-policies/', 'routing'],
     ['/system-settings/request-policies/unknown', 'routing'],

@@ -82,8 +82,11 @@ services:
       - SSO_USER_LIST_API_URL=${SSO_USER_LIST_API_URL:-}
       - SSO_USER_LIST_PLATFORM_ID=${SSO_USER_LIST_PLATFORM_ID:-}
       - SSO_USER_LIST_SECRET=${SSO_USER_LIST_SECRET:-}
-      # Quota notices to the cloud platform; PLATID is sent as the platId header
+      # Staff notices to the cloud platform: two endpoints on the same service,
+      # both authenticated by PLATID, which is sent as the platId header.
+      # An empty URL turns that group of notices off.
       - QUOTA_INCREASE_NOTIFY_URL=${QUOTA_INCREASE_NOTIFY_URL:-}
+      - TOKEN_SPEND_NOTIFY_URL=${TOKEN_SPEND_NOTIFY_URL:-}
       - QUOTA_INCREASE_NOTIFY_PLATID=${QUOTA_INCREASE_NOTIFY_PLATID:-}
 
     depends_on:

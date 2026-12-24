@@ -84,12 +84,12 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"request_policy_setting.mode": "off"}), "the removed mode switch is not a policy option")
 			assert.False(t, CurrentRequestPolicy().Affinity.Rules[0].SkipRetryOnFailure)
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"])
-			loadOptionsFromDatabase()
-			loadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "legacy rule JSON survives reloads without dropping extension fields")
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "strict"}))
-			loadOptionsFromDatabase()
-			loadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode)
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "a global mode never rewrites rule fields")
 			snapshot := CurrentRequestPolicy()
@@ -115,8 +115,41 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			option = Option{}
 			require.NoError(t, db.Where(map[string]any{"key": "RetryTimes"}).First(&option).Error)
 			assert.Equal(t, "2", option.Value)
-			loadOptionsFromDatabase()
+			LoadOptionsFromDatabase()
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode, "a failed save keeps the persisted global mode")
 		})
 	}
+}
+
+func TestRequestPolicyValidatesFailureRateSettings(t *testing.T) {
+	snapshot, err := BuildRequestPolicy(map[string]string{
+		"AutomaticDisableFailureRateEnabled":       "true",
+		"AutomaticDisableFailureRateWindowMinutes": "15",
+		"AutomaticDisableFailureRateThreshold":     "80",
+	})
+	require.NoError(t, err)
+	assert.True(t, snapshot.FailureRateDisable)
+	assert.Equal(t, "15", snapshot.Options["AutomaticDisableFailureRateWindowMinutes"])
+	assert.Equal(t, "80", snapshot.Options["AutomaticDisableFailureRateThreshold"])
+
+	for _, invalid := range []map[string]string{
+		{"AutomaticDisableFailureRateEnabled": "maybe"},
+		{
+			"AutomaticDisableChannelEnabled":     "true",
+			"AutomaticDisableFailureRateEnabled": "true",
+		},
+		{"AutomaticDisableFailureRateWindowMinutes": "0"},
+		{"AutomaticDisableFailureRateWindowMinutes": "1.5"},
+		{"AutomaticDisableFailureRateThreshold": "0"},
+		{"AutomaticDisableFailureRateThreshold": "101"},
+		{"AutomaticDisableFailureRateThreshold": "abc"},
+	} {
+		snapshot, err := BuildRequestPolicy(invalid)
+		assert.Error(t, err)
+		assert.Nil(t, snapshot)
+	}
+
+	snapshot, err = BuildRequestPolicy(nil)
+	require.NoError(t, err)
+	assert.False(t, snapshot.FailureRateDisable)
 }

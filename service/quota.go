@@ -86,21 +86,23 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 	return common.QuotaFromDecimalChecked(quota)
 }
 
-func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) error {
+// PreWssConsumeQuota charges the usage of one Realtime response and returns
+// the quota it charged.
+func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
 	// The main realtime relay accumulates usage and settles once through the
 	// BillingSession. Keep this legacy helper side-effect free whenever a
 	// session exists; otherwise response.done would be charged twice.
 	if relayInfo == nil || usage == nil || relayInfo.Billing != nil || relayInfo.PriceData.UsePrice {
-		return nil
+		return 0, nil
 	}
 	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	token, err := model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), false)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	modelName := relayInfo.OriginModelName
@@ -144,17 +146,17 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	quota = ScaleChannelBillingQuota(ctx, relayInfo, quota)
 
 	if userQuota < quota {
-		return fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(userQuota), logger.FormatQuota(quota))
+		return 0, fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(userQuota), logger.FormatQuota(quota))
 	}
 	if !token.UnlimitedQuota && token.RemainQuota < quota {
-		return fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(token.RemainQuota), logger.FormatQuota(quota))
+		return 0, fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(token.RemainQuota), logger.FormatQuota(quota))
 	}
 	err = PostConsumeQuota(relayInfo, quota, 0, false)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	logger.LogInfo(ctx, common.LogText("realtime streaming consume quota success, quota: %d", quota))
-	return nil
+	return quota, nil
 }
 
 func recordQuotaUsageObservability(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens, completionTokens, totalTokens, quota int) {
@@ -292,6 +294,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 	recordQuotaUsageObservability(ctx, relayInfo, usage.InputTokens, usage.OutputTokens, totalTokens, quota)
+	ChargeTokenTPM(ctx, relayInfo.TokenId, totalTokens)
 
 	logModel := modelName
 	logContent = append(logContent, extraContent...)
@@ -447,6 +450,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 	recordQuotaUsageObservability(ctx, relayInfo, usage.PromptTokens, usage.CompletionTokens, totalTokens, quota)
+	ChargeTokenTPM(ctx, relayInfo.TokenId, totalTokens)
 
 	logModel := billingModelName
 	logContent = append(logContent, extraContent...)
@@ -476,12 +480,23 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	relayInfo.PerformanceOutputTokens = int64(usage.CompletionTokens)
 }
 
+var ErrTokenMonthlyQuotaExhausted = common.NewMessage("Key monthly quota limit reached")
+
 func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
 	if relayInfo.IsPlayground {
 		return nil
+	}
+	if relayInfo.TokenMonthlyQuotaLimit > 0 {
+		used, err := model.TokenMonthlyUsedQuota(relayInfo.TokenId)
+		if err != nil {
+			return err
+		}
+		if used >= int64(relayInfo.TokenMonthlyQuotaLimit) {
+			return ErrTokenMonthlyQuotaExhausted
+		}
 	}
 	// 原子预扣：检查与扣减在同一操作中完成，并发请求不可能同时通过检查后超扣。
 	reserved, err := model.TryReserveTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota, relayInfo.TokenUnlimited)

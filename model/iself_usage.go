@@ -768,14 +768,16 @@ func logIselfCondition(value string) (string, []any) {
 	return "((logs.username = ? AND " + iselfLegacyCond + ") OR (" + iselfSwappedCond + " AND " + iselfColumn + " = ?))", []any{value, value}
 }
 
-// userLogCondition matches the logs a user sees: the account's own logs plus
-// the iSelf logs made for the user, or only those iSelf logs when iselfOnly.
-func userLogCondition(userID int, iselfOnly bool) (string, []any, error) {
+func userLogCondition(userID int, iselfOnly bool, memberTokenIDs []int) (string, []any, error) {
+	own, ownArgs := "logs.user_id = ?", []any{userID}
+	if len(memberTokenIDs) > 0 && !iselfOnly {
+		own, ownArgs = "logs.user_id = ? OR logs.token_id IN ?", []any{userID, memberTokenIDs}
+	}
 	if !logsHaveIselfEmail() {
 		if iselfOnly {
 			return "1 = 0", nil, nil
 		}
-		return "logs.user_id = ?", []any{userID}, nil
+		return "(" + own + ")", ownArgs, nil
 	}
 	keys, err := iselfKeysOf(userID)
 	if err != nil {
@@ -786,9 +788,9 @@ func userLogCondition(userID int, iselfOnly bool) (string, []any, error) {
 	case iselfOnly:
 		return condition, args, nil
 	case len(args) == 0:
-		return "logs.user_id = ?", []any{userID}, nil
+		return "(" + own + ")", ownArgs, nil
 	default:
-		return "(logs.user_id = ? OR " + condition + ")", append([]any{userID}, args...), nil
+		return "(" + own + " OR " + condition + ")", append(ownArgs, args...), nil
 	}
 }
 

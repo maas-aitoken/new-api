@@ -21,7 +21,7 @@ import { useTranslation } from 'react-i18next'
 import { SectionPageLayout } from '@/components/layout'
 import { RouteLogList } from '@/features/system-settings/autorouter/route-log/route-log-list'
 
-/** The current user's own routing logs; the admin keeps the full view in settings. */
+/** The routing logs, the same list the autorouter settings show. */
 export function RoutingLogs() {
   const { t } = useTranslation()
 
@@ -31,7 +31,7 @@ export function RoutingLogs() {
       <SectionPageLayout.Content>
         <div className='flex h-full min-h-0 flex-col'>
           <div className='min-h-0 flex-1 overflow-y-auto'>
-            <RouteLogList scope='self' />
+            <RouteLogList />
           </div>
         </div>
       </SectionPageLayout.Content>

@@ -45,6 +45,10 @@ export function policyLabel(t: TFunction, value: string): string {
       return t('Upstream refused before any output')
     case 'auto_model_rejected':
       return t('Upstream rejected the auto-selected model; trying another model')
+    case 'auto_next_model':
+      return t('Native retries of this model are used up; auto tries the next model')
+    case 'auto':
+      return t('Smart routing (auto)')
     case 'pinned_channel':
       return t('Fixed channel constraint')
     case 'local_rejection':

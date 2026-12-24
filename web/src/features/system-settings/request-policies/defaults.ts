@@ -17,7 +17,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { ChannelAffinitySettings } from '../general/channel-affinity/types'
-import type { SecuritySettings } from '../types'
 
 export type RetrySettings = {
   RetryTimes: number
@@ -29,6 +28,9 @@ export type RetrySettings = {
 export type HealthSettings = {
   ChannelDisableThreshold: string
   AutomaticDisableChannelEnabled: boolean
+  AutomaticDisableFailureRateEnabled: boolean
+  AutomaticDisableFailureRateWindowMinutes: number
+  AutomaticDisableFailureRateThreshold: number
   AutomaticEnableChannelEnabled: boolean
   AutomaticDisableKeywords: string
   AutomaticDisableStatusCodes: string
@@ -39,14 +41,13 @@ export type HealthSettings = {
     | 'scheduled_all'
     | 'auto_ban_only'
     | 'passive_recovery'
+  'monitor_setting.channel_wecom_bot_enabled': boolean
+  'monitor_setting.channel_wecom_bot_url': string
+  'monitor_setting.channel_wecom_bot_webhook_key_configured': boolean
+  'monitor_setting.channel_wecom_bot_contact': string
 }
-export type FilteringSettings = Pick<
-  SecuritySettings,
-  'CheckSensitiveEnabled' | 'CheckSensitiveOnPromptEnabled' | 'SensitiveWords'
->
 export type RequestPolicySettings = RetrySettings &
   HealthSettings &
-  FilteringSettings &
   Pick<ChannelAffinitySettings, keyof ChannelAffinitySettings>
 
 export const defaultRequestPolicySettings: RequestPolicySettings = {
@@ -59,6 +60,9 @@ export const defaultRequestPolicySettings: RequestPolicySettings = {
     'The selected model cannot continue this conversation',
   ChannelDisableThreshold: '',
   AutomaticDisableChannelEnabled: false,
+  AutomaticDisableFailureRateEnabled: false,
+  AutomaticDisableFailureRateWindowMinutes: 30,
+  AutomaticDisableFailureRateThreshold: 100,
   AutomaticEnableChannelEnabled: false,
   AutomaticDisableKeywords: '',
   AutomaticDisableStatusCodes: '401',
@@ -66,6 +70,11 @@ export const defaultRequestPolicySettings: RequestPolicySettings = {
   'monitor_setting.auto_test_channel_minutes': 10,
   'monitor_setting.channel_test_concurrency': 1,
   'monitor_setting.channel_test_mode': 'scheduled_all',
+  'monitor_setting.channel_wecom_bot_enabled': false,
+  'monitor_setting.channel_wecom_bot_url':
+    'https://alertplus.intsig.net/api/alarm/receive/',
+  'monitor_setting.channel_wecom_bot_webhook_key_configured': false,
+  'monitor_setting.channel_wecom_bot_contact': '',
   'channel_affinity_setting.enabled': false,
   'channel_affinity_setting.session_mode': '',
   'channel_affinity_setting.switch_on_success': true,
@@ -73,7 +82,4 @@ export const defaultRequestPolicySettings: RequestPolicySettings = {
   'channel_affinity_setting.max_entries': 100000,
   'channel_affinity_setting.default_ttl_seconds': 3600,
   'channel_affinity_setting.rules': '[]',
-  CheckSensitiveEnabled: false,
-  CheckSensitiveOnPromptEnabled: false,
-  SensitiveWords: '',
 }

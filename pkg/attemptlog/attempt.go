@@ -23,6 +23,7 @@ type RequestFeatures struct {
 	Chars          CharCounts
 	MaxTokensReq   *int
 	IsStream       bool
+	AutoRouted     bool
 	HasTools       bool
 	ToolsCount     int
 	Temperature    *float64
@@ -43,8 +44,12 @@ type RequestScope struct {
 
 // ChannelTarget identifies the channel an attempt is dispatched to.
 type ChannelTarget struct {
-	ChannelId         int
-	ChannelType       int
+	ChannelId   int
+	ChannelType int
+	// ModelName is the logical model this attempt requested. An auto request
+	// passes the model chosen for this attempt, so a model switch between
+	// retries is recorded on the attempt that made it.
+	ModelName         string
 	UpstreamModelName string
 	UsingGroup        string
 }
@@ -89,6 +94,8 @@ type Attempt struct {
 	firstChunkTime   time.Time
 	firstContentTime time.Time
 	sawUnknownChunk  bool
+	ttftMs           int64
+	hasTtft          bool
 
 	// annotated by NoteUsage, from the billing layer (already scaled by channel cost multiplier)
 	usageKnown      bool
@@ -98,15 +105,19 @@ type Attempt struct {
 	reasoningTokens int
 	costActual      int
 
-	finished bool
+	// set by Finish
+	elapsed     time.Duration
+	clientFault bool
+	finished    bool
 }
 
 // BeginRequest opens a telemetry scope for one client request. The returned
 // scope is inert when telemetry is disabled or when this request was not
-// sampled, so callers do not need to branch.
+// sampled, so callers do not need to branch. Its features stay available for
+// outcome classification and auto-router decisions in that case.
 func BeginRequest(features RequestFeatures) *RequestScope {
 	if !Enabled() || !sampled() {
-		return &RequestScope{}
+		return &RequestScope{features: features}
 	}
 	return &RequestScope{features: features, active: true}
 }
@@ -142,6 +153,39 @@ func (a *Attempt) AttemptId() string {
 		return ""
 	}
 	return a.attemptId
+}
+
+// TTFTMs returns this attempt's time to first generated content after Finish.
+// A missing value means the attempt produced no measurable content.
+func (a *Attempt) TTFTMs() (int64, bool) {
+	if a == nil {
+		return 0, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ttftMs, a.hasTtft
+}
+
+// Elapsed returns how long the attempt ran, from BeginAttempt to Finish.
+func (a *Attempt) Elapsed() time.Duration {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.elapsed
+}
+
+// JudgesModel reports whether this attempt's outcome counts against the model
+// rather than the caller. It is available after Finish; a nil attempt is
+// treated as a model-relevant outcome.
+func (a *Attempt) JudgesModel() bool {
+	if a == nil {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.clientFault
 }
 
 func fromContext(c *gin.Context) *Attempt {

@@ -1,6 +1,7 @@
 package autorouter
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -79,6 +80,12 @@ func TestPatchBody(t *testing.T) {
 		{"anthropic writes output_config.effort and drops thinking", ProtocolAnthropic,
 			`{"model":"auto","thinking":{"type":"enabled","budget_tokens":4000}}`, "m", EffortSet, "high",
 			`{"model":"m","output_config":{"effort":"high"}}`},
+		{"anthropic keeps the thinking display so thoughts still stream", ProtocolAnthropic,
+			`{"model":"auto","thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}`, "m", EffortSet, "max",
+			`{"model":"m","thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"max"}}`},
+		{"anthropic drops disabled thinking when auto sets an effort", ProtocolAnthropic,
+			`{"model":"auto","thinking":{"type":"disabled"}}`, "m", EffortSet, "high",
+			`{"model":"m","output_config":{"effort":"high"}}`},
 		{"anthropic keeps the other output_config members", ProtocolAnthropic,
 			`{"model":"auto","output_config":{"format":{"type":"json_schema"},"effort":"low"}}`, "m", EffortSet, "xhigh",
 			`{"model":"m","output_config":{"format":{"type":"json_schema"},"effort":"xhigh"}}`},
@@ -100,4 +107,59 @@ func TestPatchBody(t *testing.T) {
 			assert.True(t, gjson.ValidBytes(patched))
 		})
 	}
+}
+
+func TestResolveVariant(t *testing.T) {
+	tests := []struct {
+		name      string
+		effort    string
+		available []string
+		want      string
+		wantOK    bool
+	}{
+		{"exact variant", "high", []string{"m", "m-high"}, "m-high", true},
+		{"bare model is the provider default effort", "high", []string{"m", "m-low"}, "m", true},
+		{"nearest variant", "xhigh", []string{"m-high", "m-low"}, "m-high", true},
+		{"tie prefers stronger", "medium", []string{"m-low", "m-high"}, "m-high", true},
+		{"walks several rungs", "none", []string{"m-max"}, "m-max", true},
+		{"unknown effort searches from medium", "", []string{"m-low", "m-xhigh"}, "m-low", true},
+		{"unknown effort finds a model listed only as medium", "", []string{"m-medium"}, "m-medium", true},
+		{"unknown effort prefers medium over its neighbours", "", []string{"m-low", "m-medium", "m-high"}, "m-medium", true},
+		{"other models do not count", "high", []string{"other-high"}, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model, ok := ResolveVariant("m", tt.effort, func(name string) bool { return slices.Contains(tt.available, name) })
+			assert.Equal(t, tt.want, model)
+			assert.Equal(t, tt.wantOK, ok)
+		})
+	}
+}
+
+func TestUsageCapacityUsesWorstRPMOrTPMRatio(t *testing.T) {
+	baseline := UsageBaseline{RPM: 100, TPM: 1000}
+
+	capacity, known := UsageCapacity(25, 100, baseline)
+	assert.True(t, known)
+	assert.InDelta(t, 0.75, capacity, 1e-9)
+
+	capacity, known = UsageCapacity(10, 800, baseline)
+	assert.True(t, known)
+	assert.InDelta(t, 0.2, capacity, 1e-9)
+
+	capacity, known = UsageCapacity(150, 2000, baseline)
+	assert.True(t, known)
+	assert.InDelta(t, 0, capacity, 1e-9)
+
+	capacity, known = UsageCapacity(0, 0, baseline)
+	assert.True(t, known)
+	assert.Equal(t, 1.0, capacity)
+
+	capacity, known = UsageCapacity(50, 500, UsageBaseline{RPM: 100})
+	assert.True(t, known)
+	assert.InDelta(t, 0.5, capacity, 1e-9)
+
+	capacity, known = UsageCapacity(50, 500, UsageBaseline{})
+	assert.False(t, known)
+	assert.Equal(t, 1.0, capacity)
 }

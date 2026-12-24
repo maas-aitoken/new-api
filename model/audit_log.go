@@ -20,7 +20,17 @@ const (
 	AuditCategoryOperation   = "operation"
 	AuditCategoryAccessToken = "access_token"
 
-	AuditActionQuotaIncrease = "subscription.quota_increase"
+	AuditActionQuotaIncrease     = "subscription.quota_increase"
+	AuditActionQuotaAutoIncrease = "subscription.quota_auto_increase"
+	AuditActionQuotaUsageAlert   = "subscription.quota_usage_alert"
+	// Quota manager notices; a manager's copy carries params.member_name / member_email.
+	AuditActionQuotaTierLocked        = "subscription.quota_tier_locked"
+	AuditActionQuotaPolicyChanged     = "subscription.quota_policy_changed"
+	AuditActionQuotaIncreaseRequested = "subscription.quota_increase_requested"
+	// AuditActionQuotaTierDropped: the monthly reset moved a locked member to a lower tier.
+	AuditActionQuotaTierDropped = "subscription.quota_tier_dropped"
+	// AuditActionQuotaPolicySet is the manager's own record of a change (not a console notice).
+	AuditActionQuotaPolicySet = "subscription.quota_policy_set"
 )
 
 // AuditLog is retained independently of usage logs and their cleanup/TTL policy.

@@ -73,11 +73,19 @@ func GetUserAutoGroup(userGroup string) []string {
 // FilterUserTokenAutoGroups applies current permissions before the current
 // per-token limit. It intentionally does not fall back to the global Auto list.
 func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
+	return filterTokenAutoGroups(userGroup, groups, nil)
+}
+
+func filterTokenAutoGroups(userGroup string, groups []string, granted []string) []string {
 	maxCount := setting.GetMaxTokenAutoGroups()
+	grantedSet := make(map[string]struct{}, len(granted))
+	for _, group := range granted {
+		grantedSet[group] = struct{}{}
+	}
 	filtered := make([]string, 0, min(len(groups), maxCount))
 	seen := make(map[string]struct{})
 	for _, group := range groups {
-		if !IsUserSelectableGroup(userGroup, group) {
+		if _, ok := grantedSet[group]; !ok && !IsUserSelectableGroup(userGroup, group) {
 			continue
 		}
 		if _, ok := seen[group]; ok {
@@ -104,7 +112,8 @@ func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
 	if !ok {
 		return []string{}
 	}
-	return FilterUserTokenAutoGroups(userGroup, groups)
+	granted, _ := common.GetContextKeyType[[]string](c, constant.ContextKeyTokenGrantedGroups)
+	return filterTokenAutoGroups(userGroup, groups, granted)
 }
 
 // GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重

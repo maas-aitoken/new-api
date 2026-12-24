@@ -16,31 +16,37 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
 import type { StaticDataTableColumn } from '@/components/data-table'
 import { TruncatedText } from '@/components/truncated-text'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatTimestampToDate } from '@/lib/format'
 
 import {
+  feedbackLabel,
+  feedbackNote,
+  feedbackTone,
   judgmentLabel,
   judgmentTone,
   outcomeLabel,
   outcomeTone,
+  parseRouteParamsMeta,
   preferenceLabel,
 } from './labels'
 import { ToneBadge } from './route-process-parts'
-import type { RouteLogItem } from './types'
+import type { RouteLogItem, RouteLogScope } from './types'
 
-/** The columns of the routing log list; onView opens the process of one request. */
 export function useRouteLogColumns(
-  onView: (requestId: string) => void
+  onView: (requestId: string) => void,
+  scope: RouteLogScope = 'all'
 ): StaticDataTableColumn<RouteLogItem>[] {
   const { t } = useTranslation()
 
-  return [
+  const cols: StaticDataTableColumn<RouteLogItem>[] = [
     {
       id: 'time',
       header: t('Time'),
@@ -51,12 +57,56 @@ export function useRouteLogColumns(
       id: 'result',
       header: t('Result'),
       cell: (row) => (
-        <ToneBadge
-          tone={outcomeTone(row.outcome)}
-          label={outcomeLabel(t, row.outcome)}
-        />
+        <div className='flex flex-wrap items-center gap-1'>
+          <ToneBadge
+            tone={outcomeTone(row.outcome)}
+            label={outcomeLabel(t, row.outcome)}
+          />
+          {row.feedback ? (
+            <ToneBadge
+              tone={feedbackTone(row.feedback)}
+              label={feedbackLabel(t, row.feedback)}
+              title={feedbackNote(row.feedback) || undefined}
+            />
+          ) : null}
+        </div>
       ),
     },
+  ]
+
+  if (scope === 'all') {
+    cols.push({
+      id: 'strategy',
+      header: t('Strategy'),
+      cell: (row) => {
+        const meta = parseRouteParamsMeta(row.request_params)
+        if (!meta.strategy && !meta.experiment && !meta.fallback) {
+          return <span className='text-muted-foreground text-xs'>-</span>
+        }
+        return (
+          <div className='space-y-0.5 text-xs'>
+            {meta.strategy ? (
+              <div className='font-mono font-medium'>{meta.strategy}</div>
+            ) : null}
+            <div className='flex flex-wrap gap-1'>
+              {meta.experiment || meta.variant ? (
+                <Badge variant='secondary' className='font-mono text-[10px]'>
+                  {[meta.experiment, meta.variant].filter(Boolean).join(':')}
+                </Badge>
+              ) : null}
+              {meta.fallback ? (
+                <Badge variant='outline' className='text-[10px]'>
+                  {t('Fallback')}: {meta.fallback}
+                </Badge>
+              ) : null}
+            </div>
+          </div>
+        )
+      },
+    })
+  }
+
+  cols.push(
     {
       id: 'model',
       header: t('Model'),
@@ -95,16 +145,21 @@ export function useRouteLogColumns(
     {
       id: 'request-params',
       header: t('Request parameters'),
-      cell: (row) =>
-        row.request_params ? (
+      cell: (row) => {
+        const displayParams =
+          scope === 'all'
+            ? parseRouteParamsMeta(row.request_params).cleanParams
+            : row.request_params
+        return displayParams ? (
           <TruncatedText
-            text={row.request_params}
+            text={displayParams}
             className='font-mono text-xs'
-            maxWidth='max-w-[240px]'
+            maxWidth='max-w-[220px]'
           />
         ) : (
           '-'
-        ),
+        )
+      },
     },
     {
       id: 'request',
@@ -113,9 +168,18 @@ export function useRouteLogColumns(
       cell: (row) => (
         <div className='space-y-0.5'>
           <div className='flex items-center gap-1'>
-            <span className='font-mono text-xs break-all'>
-              {row.request_id || '-'}
-            </span>
+            {row.request_id ? (
+              <Link
+                to='/usage-logs/$section'
+                params={{ section: 'common' }}
+                search={{ requestId: row.request_id }}
+                className='text-primary font-mono text-xs break-all hover:underline'
+              >
+                {row.request_id}
+              </Link>
+            ) : (
+              <span className='font-mono text-xs'>-</span>
+            )}
             {row.request_id && (
               <CopyButton
                 value={row.request_id}
@@ -126,7 +190,7 @@ export function useRouteLogColumns(
               />
             )}
           </div>
-          {row.user_id > 0 && (
+          {scope === 'all' && row.user_id > 0 && (
             <p className='text-muted-foreground text-xs'>
               {t('User')} {row.user_id}
             </p>
@@ -148,6 +212,8 @@ export function useRouteLogColumns(
           {t('View process')}
         </Button>
       ),
-    },
-  ]
+    }
+  )
+
+  return cols
 }

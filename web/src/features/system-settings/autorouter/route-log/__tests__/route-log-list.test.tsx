@@ -25,12 +25,36 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, test, vi } from 'vitest'
+import type { ReactNode } from 'react'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { RouteLogList } from '../route-log-list'
 import type { RouteLogItem } from '../types'
+
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  Link: (props: {
+    params: { section: string }
+    search: { requestId: string }
+    className?: string
+    children: ReactNode
+  }) => (
+    <a
+      href={`/usage-logs/${props.params.section}?requestId=${props.search.requestId}`}
+      className={props.className}
+    >
+      {props.children}
+    </a>
+  ),
+}))
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 function item(id: number, overrides: Partial<RouteLogItem> = {}): RouteLogItem {
   return {
@@ -73,13 +97,14 @@ function listCalls(get: ReturnType<typeof mockApi>) {
     .map(([, config]) => (config as { params: Record<string, unknown> }).params)
 }
 
-function renderList(scope?: 'all' | 'self') {
+function renderList(role: number = ROLE.ADMIN) {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <RouteLogList scope={scope} />
+      <RouteLogList />
     </QueryClientProvider>
   )
 }
@@ -99,6 +124,18 @@ test('a row shows the request parameters, or a dash when it has none', async () 
   expect(within(withoutParams).queryByText(/experiment_id/)).toBeNull()
 })
 
+test('the request ID links to the usage logs filtered by that request', async () => {
+  mockApi([item(1), item(2, { request_id: '' })])
+  renderList()
+
+  await screen.findByText('model-1')
+  const [, withRequest, withoutRequest] = screen.getAllByRole('row')
+  expect(
+    within(withRequest).getByRole('link', { name: 'req-1' })
+  ).toHaveAttribute('href', '/usage-logs/common?requestId=req-1')
+  expect(within(withoutRequest).queryByRole('link')).toBeNull()
+})
+
 test('the first page is requested without filters and its rows show the outcome of each request', async () => {
   const get = mockApi([
     item(1),
@@ -113,6 +150,38 @@ test('the first page is requested without filters and its rows show the outcome 
   expect(within(routedRow).getByText('Routed')).toBeVisible()
   expect(within(failedRow).getByText('Failed')).toBeVisible()
   expect(within(failedRow).getByText('No model available')).toBeVisible()
+})
+
+test('a row shows the user feedback beside the outcome, with the notes as its tooltip', async () => {
+  mockApi([
+    item(1, {
+      feedback: {
+        rating: -1,
+        tags: ['slow'],
+        comment: '等了很久',
+        submitted_at: 1700000000,
+      },
+    }),
+    item(2, { feedback: { rating: 1, submitted_at: 1700000000 } }),
+    item(3),
+  ])
+  renderList()
+
+  await screen.findByText('model-3')
+  const [, negativeRow, positiveRow, unratedRow] = screen.getAllByRole('row')
+  const negative = within(negativeRow).getByText('Negative feedback')
+  expect(negative).toBeVisible()
+  expect(negative.closest('span[title]')).toHaveAttribute(
+    'title',
+    'slow · 等了很久'
+  )
+  const positive = within(positiveRow).getByText('Positive feedback')
+  expect(positive).toBeVisible()
+  expect(positive.closest('span[title]')).toHaveAttribute(
+    'title',
+    'Positive feedback'
+  )
+  expect(within(unratedRow).queryByText(/feedback/)).toBeNull()
 })
 
 test('the list shows only the final succeeded model after retries, and shows dashes when every attempt failed', async () => {
@@ -137,9 +206,9 @@ test('the list shows only the final succeeded model after retries, and shows das
   expect(within(retriedRow).getByText('medium')).toBeVisible()
   expect(within(allFailedRow).getByText('Failed')).toBeVisible()
   const failedCells = within(allFailedRow).getAllByRole('cell')
-  // 列顺序：Time(0), Result(1), Model(2), Effort(3)
-  expect(failedCells[2]).toHaveTextContent('-')
+  // 列顺序：Time(0), Result(1), Strategy(2), Model(3), Effort(4)
   expect(failedCells[3]).toHaveTextContent('-')
+  expect(failedCells[4]).toHaveTextContent('-')
 })
 
 test('filters are sent only after Search, trimmed and without the empty ones, and start again from the first page', async () => {
@@ -316,10 +385,10 @@ test('a failed request shows the error with a retry', async () => {
   expect(screen.getByText('network down')).toBeVisible()
 })
 
-test('self scope asks the /self endpoint, hides the user filter and opens the process the same way', async () => {
+test('a regular user asks the /self endpoint, has no admin filters and opens the process the same way', async () => {
   const user = userEvent.setup()
   const get = mockApi([item(1)])
-  renderList('self')
+  renderList(ROLE.USER)
 
   expect(await screen.findByText('model-1')).toBeVisible()
   expect(listCalls(get)).toHaveLength(0)
@@ -327,6 +396,8 @@ test('self scope asks the /self endpoint, hides the user filter and opens the pr
     params: { p: 1, page_size: 20 },
   })
   expect(screen.queryByLabelText('User ID')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Strategy')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Experiment')).not.toBeInTheDocument()
 
   await user.click(screen.getByRole('button', { name: 'View process' }))
 

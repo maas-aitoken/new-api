@@ -60,6 +60,9 @@ type Needs struct {
 	ToolChoiceMode    string   `json:"tool_choice_mode,omitempty"` // auto | none | required | named
 	ParallelToolCalls *bool    `json:"parallel_tool_calls,omitempty"`
 	BuiltinTools      []string `json:"builtin_tools,omitempty"`
+	// ToolTypes 是请求里工具定义的类型：function、custom（OpenAI 的自由格式工具）、
+	// namespace 和内置工具名，和 tools.types 比对。
+	ToolTypes []string `json:"tool_types,omitempty"`
 
 	JSONMode   bool `json:"json_mode"`
 	JSONSchema bool `json:"json_schema"`
@@ -149,6 +152,7 @@ type collector struct {
 	mimes      map[string]struct{}
 	sources    map[string]struct{}
 	builtin    map[string]struct{}
+	toolTypes  map[string]struct{}
 	counts     map[string]int
 	maxSizeMB  map[string]int
 }
@@ -159,6 +163,7 @@ func newCollector() *collector {
 		mimes:      map[string]struct{}{},
 		sources:    map[string]struct{}{},
 		builtin:    map[string]struct{}{},
+		toolTypes:  map[string]struct{}{},
 		counts:     map[string]int{},
 		maxSizeMB:  map[string]int{},
 	}
@@ -197,6 +202,13 @@ func (c *collector) builtinTool(name string) {
 		return
 	}
 	c.builtin[name] = struct{}{}
+	c.toolTypes[name] = struct{}{}
+}
+
+// tool 登记一个客户端自己定义的工具，kind 是 function 或 custom。
+func (c *collector) tool(kind string) {
+	c.needs.ToolsCount++
+	c.toolTypes[kind] = struct{}{}
 }
 
 // maxOutput 记录客户端要求的输出上限。同时出现多个字段时取最大值。
@@ -222,6 +234,9 @@ func (c *collector) finish() *Needs {
 	}
 	if len(c.builtin) > 0 {
 		n.BuiltinTools = sortedKeys(c.builtin)
+	}
+	if len(c.toolTypes) > 0 {
+		n.ToolTypes = sortedKeys(c.toolTypes)
 	}
 	if len(c.counts) > 0 {
 		n.MediaCounts = c.counts
@@ -409,14 +424,19 @@ func parseChat(c *collector, body []byte) error {
 	c.needs.ParallelToolCalls = req.ParallelToolCalls
 
 	for _, tool := range req.Tools {
-		// type 为空或 function 是自定义函数；其余是供应商内置工具。
-		if tool.Type == "" || tool.Type == "function" {
-			c.needs.ToolsCount++
-			continue
+		// type 为空或 function 是自定义函数，custom 是自由格式工具；其余是供应商内置工具。
+		switch tool.Type {
+		case "", "function":
+			c.tool("function")
+		case "custom":
+			c.tool("custom")
+		default:
+			c.builtinTool(tool.Type)
 		}
-		c.builtinTool(tool.Type)
 	}
-	c.needs.ToolsCount += len(req.Functions)
+	for range req.Functions {
+		c.tool("function")
+	}
 	c.needs.ToolChoiceMode = chatToolChoiceMode(req.ToolChoice)
 
 	if req.ResponseFormat != nil {
@@ -567,13 +587,15 @@ type responsesReasoning struct {
 }
 
 type responsesTool struct {
-	Type string `json:"type"`
+	Type  string            `json:"type"`
+	Tools common.RawMessage `json:"tools"` // namespace 的成员工具
 }
 
 type responsesItem struct {
 	Type    string            `json:"type"`
 	Role    string            `json:"role"`
 	Content common.RawMessage `json:"content"`
+	Tools   common.RawMessage `json:"tools"` // additional_tools 条目声明的工具
 }
 
 type responsesPart struct {
@@ -603,13 +625,7 @@ func parseResponses(c *collector, body []byte) error {
 		c.needs.SystemMessages++
 	}
 
-	for _, tool := range req.Tools {
-		if tool.Type == "" || tool.Type == "function" || tool.Type == "custom" {
-			c.needs.ToolsCount++
-			continue
-		}
-		c.builtinTool(tool.Type)
-	}
+	c.responsesTools(req.Tools)
 	c.needs.ToolChoiceMode = chatToolChoiceMode(req.ToolChoice)
 
 	if req.Text != nil && req.Text.Format != nil {
@@ -640,6 +656,14 @@ func parseResponses(c *collector, body []byte) error {
 		return nil
 	}
 	for _, item := range items {
+		// Codex 把工具声明放在 additional_tools 条目里，和顶层 tools 一样算。
+		if item.Type == "additional_tools" {
+			var tools []responsesTool
+			if err := common.Unmarshal(item.Tools, &tools); err == nil {
+				c.responsesTools(tools)
+			}
+			continue
+		}
 		if item.Role != "" {
 			switch item.Role {
 			case "system", "developer":
@@ -667,6 +691,27 @@ func parseResponses(c *collector, body []byte) error {
 		c.needs.AssistantPrefill = true
 	}
 	return nil
+}
+
+// responsesTools 登记一组 Responses 工具声明：function 和 custom 是客户端自己的工具，
+// namespace 按成员登记，其余是供应商内置工具。
+func (c *collector) responsesTools(tools []responsesTool) {
+	for _, tool := range tools {
+		switch tool.Type {
+		case "", "function":
+			c.tool("function")
+		case "custom":
+			c.tool("custom")
+		case "namespace":
+			c.toolTypes["namespace"] = struct{}{}
+			var members []responsesTool
+			if err := common.Unmarshal(tool.Tools, &members); err == nil {
+				c.responsesTools(members)
+			}
+		default:
+			c.builtinTool(tool.Type)
+		}
+	}
 }
 
 func parseResponsesPart(c *collector, part responsesPart) {
@@ -774,12 +819,12 @@ func parseAnthropic(c *collector, body []byte) error {
 	}
 
 	for _, tool := range req.Tools {
-		// 带 type 的是供应商托管工具，没有 type 的是自定义函数。
-		if tool.Type != "" {
-			c.builtinTool(tool.Name)
+		// 没有 type 或 type 为 custom 的是自定义函数，其余是供应商托管工具。
+		if tool.Type == "" || tool.Type == "custom" {
+			c.tool("function")
 			continue
 		}
-		c.needs.ToolsCount++
+		c.builtinTool(tool.Name)
 	}
 
 	if req.ToolChoice != nil {
@@ -1030,7 +1075,9 @@ func parseGemini(c *collector, body []byte) error {
 			if key == "functionDeclarations" {
 				var declarations []common.RawMessage
 				if err := common.Unmarshal(value, &declarations); err == nil {
-					c.needs.ToolsCount += len(declarations)
+					for range declarations {
+						c.tool("function")
+					}
 				}
 				continue
 			}

@@ -40,6 +40,9 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var containStreamUsage bool
+	// A Claude client gets each chunk one step late, so the last chunk is
+	// converted together with the final usage.
+	var lastStreamData string
 
 	helper.SetEventStreamHeaders(c)
 
@@ -63,6 +66,22 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 		openaiResponse := streamResponseXAI2OpenAI(xAIResp, usage)
 		_ = openai.ProcessStreamResponse(*openaiResponse, &responseTextBuilder, &toolCount)
+		if info.RelayFormat == types.RelayFormatClaude {
+			if lastStreamData != "" {
+				if err := openai.HandleStreamFormat(c, info, lastStreamData, false, false); err != nil {
+					common.SysLog(err.Error())
+					sr.Error(err)
+					return
+				}
+			}
+			chunk, err := common.Marshal(openaiResponse)
+			if err != nil {
+				sr.Error(err)
+				return
+			}
+			lastStreamData = string(chunk)
+			return
+		}
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
 			sr.Error(err)
@@ -74,7 +93,11 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		usage.CompletionTokens += toolCount * 7
 	}
 
-	helper.Done(c)
+	if info.RelayFormat == types.RelayFormatClaude {
+		openai.HandleFinalResponse(c, info, lastStreamData, "", 0, "", "", usage, containStreamUsage)
+	} else {
+		helper.Done(c)
+	}
 	service.CloseResponseBodyGracefully(resp)
 	return usage, nil
 }
@@ -96,8 +119,26 @@ func xAIHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response
 		xaiResponse.Usage.CompletionTokenDetails.TextTokens = xaiResponse.Usage.CompletionTokens - xaiResponse.Usage.CompletionTokenDetails.ReasoningTokens
 	}
 
-	// new body
-	encodeJson, err := common.Marshal(xaiResponse)
+	var encodeJson []byte
+	if info.RelayFormat == types.RelayFormatClaude {
+		openaiResponse := &dto.OpenAITextResponse{
+			Id:      xaiResponse.Id,
+			Model:   xaiResponse.Model,
+			Object:  xaiResponse.Object,
+			Created: xaiResponse.Created,
+			Choices: xaiResponse.Choices,
+		}
+		if xaiResponse.Usage != nil {
+			openaiResponse.Usage = *xaiResponse.Usage
+		}
+		result, convertErr := service.ConvertResponse(c, info, types.RelayFormatClaude, openaiResponse)
+		if convertErr != nil {
+			return nil, types.NewError(convertErr, types.ErrorCodeBadResponseBody)
+		}
+		encodeJson, err = common.Marshal(result.Value)
+	} else {
+		encodeJson, err = common.Marshal(xaiResponse)
+	}
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

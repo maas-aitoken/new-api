@@ -127,23 +127,62 @@ func IncreaseUserSubscriptionQuota(userId int) (*SubscriptionPlan, int64, error)
 	return &raise.Plan, raise.PreviousTotal, nil
 }
 
+// QuotaIncreaseNeedsManagerError: the user's quota policy keeps the tier from rising, so a
+// self-service increase becomes a request to the quota managers.
+type QuotaIncreaseNeedsManagerError struct {
+	AmountUsed  int64
+	AmountTotal int64
+}
+
+func (e *QuotaIncreaseNeedsManagerError) Error() string {
+	return "quota increase needs the quota manager"
+}
+
+// QuotaIncreaseNeedsManager reports whether a self-service increase would become a request: the
+// user is locked and a larger tier exists.
+func QuotaIncreaseNeedsManager(userId int) (bool, error) {
+	locked, err := IsUserQuotaLocked(userId)
+	if err != nil || !locked {
+		return false, err
+	}
+	var plans []SubscriptionPlan
+	if err := DB.Where("enabled = ?", true).Find(&plans).Error; err != nil {
+		return false, err
+	}
+	var subs []UserSubscription
+	if err := activeUserSubscriptions(DB, userId, GetDBTimestamp()).Find(&subs).Error; err != nil {
+		return false, err
+	}
+	floor := int64(-1)
+	if current := currentSubscription(subs); current != nil {
+		floor = current.AmountTotal
+	}
+	return nextQuotaTier(plans, floor) != nil, nil
+}
+
 // AutoIncreaseUserSubscriptionQuota raises a user whose active subscriptions are all used
 // up straight to the smallest enabled plan above the spend, or the largest plan when none
-// covers it. nil when nothing changes: quota left, a reset due, or already at the top.
-func AutoIncreaseUserSubscriptionQuota(userId int) (*QuotaTierRaise, error) {
+// covers it, within the user's quota policy. raise is nil when nothing changes; lock is set
+// when the policy keeps the used-up tier (requests then stop).
+func AutoIncreaseUserSubscriptionQuota(userId int) (*QuotaTierRaise, *QuotaTierLock, error) {
 	if !operation_setting.IsQuotaTierEnabled() || userId <= 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// It runs after every subscription charge, so users with quota left skip the locks.
 	now := common.GetTimestamp()
 	var subs []UserSubscription
 	if err := activeUserSubscriptions(DB, userId, now).Find(&subs).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !quotaTierUsedUp(subs, now) {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return raiseUserSubscriptionQuota(userId, true)
+	raise, err := raiseUserSubscriptionQuota(userId, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err := GetQuotaTierLock(userId)
+	return raise, lock, err
 }
 
 // quotaTierUsedUp reports whether all of the user's active subscriptions are used up in
@@ -193,10 +232,19 @@ func raiseUserSubscriptionQuota(userId int, auto bool) (*QuotaTierRaise, error) 
 		if current != nil {
 			floor = current.AmountTotal
 		}
-		found := nextQuotaTier(plans, floor)
+		// A locked user (managers only) rises only by a quota manager.
+		locked, err := userQuotaLocked(tx, userId)
+		if err != nil {
+			return err
+		}
+		reachable := plans
+		if locked {
+			reachable = nil
+		}
+		found := nextQuotaTier(reachable, floor)
 		// Climb until the spend fits, so one change and one notice cover it.
 		for auto && found != nil && found.TotalAmount > 0 && found.TotalAmount <= current.AmountUsed {
-			higher := nextQuotaTier(plans, found.TotalAmount)
+			higher := nextQuotaTier(reachable, found.TotalAmount)
 			if higher == nil {
 				break
 			}
@@ -205,6 +253,13 @@ func raiseUserSubscriptionQuota(userId int, auto bool) (*QuotaTierRaise, error) 
 		if found == nil {
 			if auto {
 				return nil
+			}
+			if nextQuotaTier(plans, floor) != nil {
+				needsManager := &QuotaIncreaseNeedsManagerError{}
+				if current != nil {
+					needsManager.AmountUsed, needsManager.AmountTotal = current.AmountUsed, current.AmountTotal
+				}
+				return needsManager
 			}
 			if current != nil {
 				return common.NewMessage("Already at the highest quota tier")

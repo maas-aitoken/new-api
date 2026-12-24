@@ -25,6 +25,17 @@ export type RouteLogOutcome = 'routed' | 'failed'
  */
 export type RouteLogScope = 'all' | 'self'
 
+/** The user's rating of the routed answer, present once a feedback link was followed. */
+export type RouteFeedback = {
+  /** 1 is positive, -1 is negative. */
+  rating: number
+  tags?: string[]
+  comment?: string
+  answer_request_id?: string
+  /** Unix seconds. */
+  submitted_at: number
+}
+
 /** One row of the routing log list; the process itself is only in the detail. */
 export type RouteLogItem = {
   id: number
@@ -42,6 +53,7 @@ export type RouteLogItem = {
   effort: string
   preference: string
   jev_latency_ms: number
+  feedback?: RouteFeedback
 }
 
 export type RouteLogPage = {
@@ -55,6 +67,8 @@ export type RouteLogPage = {
 export type RouteLogFilters = {
   request_id: string
   request_params: string
+  strategy: string
+  experiment: string
   user_id: string
   model: string
   task_type: string
@@ -100,6 +114,12 @@ export type RoutePickCandidate = {
   cost_penalty?: number
   capacity_penalty?: number
   success_penalty?: number
+  /** Five-minute average time to first content and its sample count. */
+  ttft_ms?: number
+  ttft_samples?: number
+  /** Fastest TTFT in the band divided by this model's; the penalty is (1 - score) times the latency weight. */
+  ttft_score?: number
+  ttft_penalty?: number
   capacity?: number
   success?: number
   utility: number
@@ -135,6 +155,9 @@ export type RoutePick = {
   cost_scale?: number
   capacity_penalty?: number
   success_penalty?: number
+  /** Latency weight of the pick and the band's fastest measured TTFT. */
+  ttft_penalty?: number
+  ttft_reference_ms?: number
   /** Current four-dimensional policy; legacy quality/price logs have weight instead. */
   dimensions?: PickDimensions | null
   weight?: number
@@ -156,6 +179,12 @@ export type RouteResult = {
   effort?: string
   source?: string
   preference?: string
+  strategy_id?: string
+  experiment_id?: string
+  variant?: string
+  fallback_from?: string
+  fallback_reason?: string
+  strategy_latency_ms?: number
   decision?: RouteDecision
   pick?: RoutePick
   effort_in_body?: boolean
@@ -167,7 +196,6 @@ export type RouteResult = {
 
 export type RouteTraceRequest = {
   protocol?: string
-  auxiliary?: boolean
   agent?: boolean
   human_turns: number
   session?: boolean
@@ -252,6 +280,8 @@ export type RouteTrace = {
   previous_pressure?: RoutePreviousPressure
   effort?: RouteTraceEffort
   ladder?: RouteTraceStep[]
+  /** Models a recent request of the same conversation failed on, left out of this selection. */
+  failed_models?: string[]
 }
 
 export type RouteLogCollectionTruncation = {
@@ -275,19 +305,55 @@ export type RouteAttemptRoute = {
   effort?: string
 }
 
+/** One failed upstream request of an attempt; native retries of the same model each add one. */
+export type RouteAttemptFailure = {
+  channel_id?: number
+  status_code?: number
+  code?: string
+  error: string
+}
+
 export type RouteAttempt = {
   retry_index: number
   route: RouteAttemptRoute
   resolved_model?: string
   ladder?: RouteTraceStep[]
   status: RouteAttemptStatus
+  failures?: RouteAttemptFailure[]
+  /** Failed requests past the stored ones, only counted. */
+  failures_more?: number
+}
+
+export type RouteDecisionItem = {
+  model: string
+  effort_mode?: string
+  effort?: string
+  score?: number | null
+  reason?: string
+}
+
+export type RouteShadowSummary = {
+  strategy_id: string
+  model?: string
+  effort_mode?: string
+  effort?: string
+  task_type?: string
+  abstained?: boolean
+  agreed_with_live: boolean
+  latency_ms: number
+  error?: string
+  strategy_trace?: unknown
 }
 
 /** What the log stores about the process; every part can be absent. */
 export type RouteLogDetail = {
   result?: RouteResult
   trace?: RouteTrace
+  decisions?: RouteDecisionItem[]
   attempts?: RouteAttempt[]
+  strategy_trace?: unknown
+  shadow?: RouteShadowSummary
+  shadows?: RouteShadowSummary[]
   langfuse_trace_url?: string
   error?: string
   truncated?: RouteLogTruncation

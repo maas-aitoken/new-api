@@ -39,7 +39,12 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { formatTimestampToDate } from '@/lib/format'
 
 import { useRouteLog } from './hooks'
-import { outcomeLabel, outcomeTone } from './labels'
+import {
+  feedbackLabel,
+  feedbackNote,
+  outcomeLabel,
+  outcomeTone,
+} from './labels'
 import { RouteProcess } from './route-process'
 import { Facts, ToneBadge } from './route-process-parts'
 import type { RouteLog, RouteLogScope, RouteResult } from './types'
@@ -54,23 +59,33 @@ type RouteProcessDrawerProps = {
   onClose: () => void
 }
 
-function LogHeader(props: { log: RouteLog }) {
+function LogHeader(props: { log: RouteLog; scope: RouteLogScope }) {
   const { t } = useTranslation()
   const log = props.log
+  const rows: [string, string | number][] = [
+    [t('Time'), formatTimestampToDate(log.created_at)],
+  ]
+  if (props.scope === 'all') {
+    rows.push([t('User'), log.user_id || '-'])
+  }
+  rows.push(
+    [t('Token'), log.token_id || '-'],
+    [t('Group'), log.using_group || '-']
+  )
+  if (log.feedback) {
+    rows.push([t('User feedback'), feedbackLabel(t, log.feedback)])
+    const note = feedbackNote(log.feedback)
+    if (note) {
+      rows.push([t('Feedback notes'), note])
+    }
+  }
   return (
     <div className='space-y-2'>
       <ToneBadge
         tone={outcomeTone(log.outcome)}
         label={outcomeLabel(t, log.outcome)}
       />
-      <Facts
-        rows={[
-          [t('Time'), formatTimestampToDate(log.created_at)],
-          [t('User'), log.user_id || '-'],
-          [t('Token'), log.token_id || '-'],
-          [t('Group'), log.using_group || '-'],
-        ]}
-      />
+      <Facts rows={rows} />
     </div>
   )
 }
@@ -78,7 +93,8 @@ function LogHeader(props: { log: RouteLog }) {
 function DrawerBody(props: RouteProcessDrawerProps) {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const query = useRouteLog(props.requestId, true, props.scope ?? 'all')
+  const scope = props.scope ?? 'all'
+  const query = useRouteLog(props.requestId, true, scope)
   const openErrorLog =
     props.requestId !== ''
       ? () => {
@@ -113,9 +129,10 @@ function DrawerBody(props: RouteProcessDrawerProps) {
   if (query.data) {
     return (
       <>
-        <LogHeader log={query.data} />
+        <LogHeader log={query.data} scope={scope} />
         <RouteProcess
           detail={query.data.detail ?? {}}
+          scope={scope}
           onOpenErrorLog={openErrorLog}
         />
       </>
@@ -134,6 +151,7 @@ function DrawerBody(props: RouteProcessDrawerProps) {
         </Alert>
         <RouteProcess
           detail={{ result: props.summary }}
+          scope={scope}
           onOpenErrorLog={openErrorLog}
         />
       </>

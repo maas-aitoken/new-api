@@ -5,6 +5,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
@@ -14,6 +15,7 @@ var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
 	dto.FilterCapability,
+	dto.FilterUserChannelRPM,
 }
 
 // ChannelSatisfiesFilters reports whether ch passes every filter.
@@ -112,7 +114,7 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		return config != nil && config.SupportsPathForModel(filter.RequestPath, modelName)
 	case dto.FilterTaskPluginIdentity:
 		if filter.TaskPluginKey == "" {
-			return ch.Type != constant.ChannelTypeTaskPlugin
+			return ch.Type != constant.ChannelTypeTaskPlugin || providerChannelServes(ch, filter.RequestPath, modelName)
 		}
 		if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
 			// A New API channel serves every plugin it is extended with; the
@@ -121,8 +123,8 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 			return setting.BindsTaskPlugin(filter.TaskPluginKey) || slices.ContainsFunc(filter.TaskPluginKeys, setting.BindsTaskPlugin)
 		}
 		return slices.Contains(filter.TaskPluginChannelTypes, ch.Type)
-	case dto.FilterCapability:
-		// nil 表示本次请求没有能力约束，放行。
+	case dto.FilterCapability, dto.FilterUserChannelRPM:
+		// nil 表示本次请求没有这类约束，放行。
 		if filter.AllowedChannelIDs == nil {
 			return true
 		}
@@ -132,13 +134,14 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
 			pluginChannel = slices.ContainsFunc(filter.TaskPluginKeys, ch.GetSetting().BindsTaskPlugin)
 		}
+		relayChannel := ch.Type != constant.ChannelTypeTaskPlugin || providerChannelServes(ch, filter.RequestPath, modelName)
 		if filter.TaskPluginRelayOnly {
-			return ch.Type != constant.ChannelTypeTaskPlugin && !pluginChannel
+			return relayChannel && !pluginChannel
 		}
 		// Ordinary channels and matching plugin channels compete using the same
 		// group, priority, weight, affinity, and pin rules. Unrelated type-61
-		// plugins cannot execute this endpoint.
-		return ch.Type != constant.ChannelTypeTaskPlugin || pluginChannel
+		// plugins cannot execute this endpoint unless their relay routes do.
+		return relayChannel || pluginChannel
 	case dto.FilterResponsesWebSocket:
 		if !ch.GetSetting().ResponsesWebSocketEnabled {
 			return false
@@ -151,10 +154,29 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 			// conversion, so only a converter-free /v1/responses route qualifies.
 			route, ok := ch.GetOtherSettings().AdvancedCustom.MatchPathForModel("/v1/responses", modelName)
 			return ok && route.IsNative()
+		case constant.ChannelTypeTaskPlugin:
+			// The same rule on the relay routes of the channel's plugin.
+			plugin, ok := jsplugin.DefaultRegistry.Get(ch.GetSetting().TaskPluginKey)
+			return ok && plugin.Meta.ChannelServesResponsesWebSocket(ch.GetOtherSettings().PluginRoutes, modelName)
 		default:
 			return false
 		}
 	default:
 		return true
 	}
+}
+
+// providerChannelServes reports a task plugin channel whose plugin relays
+// requestPath for modelName through its relay routes, as an Advanced Custom
+// channel with those routes would.
+func providerChannelServes(ch *Channel, requestPath, modelName string) bool {
+	if ch.Type != constant.ChannelTypeTaskPlugin || requestPath == "" {
+		return false
+	}
+	plugin, ok := jsplugin.DefaultRegistry.Get(ch.GetSetting().TaskPluginKey)
+	if !ok || !plugin.Meta.HasProviderPart() {
+		return false
+	}
+	_, ok = plugin.Meta.ChannelRelayRoute(ch.GetOtherSettings().PluginRoutes, requestPath, modelName)
+	return ok
 }

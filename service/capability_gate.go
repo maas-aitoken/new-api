@@ -2,6 +2,8 @@ package service
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,6 +144,14 @@ func capabilityBaseModel(modelName string) string {
 		return baseModel
 	}
 	return modelName
+}
+
+// IsNonChatModel 报告模型级能力声明是不是空的（{}，什么维度都没写）。约定用空声明标记 embedding、
+// TTS、图片这类调不了对话接口的模型：网关没有别的依据判断这一点，auto 不把它们当候选，
+// 与门控模式无关；直接调用这些模型不受影响。
+func IsNonChatModel(modelName string) bool {
+	spec, declared := model.ResolveModelCapability(capabilityBaseModel(modelName))
+	return declared && reflect.DeepEqual(spec, capability.Spec{})
 }
 
 // AllowsAnyChannel 返回 auto 候选模型是否至少有一个渠道满足请求。
@@ -362,7 +372,8 @@ func capabilityGateEventAction(mode CapabilityGateMode, evaluated, rejected, sof
 }
 
 // normalizeGateViolations 按系统设置里的"仅记录维度"重算严重度。
-// 命中清单的维度（可以是组，也可以是单个维度）一律 soft，其余 hard。
+// 每个维度归属设置页里最具体的那个开关（tools.types 归 tools.types，
+// tools.supported 归 tools 组），那个开关在清单里就 soft，否则 hard。
 func normalizeGateViolations(violations []capability.Violation) []capability.Violation {
 	if len(violations) == 0 {
 		return nil
@@ -372,11 +383,15 @@ func normalizeGateViolations(violations []capability.Violation) []capability.Vio
 	for _, violation := range violations {
 		normalized := violation
 		normalized.Severity = capability.SeverityHard
-		for _, prefix := range recordOnly {
-			if violation.Dimension == prefix || strings.HasPrefix(violation.Dimension, prefix+".") {
-				normalized.Severity = capability.SeveritySoft
-				break
+		policy := ""
+		for _, group := range operation_setting.CapabilityGateDimensionGroups {
+			matches := violation.Dimension == group || strings.HasPrefix(violation.Dimension, group+".")
+			if matches && len(group) > len(policy) {
+				policy = group
 			}
+		}
+		if policy != "" && slices.Contains(recordOnly, policy) {
+			normalized.Severity = capability.SeveritySoft
 		}
 		out = append(out, normalized)
 	}

@@ -162,6 +162,19 @@ func TestNormalizeGateViolationsUsesRecordOnlySettings(t *testing.T) {
 	assert.Equal(t, capability.SeveritySoft, relaxed[0].Severity)
 	assert.True(t, capability.Satisfied(relaxed))
 
+	// 单独列出的维度只看自己的开关：tools 组仅记录时，工具类型越界照样拦截，
+	// 没列进清单的 tools.parallel 也拦截。
+	setting.RecordOnlyDimensions = "params,tools"
+	single := normalizeGateViolations([]capability.Violation{
+		{Dimension: "tools.builtin", Severity: capability.SeverityHard},
+		{Dimension: "tools.types", Severity: capability.SeverityHard},
+		{Dimension: "tools.parallel", Severity: capability.SeveritySoft},
+	})
+	require.Len(t, single, 3)
+	assert.Equal(t, capability.SeveritySoft, single[0].Severity)
+	assert.Equal(t, capability.SeverityHard, single[1].Severity)
+	assert.Equal(t, capability.SeverityHard, single[2].Severity)
+
 	// 反过来，清空清单会让采样参数也变成拦截项。
 	setting.RecordOnlyDimensions = ""
 	strict := normalizeGateViolations([]capability.Violation{{Dimension: "params.top_p", Severity: capability.SeveritySoft}})

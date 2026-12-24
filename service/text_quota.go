@@ -552,6 +552,16 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
+	// 先把内存用量记入 attempt，避免客户端收到响应立刻发起下一跳时卡在后续数据库写入之后。
+	usageNote := attemptlog.UsageNote{
+		InputTokens:     summary.NormalizedInputTokens,
+		OutputTokens:    summary.CompletionTokens,
+		CachedTokens:    summary.CacheTokens,
+		ReasoningTokens: reasoningTokensOf(billingUsage),
+		CostActual:      summary.Quota,
+	}
+	attemptlog.NoteUsage(ctx, usageNote)
+
 	if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
@@ -563,6 +573,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
+
+	ChargeTokenTPM(ctx, relayInfo.TokenId, summary.TotalTokens)
 	if ctx != nil && ctx.Request != nil {
 		if runtime := observability.FromContext(ctx.Request.Context()); runtime != nil {
 			runtime.RecordUsageWithCosts(ctx.Request.Context(), summary.PromptTokens, summary.CompletionTokens, summary.TotalTokens, summary.Quota, summary.ModelPrice, relayInfo.PriceData.UsePrice, textBillingCostDetails(summary, originUsage != nil))
@@ -644,14 +656,6 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 
 	attachQuotaSaturation(ctx, relayInfo, other)
-
-	attemptlog.NoteUsage(ctx, attemptlog.UsageNote{
-		InputTokens:     summary.NormalizedInputTokens,
-		OutputTokens:    summary.CompletionTokens,
-		CachedTokens:    summary.CacheTokens,
-		ReasoningTokens: reasoningTokensOf(billingUsage),
-		CostActual:      summary.Quota,
-	})
 
 	dashboardTokenUsed := summary.NormalizedInputTokens + summary.CompletionTokens
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{

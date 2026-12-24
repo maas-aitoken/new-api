@@ -59,3 +59,13 @@ func TestRequestParamsDropsWholeFieldsThatDoNotFit(t *testing.T) {
 	assert.Equal(t, `{"a":1,"b":2}`, got)
 	assert.Empty(t, RequestParams([]byte(body), ProtocolChat, 5), "nothing fits")
 }
+
+func TestRequestParamsWithMetaInjectsSearchableExperimentTags(t *testing.T) {
+	body := `{"model":"auto","temperature":0.3,"messages":[{"role":"user","content":"hi"}]}`
+	got := RequestParamsWithMeta([]byte(body), ProtocolChat, map[string]string{
+		"_auto_exp":      "exp_kv_1",
+		"_auto_strategy": "algo_b",
+		"_auto_var":      "treatment",
+	}, 2048)
+	assert.Equal(t, `{"_auto_exp":"exp_kv_1","_auto_strategy":"algo_b","_auto_var":"treatment","model":"auto","temperature":0.3}`, got)
+}

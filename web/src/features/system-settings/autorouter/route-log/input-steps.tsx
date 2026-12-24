@@ -39,7 +39,6 @@ export function RequestStep(props: { request: RouteTrace['request'] }) {
   const { t } = useTranslation()
   const request = props.request
   const flags = [
-    request.auxiliary && t('Background request'),
     request.agent && t('Sub-agent task'),
     request.session && t('Has a session'),
     request.truncated && t('Truncated before classification'),

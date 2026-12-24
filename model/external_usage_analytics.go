@@ -39,9 +39,11 @@ const externalUsageMetricsSelect = "COALESCE(SUM(external_quota_data.count), 0) 
 	"COALESCE(SUM(external_quota_data.tracked_count), 0) AS tracked_count, " +
 	"COALESCE(MAX(external_quota_data.last_called_at), 0) AS last_called_at"
 
+// The organization is the local account's, as on this platform's own user rows.
 const externalUsageUserAttributesSelect = "COALESCE(MAX(users.display_name), '') AS display_name, " +
 	"COALESCE(MAX(users.avatar), '') AS avatar, COALESCE(MAX(users.email), '') AS email, " +
-	"COALESCE(MAX(users.status), 0) AS user_status"
+	"COALESCE(MAX(users.status), 0) AS user_status, COALESCE(MAX(users.secondary_organization), '') AS business_unit, " +
+	"COALESCE(MAX(users.tertiary_organization), '') AS department, COALESCE(MAX(users.team), '') AS team"
 
 func getExternalUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResult, error) {
 	platform := strings.ToLower(strings.TrimSpace(params.Platform))
@@ -111,21 +113,19 @@ func getExternalUsageAnalytics(params UsageAnalyticsParams) (*UsageAnalyticsResu
 		case UsageAnalyticsGroupModel:
 			item.ModelName = &row.ModelName
 			item.UserCount = &row.UserCount
-		case UsageAnalyticsGroupUser:
+		case UsageAnalyticsGroupUser, UsageAnalyticsGroupUserModel:
 			item.UserID = &row.UserID
 			item.Username = &row.Username
 			item.DisplayName = &row.DisplayName
 			item.Avatar = &row.Avatar
 			item.Email = &row.Email
 			item.UserStatus = &row.UserStatus
-		case UsageAnalyticsGroupUserModel:
-			item.UserID = &row.UserID
-			item.Username = &row.Username
-			item.ModelName = &row.ModelName
-			item.DisplayName = &row.DisplayName
-			item.Avatar = &row.Avatar
-			item.Email = &row.Email
-			item.UserStatus = &row.UserStatus
+			item.BusinessUnit = &row.BusinessUnit
+			item.Department = &row.Department
+			item.Team = &row.Team
+			if params.GroupBy == UsageAnalyticsGroupUserModel {
+				item.ModelName = &row.ModelName
+			}
 		case UsageAnalyticsGroupModelChannel:
 			item.ModelName = &row.ModelName
 			item.ChannelID = &row.ChannelID

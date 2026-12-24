@@ -159,13 +159,13 @@ func notifyChannelModelRecoveredWeCom(channelID int, modelName string, channelNa
 	}
 }
 
-func shouldCloseActiveWebSocketsAfterDisable(channelId int) bool {
+func shouldCloseActiveWebSocketsAfterDisable(channelId int) (bool, *model.Channel) {
 	channel, err := model.GetChannelById(channelId, true)
 	if err != nil {
 		common.SysLog(common.LogText("failed to check channel status before closing active websockets: channel_id=%d, error=%v", channelId, err))
-		return true
+		return true, nil
 	}
-	return channel.Status != common.ChannelStatusEnabled
+	return channel.Status != common.ChannelStatusEnabled, channel
 }
 
 // disable & notify
@@ -180,23 +180,51 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason)
 	if success {
-		if shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId) {
+		ClearChannelFailureRateCounters(channelError.ChannelId)
+		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
+		if closeWebSockets {
 			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
 		}
 		params := map[string]any{"Name": channelError.ChannelName, "Id": channelError.ChannelId, "Reason": reason}
 		NotifyChannelWatchers(formatNotifyType(channelError.ChannelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
 		})
+		notifyChannelDisabledWeCom(channelError.ChannelId, channelError.ChannelName, reason)
+		if common.IsMasterNode && channel != nil {
+			scheduledPlugins.disabled(channel, channelError.UsingKey, time.Now())
+		}
 	}
 }
 
 func EnableChannel(channelId int, usingKey string, channelName string) {
 	success := model.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "")
 	if success {
+		ClearChannelFailureRateCounters(channelId)
 		params := map[string]any{"Name": channelName, "Id": channelId}
 		NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusEnabled), func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelNotifyEnabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyEnabledContent, params)
 		})
+		notifyChannelRecoveredWeCom(channelId, channelName)
+	}
+}
+
+func notifyChannelDisabledWeCom(channelID int, channelName string, reason string) {
+	content := fmt.Sprintf(
+		"[渠道自动禁用]\n站点：%s\n渠道：%s (#%d)\n原因：%s\n时间：%s",
+		common.SystemName, channelName, channelID, common.LocalLogPreview(reason), time.Now().Format(time.DateTime),
+	)
+	if err := NotifyChannelWeComBot(content); err != nil {
+		common.SysError("failed to send channel disabled WeCom notification: " + err.Error())
+	}
+}
+
+func notifyChannelRecoveredWeCom(channelID int, channelName string) {
+	content := fmt.Sprintf(
+		"[渠道自动恢复]\n站点：%s\n渠道：%s (#%d)\n时间：%s",
+		common.SystemName, channelName, channelID, time.Now().Format(time.DateTime),
+	)
+	if err := NotifyChannelWeComBot(content); err != nil {
+		common.SysError("failed to send channel recovered WeCom notification: " + err.Error())
 	}
 }
 
@@ -211,8 +239,16 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	if err.GetErrorCode() == types.ErrorCodeUpstreamRefusal {
 		return false
 	}
-	if types.IsChannelError(err) {
+	// Channel key and config errors fail for every request, so they disable.
+	// Errors new-api raised itself never do: the request may not have reached
+	// the upstream, and their message can carry client input that would
+	// otherwise match a disable keyword. A client that went away says nothing
+	// about the channel either.
+	switch RelayErrorSource(err) {
+	case "channel":
 		return true
+	case "local", "client":
+		return false
 	}
 	if types.IsSkipRetryError(err) {
 		return false

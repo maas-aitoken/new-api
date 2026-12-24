@@ -35,6 +35,8 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { useModels } from './models-provider'
 
@@ -42,6 +44,10 @@ export function ModelsPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useModels()
   const navigate = useNavigate()
+  // The order is a site setting, which only the root user can save.
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
 
   const handleCreateModel = () => {
     setCurrentRow(null)
@@ -75,6 +81,15 @@ export function ModelsPrimaryButtons() {
       <Button onClick={handleSync} variant='outline' size='sm'>
         {t('Sync metadata')}
       </Button>
+      {isRoot && (
+        <Button
+          onClick={() => setOpen('model-square-order')}
+          variant='outline'
+          size='sm'
+        >
+          {t('Model square order')}
+        </Button>
+      )}
       {/* Create Model */}
       <Button onClick={handleCreateModel} size='sm'>
         <Plus className='h-4 w-4' />

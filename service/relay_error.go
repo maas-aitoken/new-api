@@ -3,7 +3,7 @@ package service
 import (
 	"context"
 	"errors"
-	"net/http"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -45,9 +46,7 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 			return PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
 		}
 	}
-	// auto 重试总是换一个模型，会话严格绑定的是上一个模型的渠道，不能拦住换模型。
-	autoRouted := c != nil && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted)
-	if !autoRouted && ShouldSkipRetryAfterChannelAffinityFailure(c) {
+	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource
 		if source == "" {
 			source = "session_rule"
@@ -75,11 +74,6 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		}
 	}
 	code := err.StatusCode
-	// 上游以 400 拒绝 auto 选中的模型时，常是这个模型或其上游不支持请求里的某个内容
-	// （例如不支持某个工具参数），换一个模型可能就能处理；本地拒绝已在上面按不可重试停下。
-	if autoRouted && code == http.StatusBadRequest && err.GetErrorType() != types.ErrorTypeNewAPIError {
-		return PolicyDecision{Action: "retry", Reason: "auto_model_rejected", Source: "system"}
-	}
 	if code >= 200 && code < 300 {
 		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
 	}
@@ -93,6 +87,42 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		return PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"}
 	}
 	return PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}
+}
+
+// AutoNextModelDecision decides whether an auto request continues with another
+// model once native gave its decision for the failed attempt. Within one model
+// auto keeps the native retry policy unchanged, so a native retry stays on the
+// model and keeps its prompt cache. Only when native gives up because this model
+// has no way forward does auto move on: the model's attempt budget is used up, a
+// strict session pins it to the failed channel, or the upstream answered with a
+// status outside the retry rules (often a request the model cannot handle, such
+// as an unsupported tool parameter). A refusal moves on at once, because the same
+// model refuses the same request again. So does a request the chosen model's
+// channel cannot carry: its adaptor cannot convert the request, which another
+// model's channel may; invalid reasoning settings are the client's and stay
+// rejected. Local rejections, cancellations, a started response and pinned
+// channels stop the request as native does.
+func AutoNextModelDecision(err *types.NewAPIError, native PolicyDecision) (PolicyDecision, bool) {
+	next := PolicyDecision{Action: "retry", Reason: "auto_next_model", Source: "auto"}
+	if err == nil {
+		return native, false
+	}
+	switch native.Reason {
+	case "upstream_refusal", "attempt_budget_exhausted", "strict_session":
+		return next, true
+	case "status_not_retryable":
+		if err.GetErrorType() != types.ErrorTypeNewAPIError {
+			return next, true
+		}
+	case "non_retryable_error":
+		switch err.GetErrorCode() {
+		case types.ErrorCodeConvertRequestFailed, types.ErrorCodeInvalidApiType:
+			if !kitreasoning.IsClientError(err) {
+				return next, true
+			}
+		}
+	}
+	return native, false
 }
 
 func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
@@ -118,6 +148,11 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	}
 	// 调用方取消既不是渠道故障，也不是渠道恢复信号：失败计数和连续失败序列都保持不变。
 	if err.GetErrorCode() == types.ErrorCodeClientCancelled || errors.Is(err, context.Canceled) {
+		return
+	}
+	// 用户渠道限流在发送前拦下的请求没有到达上游：不计渠道失败，也不当作恢复信号。
+	if IsUserChannelRPMError(err) {
+		RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
 		return
 	}
 	upstreamURLs := common.UpstreamAddresses(c)
@@ -153,28 +188,48 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	if modelName != "" && !modelCircuitMatched {
 		ResetChannelModelFailureConsecutive(channelError.ChannelId, modelName)
 	}
-
-	if constant.ErrorLogEnabled && types.IsRecordErrorLog(err) {
-		userId := c.GetInt("id")
-		tokenName := c.GetString("token_name")
-		modelName := c.GetString("original_model")
-		tokenId := c.GetInt("token_id")
-		userGroup := c.GetString("group")
-		other := model.NewLogOther()
-		if c.Request != nil && c.Request.URL != nil {
-			other.SetPublic("request_path", c.Request.URL.Path)
+	// Health checks pass no relay info and are not part of the channel's request failure rate.
+	if relayInfo != nil && channelError.AutoBan && common.AutomaticDisableFailureRateEnabled && IsChannelFailureForHealth(err) {
+		total, failures, reached := RecordChannelFailureRateResult(channelError.ChannelId, true)
+		if reached {
+			ClearChannelFailureRateCounters(channelError.ChannelId)
+			reason := fmt.Sprintf("channel failure rate %d%% (%d/%d attempts within %d minutes) reached the %d%% gate",
+				failures*100/total, failures, total, common.AutomaticDisableFailureRateWindowMinutes, channelFailureRateThreshold())
+			gopool.Go(func() {
+				DisableChannel(channelError, reason)
+			})
 		}
-		other.SetPublic("error_type", err.GetErrorType())
-		other.SetPublic("error_code", err.GetErrorCode())
-		other.SetPublic("status_code", err.StatusCode)
-		AppendRelayLogAdminInfo(c, relayInfo, other)
-		AppendResponseModelLogInfo(relayInfo, other)
-		AppendTaskPluginContextAuditInfo(c, other)
-		startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
-		if startTime.IsZero() {
-			startTime = time.Now()
-		}
-		useTimeSeconds := int(time.Since(startTime).Seconds())
-		model.RecordErrorLog(c, userId, channelError.ChannelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(upstreamURLs...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 	}
+
+	RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
+}
+
+// RecordRelayErrorLog writes the error log of a failed relay request when
+// error logs are on. channelId is 0 for a request that reached no channel.
+func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
+	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
+		return
+	}
+	userId := c.GetInt("id")
+	tokenName := c.GetString("token_name")
+	modelName := c.GetString("original_model")
+	tokenId := c.GetInt("token_id")
+	userGroup := c.GetString("group")
+	other := model.NewLogOther()
+	if c.Request != nil && c.Request.URL != nil {
+		other.SetPublic("request_path", c.Request.URL.Path)
+	}
+	other.SetPublic("error_type", err.GetErrorType())
+	other.SetPublic("error_code", err.GetErrorCode())
+	other.SetPublic("status_code", err.StatusCode)
+	AppendRelayLogAdminInfo(c, relayInfo, other)
+	appendRequestPluginRecord(relayInfo, other)
+	AppendResponseModelLogInfo(relayInfo, other)
+	AppendTaskPluginContextAuditInfo(c, other)
+	startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+	useTimeSeconds := int(time.Since(startTime).Seconds())
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 }

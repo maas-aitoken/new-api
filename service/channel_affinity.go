@@ -3,13 +3,13 @@ package service
 import (
 	"hash/fnv"
 	"maps"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
@@ -318,11 +318,11 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 		if err != nil {
 			return ""
 		}
-		body, err := storage.Bytes()
-		if err != nil || len(body) == 0 {
+		values, err := common.ReadBodyJSONFields(storage, src.Path)
+		if err != nil {
 			return ""
 		}
-		res := ojson.GetBytes(body, src.Path)
+		res := values[0]
 		if !res.Exists() {
 			return ""
 		}
@@ -593,11 +593,16 @@ func matchChannelAffinityRule(c *gin.Context, setting *operation_setting.Channel
 		if rule.ValueRegex != "" && !matchAnyRegexCached([]string{rule.ValueRegex}, affinityValue) {
 			continue
 		}
+		cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue)
+		// 用户渠道限流走第三方期间，亲和的查、写、清都用独立的键，原自建绑定不动，恢复后仍回到原自建渠道。
+		if scope := UserChannelRPMAffinityScope(c); scope != "" {
+			cacheKeySuffix += ":rpm_" + scope
+		}
 		return channelAffinityMatch{
 			rule:           rule,
 			affinityValue:  affinityValue,
 			usedSource:     usedSource,
-			cacheKeySuffix: buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue),
+			cacheKeySuffix: cacheKeySuffix,
 			path:           path,
 		}, true
 	}
@@ -693,6 +698,18 @@ func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 		return false
 	}
 	return meta.SkipRetry
+}
+
+// ResetChannelAffinityAttempt forgets the affinity state an attempt left on the
+// request, so an auto request that moves to another model retries that model by
+// its own rules: neither the failed model's strict binding nor its tier offset
+// carries over.
+func ResetChannelAffinityAttempt(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(ginKeyChannelAffinitySkipRetry, false)
+	c.Set(ginKeyChannelAffinityRetryOffset, 0)
 }
 
 func ClearCurrentChannelAffinityCache(c *gin.Context) bool {

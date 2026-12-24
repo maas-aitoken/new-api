@@ -48,13 +48,19 @@ export function ErrorEntry(props: { onOpenErrorLog?: () => void }) {
   )
 }
 
-export function ToneBadge(props: { tone: RouteTone; label: string }) {
+export function ToneBadge(props: {
+  tone: RouteTone
+  label: string
+  /** Replaces the label as the tooltip; left out so unchanged callers keep theirs. */
+  title?: string
+}) {
   return (
     <StatusBadge
       label={props.label}
       variant={props.tone}
       size='sm'
       copyable={false}
+      {...(props.title ? { title: props.title } : {})}
     />
   )
 }

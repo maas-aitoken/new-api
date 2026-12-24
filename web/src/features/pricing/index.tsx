@@ -68,6 +68,7 @@ export function PricingContent({
     usableGroup,
     endpointMap,
     autoGroups,
+    modelOrder,
     isLoading,
     priceRate,
     usdExchangeRate,
@@ -103,7 +104,7 @@ export function PricingContent({
     advancedFilters,
     advancedOptions,
     setAdvancedFilter,
-  } = useFilters(models || [])
+  } = useFilters(models || [], modelOrder)
 
   const handleModelClick = useCallback(
     (modelName: string) => {

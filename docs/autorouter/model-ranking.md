@@ -216,17 +216,29 @@ Utility = QualityScale × Q - CostPenalty - CapacityPenalty - SuccessPenalty
 
 `B` 由成本强度在三个内置锚点之间按对数插值，归一化成本强度达到 0.4 时取下限 0.5。比较成本为负，或成本惩罚无法表示为有限数时，该模型不参与评分比较。同等质量和运行状态下成本越低，效用越高。质量接近时，较贵模型需要足够的质量增益来覆盖额外成本。加入更便宜的模型时，其他模型的成本惩罚保持原值。
 
-**容量**：直接读取模型-渠道能力设置的 RPM、TPM、并发上限和当前用量。渠道选择沿用首次尝试的实际规则：调度器预览确定渠道时只计算该渠道，否则按会话亲和或渠道权重计算首次命中概率；已禁用、被能力门控排除的渠道不参与。相同容量池只计算一次；非资源池渠道只有至少设置一项上限时才参与。
-
-对每个候选模型，按渠道命中概率 `p` 聚合有效上限 `L` 和当前用量 `U`。对存在上限的维度计算 `R = clamp((L - U) / L, 0, 1)`，`Capacity` 取 RPM、TPM、并发三个 `R` 的最小值。没有任何有效上限时容量为 1；资源池耗尽时容量为 0。当前用量沿用模型-渠道能力页的 60 秒 RPM/TPM 窗口和在途并发口径。
-
-**成功率**：使用同一 5 分钟窗口的模型级真实结果和低样本先验：
+**容量**：按模型级用量估算，不看并发，也不依赖模型-渠道能力设置的上限。当前用量取近 10 分钟的平均每分钟请求数（RPM）和 token 数（TPM），与模型可用性表同源；基准取过去 24 小时每个 60 秒窗口的 P95（共 1440 个样本）。
 
 ```text
-Success_i = (Successes + 4) / (Samples + 4)
+Capacity = 1 - min(1, max(当前 RPM / 基准 RPM, 当前 TPM / 基准 TPM))
 ```
 
-客户端取消、参数错误、上下文超限和额度耗尽不计样本；超时、上游错误、异常截断等计失败，正常完成计成功。该统计独立于尝试日志开关和采样率。跨实例使用 Redis，Redis 不可用或读取失败时使用本节点内存窗口。
+同一模型的所有渠道得到相同的容量分。没有 24 小时基准时容量按 1 处理并记为未知。429 等失败已经计入成功率，容量只反映当前用量相对平时峰值的占比。
+
+**成功率**：读取 catalog 的 `metrics_10m`，与数据看板「模型可用性」表的 10 分钟窗口同源。`Samples` 是窗口内的模型侧尝试数，`Successes = success_rate / 100 × Samples`。样本不足 20 次时不参与评分，达到后加 4 次先验成功：
+
+```text
+Success_i = 1                                  (Samples < 20)
+Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
+```
+
+网关只在换个模型能服务同一请求时把一次尝试计为失败，按下面的口径：
+
+- 参数错误：auto 请求计失败，因为模型名和推理档位由 auto 写进请求，这个模型拒了这次 auto 请求，也会拒下一次；客户端点名模型的请求不计，参数是客户端为这个模型写的，预测不了 auto 请求。上游说渠道没有这个模型（`model_not_found`）时不论哪种请求都计失败。
+- 客户端取消：auto 请求等了 60 秒仍没收到任何内容（流式的第一段内容，非流式的整个回答）就取消，计失败；60 秒内取消、收到内容后取消，以及点名请求的取消不计。成功的尝试里超过 98% 在 60 秒内给出了内容。
+- 上下文超限和额度耗尽不计样本。
+- 超时、上游错误、异常截断等计失败，正常完成计成功。
+
+该统计来自尝试日志（`relay_attempts`），受尝试日志开关和采样率影响：日志关闭时没有样本，成功率按 1 计；部分采样时样本数按比例偏少。
 
 **参数**：`autorouter_setting.preference_weights`（偏好 → 完整策略）和 `default_preference`（默认 `balanced`）。三档默认原始强度见上表。改动即时生效。JSON 里没写的偏好或维度用内置值，直接写库的负数和 NaN 按 0，大于 1 按 1；设置接口会把五个存储值都限制在 0 到 1。所有画像共用同一套偏好策略；按令牌设的只有偏好这一档。
 
@@ -346,13 +358,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 
 这些只进选路日志，不进消费日志的 `admin_info.auto_router`，免得每条消费日志都变大。
 
-记哪些请求由 `autorouter_setting.route_log_mode` 决定，改了立即生效：
-
-| 值 | 记什么 |
-| --- | --- |
-| `off` | 不记 |
-| `decisions`（默认） | 真正做了决定的请求：这次现调了 jev（无论成败），或者找不到任何模型 |
-| `all` | 所有 auto 请求。命中判断缓存的后续请求、后台辅助请求、会话继承得到的结果都是在重复之前的决定，量大，只有这一档才记 |
+记不记由 `autorouter_setting.route_log_mode` 开关（`on` 默认 / `off`），改了立即生效。开启时只记真正选路的请求：调用了选路策略（无论成败），或者找不到任何模型。网关复用同轮路由的请求（同一条指令的后续请求、子 Agent、上下文压缩）是在重复之前的决定，不记，见 `strategy-integration.md` 第 6 节。早期存下的 `decisions`、`all` 按 `on` 处理。
 
 日志写在日志库里（`LOG_SQL_DSN` 为空时与主库同库），由异步 writer 批量写入，不在请求路径上：队列写满时丢弃并计数，不会拖慢选路；写入失败只记日志。队列容量、每批条数、最长等待毫秒数、清理时每块删除的行数用 `AUTO_ROUTE_LOG_BUFFER_SIZE`（默认 4096）、`AUTO_ROUTE_LOG_BATCH_SIZE`（200）、`AUTO_ROUTE_LOG_FLUSH_MS`（2000）、`AUTO_ROUTE_LOG_CLEANUP_CHUNK`（1000）调整，范围见 `.env.example`。每行的完整过程（`detail`）不超过 32KB，超出时依次去掉比较候选带、整个路由结果。
 
@@ -382,7 +388,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 | `autorouter_setting.rank_sources` | 内置榜单 | 各来源快照日期、生成时间、`taxonomy_version`；手工编辑保存后多一项 `edited_at`，刷新和恢复内置会连同改动一起换掉 |
 | `autorouter_setting.jev_endpoint`、`jev_model`、`jev_api_key` | 空 | jev 的地址、模型和密钥；为空时分别回退到环境变量 `JEV_ENDPOINT`、`JEV_MODEL`、`JEV_API_KEY`。写入前服务端校验：地址必须是 http/https，密钥和模型不能含空白或换行 |
 | `autorouter_setting.artificial_analysis_api_key`、`design_arena_api_key`、`openrouter_api_key` | 空 | 三个榜单来源的 key；为空时回退到下面同名的环境变量 |
-| `autorouter_setting.route_log_mode` | `decisions` | 第 7.5 节：选路日志记哪些请求，`off`、`decisions`、`all` |
+| `autorouter_setting.route_log_mode` | `on` | 第 7.5 节：选路日志开关，`on`、`off` |
 | `autorouter_setting.route_log_retention_days` | `7` | 选路日志保留天数，1-365 |
 | 环境变量 `ARTIFICIAL_ANALYSIS_API_KEY` | 无 | Artificial Analysis 免费接口所需；未设置时不刷新 |
 | 环境变量 `DESIGN_ARENA_API_KEY` | 无 | Design Arena 接口所需（`sk_live_` 开头，经 designarena.ai/developers/apply 申请）；未设置时经 OpenRouter 读取 |
@@ -409,7 +415,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 | `pkg/autorouter/modelrank/sources.go` | 新增 Artificial Analysis 免费接口与 Design Arena 接口加载，无 Design Arena key 时经 OpenRouter `/benchmarks` 读取；新增指标新鲜度统计；LMArena 增加 `creative_writing` 与两个 `industry_*` 分类；删除 OpenRouter 自测 benchmark（GPQA、τ-bench）、AA 指数转发、任务用量、端点延迟的加载 |
 | `pkg/autorouter/modelrank/rank.go` | 等权平均与按指标数的覆盖要求；删除用量加分；帕累托比较只看分数与价格 |
 | `pkg/autorouter/policy.go` | 按第 7.2 节的顺序选画像与列表，记录 `route_profile`、`route_fallback`；每一级列表和 `default_models` 都先按第 7.3 节比较，比不出再取第一个可用的 |
-| `pkg/autorouter/select.go`、`capacity.go` | 第 7.3 节的统一效用评分：质量尺度、固定成本容忍度、渠道能力剩余容量和低样本成功率；按效用降序确定选中模型并写进日志；偏好常量 `capability`、`balanced`、`cost` |
+| `pkg/autorouter/select.go`、`capacity.go` | 第 7.3 节的统一效用评分：质量尺度、固定成本容忍度、基于用量的剩余容量和低样本成功率；按效用降序确定选中模型并写进日志；偏好常量 `capability`、`balanced`、`cost` |
 | `setting/autorouter_setting/` | 新的内置 `task_models.json`；`taxonomy_version` 校验；`task_scores` 从内置 `evidence` 播种，随 `task_models` 一起按版本退回内置；`default_preference`、`preference_weights`，`Policy(preference)` 按令牌的偏好取完整策略 |
 | `model/token.go`、`model/token_cache.go`、`controller/token.go`、`middleware/auth.go` | 令牌新增 `auto_preference` 列（可空，空为平台默认），随令牌创建/更新接口读写，更新时不传则保留原值，不认识的值返回错误；Redis 令牌缓存脚本多存一个字段；鉴权后放进请求上下文 |
 | `web/src/features/keys/` | 令牌表单新增“Auto 模型偏好”下拉，独立于“路由倾向”；审计日志的变更字段多一个标签 |
@@ -430,9 +436,9 @@ Success_i = (Successes + 4) / (Samples + 4)
 | `service/channel_affinity.go`、`service/capability_gate.go`、`service/autorouter.go` | 只读的 `PeekPreferredChannelByAffinity`、`KeptChannels`；`AutoServingModel` 是最终解析和比价共用的服务名规则；Scheduler 的 workload 改在选路之前写 |
 | `service/scheduler_preview.go` | 调 Scheduler 的 `/v1/preview`：整次一个截止时间，只读熔断状态、失败不计入熔断；回 404 的地址一分钟内跳过、接着问下一个；一次最多问 64 个（不能比 Scheduler 的上限大，调大时先升级 Scheduler）；结果带状态写进选路留痕，问过没拿到回答时记 WARN |
 | `pkg/autorouter/select.go`、`policy.go`、`trace.go` | `Candidates.Costs`：一次取齐比较成本；`Excluded` 的模型不参与比较；跳过原因 `scheduler_no_candidate`；`band` 多出成本惩罚、容量惩罚、成功率惩罚和 Utility 字段 |
-| `middleware/auto_route_cost.go`、`middleware/distributor.go` | 实现 `Costs`：调度器预览或原生规则定渠道、按首次命中的分组报价、乘渠道费用倍率，并复用同一批渠道计算容量；预览说没有渠道的模型记进这次请求的拒绝原因 |
+| `middleware/auto_route_cost.go`、`middleware/distributor.go` | 实现 `Costs`：调度器预览或原生规则定渠道、按首次命中的分组报价、乘渠道费用倍率，容量取模型的 10 分钟用量相对 24 小时 P95 基准的剩余比例；预览说没有渠道的模型记进这次请求的拒绝原因 |
 | `web/src/features/system-settings/autorouter/route-log/` | 候选表显示费用倍率、比较成本、成本惩罚、四个运行维度和 Utility；没用上调度器预览时在表上方说明原因，单个模型没用上时写在它的倍率下面 |
-| `pkg/autorouter/metrics.go`、`service/auto_model_metrics.go`、`controller/relay.go` | 按 base model 记录五分钟结果样本；Redis 跨实例共享，读取失败退回节点内存；客户端取消、参数错误、上下文超限和额度耗尽不计结果样本 |
+| `pkg/autorouter/metrics.go`、`service/auto_model_metrics.go`、`controller/relay.go` | 按 base model 记录十五分钟结果样本；Redis 跨实例共享，读取失败退回节点内存；参数错误只计 auto 请求和 `model_not_found`，客户端取消只计 auto 请求等满 60 秒没收到内容的，上下文超限和额度耗尽不计结果样本 |
 | `pkg/autorouter/jev.go`、`setting/autorouter_setting/ranking_edit.go`、`config.go` | 第 8.1 节：`RankingProfiles()` 列出全部画像；`EditedRanking` 校验整份手工榜单、与当前榜单比出改动，返回要写的四项榜单和关掉的定时刷新；`Ranking.Profiles()` 是读写共用的画像列表；`encodeOptions` 与恢复内置共用 |
 | `controller/autorouter.go`、`controller/audit.go`、`router/api-router.go`、`middleware/access_token_routes.go` | `PUT /api/autorouter/ranking`（刷新进行中拒绝、审计 `autorouter.rank_edit`、访问令牌作用域 `option:write`）；`GET /api/autorouter/ranking` 按全部画像列出并给每个模型加 `served` |
 | `web/src/features/system-settings/autorouter/` | 榜单编辑（`ranking-viewer.tsx`、`ranking-table.tsx`、`ranking-add-dialog.tsx`，纯逻辑在 `ranking-draft.ts`）；状态卡标出手工编辑过的榜单，立即刷新前确认 |
@@ -445,7 +451,7 @@ Success_i = (Successes + 4) / (Samples + 4)
 - **分类准确率待校准**：12 个二级类的判定标准需要用标注集验证 jev 的选择准确率。概率最高的二级类直接决定榜单，判错时就落在判错的那个榜单上。
 - **四维权重是全局的**：不同画像的榜单分尺度不同，同一个 w 对选择的影响也不同。权重需要通过真实选路日志按画像观察，按画像分别标定还没做。
 - **选路不再随机探索**：候选按统一效用分降序排列，第一名确定选中。容量和成功率变化会直接改变效用并触发首选换位。
-- **容量取决于渠道上限**：配置了 RPM、TPM 或并发上限时才有对应的余量信号。硬可用性由渠道过滤和调度预览确定。
+- **容量取决于 24 小时基准**：基准来自过去 24 小时每分钟用量的 P95，活跃分钟不足 5% 的模型算不出基准，容量按 1 处理并记为未知。硬可用性由渠道过滤和调度预览确定。
 - **偏好只管选哪个模型**：思考强度由难度、上一轮的档位和大模型收益决定（第 7.2 节），不随偏好变；Scheduler 的路由倾向也与它无关。对话中途换偏好，要到下一个新任务才生效（同任务延续沿用上一次的模型）。
 - **单指标画像的分数偏薄**：`general.browser`、`general.research` 只有一个指标；`general.design`、`general.search`、`general.writing` 在 2026-10-28 的快照里因 `da.slides`、`lma.search`、`lma.document` 停更，实际只剩一到两个有效指标。用很小的分差换很大的价差，依据比多指标画像弱。
 - **提档受模型声明的档位限制**：期望档位按模型渠道声明的档位收敛，声明里最高只到 `high` 的模型，期望档位提到 `xhigh` 也按 `high` 发出。提档只改思考强度，不换更强的模型。

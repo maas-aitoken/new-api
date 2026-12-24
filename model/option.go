@@ -1,11 +1,13 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -20,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Option struct {
@@ -58,6 +61,9 @@ func InitOptionMap() {
 	common.OptionMap["TurnstileCheckEnabled"] = strconv.FormatBool(common.TurnstileCheckEnabled)
 	common.OptionMap["RegisterEnabled"] = strconv.FormatBool(common.RegisterEnabled)
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
+	common.OptionMap["AutomaticDisableFailureRateEnabled"] = strconv.FormatBool(common.AutomaticDisableFailureRateEnabled)
+	common.OptionMap["AutomaticDisableFailureRateWindowMinutes"] = strconv.Itoa(common.AutomaticDisableFailureRateWindowMinutes)
+	common.OptionMap["AutomaticDisableFailureRateThreshold"] = strconv.Itoa(common.AutomaticDisableFailureRateThreshold)
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	common.OptionMap["LogConsumeEnabled"] = strconv.FormatBool(common.LogConsumeEnabled)
 	common.OptionMap["DisplayInCurrencyEnabled"] = strconv.FormatBool(common.DisplayInCurrencyEnabled)
@@ -187,16 +193,11 @@ func InitOptionMap() {
 	common.OptionMap["MjModeClearEnabled"] = strconv.FormatBool(setting.MjModeClearEnabled)
 	common.OptionMap["MjForwardUrlEnabled"] = strconv.FormatBool(setting.MjForwardUrlEnabled)
 	common.OptionMap["MjActionCheckSuccessEnabled"] = strconv.FormatBool(setting.MjActionCheckSuccessEnabled)
-	common.OptionMap["CheckSensitiveEnabled"] = strconv.FormatBool(setting.CheckSensitiveEnabled)
 	common.OptionMap["DemoSiteEnabled"] = strconv.FormatBool(operation_setting.DemoSiteEnabled)
 	common.OptionMap["SelfUseModeEnabled"] = strconv.FormatBool(operation_setting.SelfUseModeEnabled)
 	common.OptionMap["ChannelLockEnabledGroups"] = operation_setting.ChannelLockEnabledGroups
 	common.OptionMap["ModelRequestRateLimitEnabled"] = strconv.FormatBool(setting.ModelRequestRateLimitEnabled)
 	common.OptionMap["TokenRequestRateLimitEnabled"] = strconv.FormatBool(setting.TokenRequestRateLimitEnabled)
-	common.OptionMap["CheckSensitiveOnPromptEnabled"] = strconv.FormatBool(setting.CheckSensitiveOnPromptEnabled)
-	common.OptionMap["StopOnSensitiveEnabled"] = strconv.FormatBool(setting.StopOnSensitiveEnabled)
-	common.OptionMap["SensitiveWords"] = setting.SensitiveWordsToString()
-	common.OptionMap["StreamCacheQueueLength"] = strconv.Itoa(setting.StreamCacheQueueLength)
 	common.OptionMap["AutomaticDisableKeywords"] = operation_setting.AutomaticDisableKeywordsToString()
 	common.OptionMap["UpstreamRefusalRetryEnabled"] = strconv.FormatBool(operation_setting.UpstreamRefusalRetryEnabled)
 	common.OptionMap["UpstreamRefusalRetryAutoOnly"] = strconv.FormatBool(operation_setting.UpstreamRefusalRetryAutoOnly)
@@ -251,25 +252,34 @@ func InitOptionMap() {
 		common.OptionMap["SchedulerKillSwitch"] = "false"
 	}
 
+	common.OptionMap[operation_setting.UserChannelRPMOptionKey] = operation_setting.DefaultUserChannelRPMSettingJSON()
+
 	// 自动添加所有注册的模型配置
 	modelConfigs := config.GlobalConfig.ExportAllConfigs()
 	maps.Copy(common.OptionMap, modelConfigs)
 
 	common.OptionMapRWMutex.Unlock()
-	loadOptionsFromDatabase()
+	if err := LoadOptionsFromDatabase(); err != nil {
+		common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
+	}
 }
 
-func loadOptionsFromDatabase() {
+// LoadOptionsFromDatabase applies every stored option. A failed read keeps
+// the options in memory as they are.
+func LoadOptionsFromDatabase() error {
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
+	passkeyOptionMutex.Lock()
+	defer passkeyOptionMutex.Unlock()
+	options, err := AllOption()
+	if err != nil {
+		return err
+	}
 	defer func() {
 		if err := refreshRequestPolicySnapshot(); err != nil {
 			common.SysError(common.LogText("invalid request policy: %s", err.Error()))
 		}
 	}()
-	passkeyOptionMutex.Lock()
-	defer passkeyOptionMutex.Unlock()
-	options, _ := AllOption()
 	common.OptionMapRWMutex.Lock()
 	quotaDisplayTypeConfigured = false
 	for _, option := range options {
@@ -291,13 +301,16 @@ func loadOptionsFromDatabase() {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	return nil
 }
 
 func SyncOptions(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog(common.LogText("syncing options from database"))
-		loadOptionsFromDatabase()
+		if err := LoadOptionsFromDatabase(); err != nil {
+			common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
+		}
 	}
 }
 
@@ -328,10 +341,16 @@ func validateOptionValue(key string, value string) error {
 	if key == modelNameRuleExactMigratedKey {
 		return errModelNameRuleExactMigratedReadOnly
 	}
+	if key == tokenMonthlyQuotaBackfilledKey {
+		return errTokenMonthlyQuotaBackfilledReadOnly
+	}
 	if err := operation_setting.ValidateQuotaOption(key, value); err != nil {
 		return err
 	}
 	if err := operation_setting.ValidateEpaySignOption(key, value); err != nil {
+		return err
+	}
+	if err := operation_setting.ValidateModelSquareOption(key, value); err != nil {
 		return err
 	}
 	if key == "EmailProvider" || key == "ResendApiKey" || key == "ResendFrom" {
@@ -355,6 +374,9 @@ func validateOptionValue(key string, value string) error {
 	if key == "ResendKeyConfigured" {
 		return common.NewMessage("Resend key configuration status is read-only")
 	}
+	if key == operation_setting.UserChannelRPMOptionKey {
+		return operation_setting.ErrUserChannelRPMOptionReadOnly
+	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
 	}
@@ -363,6 +385,9 @@ func validateOptionValue(key string, value string) error {
 	}
 	if key == operation_setting.LogMaxRangeDaysOptionKey {
 		return operation_setting.ValidateLogMaxRangeDays(value)
+	}
+	if key == operation_setting.SystemTaskRetentionDaysOptionKey {
+		return operation_setting.ValidateSystemTaskRetentionDays(value)
 	}
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
@@ -415,6 +440,7 @@ func UpdateOption(key string, value string) error {
 	if err := DB.Save(&option).Error; err != nil {
 		return err
 	}
+	BumpSyncTopic(SyncTopicOptions)
 	// Update OptionMap
 	return updateOptionMap(key, value)
 }
@@ -478,6 +504,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if err != nil {
 		return err
 	}
+	BumpSyncTopic(SyncTopicOptions)
 	for k, v := range normalizedValues {
 		if err := updateOptionMap(k, v); err != nil {
 			return err
@@ -489,8 +516,76 @@ func UpdateOptionsBulk(values map[string]string) error {
 	return nil
 }
 
+var ErrUserChannelRPMRevisionConflict = errors.New("user channel RPM setting was changed by someone else")
+
+var userChannelRPMOptionMu sync.Mutex
+
+// SaveUserChannelRPMOption 整体替换用户渠道限流配置。库里的 revision 必须仍等于
+// expectedRevision，否则返回 ErrUserChannelRPMRevisionConflict；行锁让多实例并发保存也串行，
+// 进程锁补上 SQLite 不支持 FOR UPDATE 的空缺。build 拿到库里的当前值，返回要写入的新值。
+// 提交后通知各节点重载，本节点立即发布新快照。
+func SaveUserChannelRPMOption(expectedRevision int64, build func(current operation_setting.UserChannelRPMSetting) (operation_setting.UserChannelRPMSetting, error)) (operation_setting.UserChannelRPMSetting, error) {
+	userChannelRPMOptionMu.Lock()
+	defer userChannelRPMOptionMu.Unlock()
+	key := operation_setting.UserChannelRPMOptionKey
+	var saved operation_setting.UserChannelRPMSetting
+	var encoded string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		row := Option{Key: key, Value: operation_setting.DefaultUserChannelRPMSettingJSON()}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+			return err
+		}
+		if err := lockForUpdate(tx).Where(commonKeyCol+" = ?", key).First(&row).Error; err != nil {
+			return err
+		}
+		current, err := operation_setting.ParseUserChannelRPMSetting(row.Value)
+		if err != nil {
+			// 库里的值坏了时不能以它为基础合并，只允许按 revision 0 覆盖。
+			current = operation_setting.DefaultUserChannelRPMSetting()
+		}
+		if current.Revision != expectedRevision {
+			return ErrUserChannelRPMRevisionConflict
+		}
+		next, err := build(current)
+		if err != nil {
+			return err
+		}
+		next.Revision = current.Revision + 1
+		if err := next.Validate(); err != nil {
+			return err
+		}
+		raw, err := common.Marshal(next)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&Option{}).Where(commonKeyCol+" = ?", key).Update("value", string(raw)).Error; err != nil {
+			return err
+		}
+		saved, encoded = next, string(raw)
+		return nil
+	})
+	if err != nil {
+		return operation_setting.UserChannelRPMSetting{}, err
+	}
+	BumpSyncTopic(SyncTopicOptions)
+	if err := updateOptionMap(key, encoded); err != nil {
+		return saved, err
+	}
+	return saved, nil
+}
+
+// ReloadUserChannelRPMOption 从库里重读这一项配置并发布，供发现 Redis 里登记的版本更新时调用。
+func ReloadUserChannelRPMOption() error {
+	var row Option
+	err := DB.Where(commonKeyCol+" = ?", operation_setting.UserChannelRPMOptionKey).Limit(1).Find(&row).Error
+	if err != nil || row.Key == "" {
+		return err
+	}
+	return updateOptionMap(row.Key, row.Value)
+}
+
 func updateOptionMap(key string, value string) (err error) {
-	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == accessTokenNavigationMigratedKey || key == costMultiplierKeyMigratedKey || key == modelNameRuleExactMigratedKey {
+	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || key == accessTokenNavigationMigratedKey || key == costMultiplierKeyMigratedKey || key == modelNameRuleExactMigratedKey || key == tokenMonthlyQuotaBackfilledKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()
@@ -549,6 +644,8 @@ func updateOptionMap(key string, value string) (err error) {
 			common.EmailAliasRestrictionEnabled = boolValue
 		case "AutomaticDisableChannelEnabled":
 			common.AutomaticDisableChannelEnabled = boolValue
+		case "AutomaticDisableFailureRateEnabled":
+			common.AutomaticDisableFailureRateEnabled = boolValue
 		case "AutomaticEnableChannelEnabled":
 			common.AutomaticEnableChannelEnabled = boolValue
 		case "UpstreamRefusalRetryEnabled":
@@ -594,20 +691,14 @@ func updateOptionMap(key string, value string) (err error) {
 			setting.MjForwardUrlEnabled = boolValue
 		case "MjActionCheckSuccessEnabled":
 			setting.MjActionCheckSuccessEnabled = boolValue
-		case "CheckSensitiveEnabled":
-			setting.CheckSensitiveEnabled = boolValue
 		case "DemoSiteEnabled":
 			operation_setting.DemoSiteEnabled = boolValue
 		case "SelfUseModeEnabled":
 			operation_setting.SelfUseModeEnabled = boolValue
-		case "CheckSensitiveOnPromptEnabled":
-			setting.CheckSensitiveOnPromptEnabled = boolValue
 		case "ModelRequestRateLimitEnabled":
 			setting.ModelRequestRateLimitEnabled = boolValue
 		case "TokenRequestRateLimitEnabled":
 			setting.TokenRequestRateLimitEnabled = boolValue
-		case "StopOnSensitiveEnabled":
-			setting.StopOnSensitiveEnabled = boolValue
 		case "SMTPSSLEnabled":
 			common.SMTPSSLEnabled = boolValue
 		case "SMTPStartTLSEnabled":
@@ -823,12 +914,14 @@ func updateOptionMap(key string, value string) (err error) {
 	//	common.ChatLink2 = value
 	case "ChannelDisableThreshold":
 		common.ChannelDisableThreshold, _ = strconv.ParseFloat(value, 64)
+	case "AutomaticDisableFailureRateWindowMinutes":
+		common.AutomaticDisableFailureRateWindowMinutes, _ = strconv.Atoi(value)
+	case "AutomaticDisableFailureRateThreshold":
+		common.AutomaticDisableFailureRateThreshold, _ = strconv.Atoi(value)
 	case "QuotaPerUnit":
 		common.QuotaPerUnit, _ = strconv.ParseFloat(value, 64)
 	case "ChannelLockEnabledGroups":
 		operation_setting.ChannelLockEnabledGroups = value
-	case "SensitiveWords":
-		setting.SensitiveWordsFromString(value)
 	case "AutomaticDisableKeywords":
 		operation_setting.AutomaticDisableKeywordsFromString(value)
 	case "UpstreamRefusalOpeningTexts":
@@ -837,10 +930,10 @@ func updateOptionMap(key string, value string) (err error) {
 		err = operation_setting.AutomaticDisableStatusCodesFromString(value)
 	case "AutomaticRetryStatusCodes":
 		err = operation_setting.AutomaticRetryStatusCodesFromString(value)
-	case "StreamCacheQueueLength":
-		setting.StreamCacheQueueLength, _ = strconv.Atoi(value)
 	case "PayMethods":
 		err = operation_setting.UpdatePayMethodsByJsonString(value)
+	case operation_setting.UserChannelRPMOptionKey:
+		err = operation_setting.LoadUserChannelRPMSettingJSON(value)
 	case "WaffoPayMethods":
 		// WaffoPayMethods is read directly from OptionMap via setting.GetWaffoPayMethods().
 		// The value is already stored in OptionMap at the top of this function (line: common.OptionMap[key] = value).

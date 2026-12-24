@@ -49,6 +49,9 @@ export const apiKeySchema = z.object({
   allow_user_quota_query: z.boolean().optional().default(false),
   // Empty or absent means the key follows the platform default preference.
   auto_preference: z.string().nullish(),
+  // Whether a feedback link may be appended to this key's auto replies.
+  // Absent on responses written before the field existed, which means allowed.
+  auto_feedback_enabled: z.boolean().optional().default(true),
 })
 
 export type ApiKey = z.infer<typeof apiKeySchema>
@@ -100,6 +103,7 @@ export interface ApiKeyFormData {
   cross_group_retry: boolean
   // '' follows the platform default preference.
   auto_preference: string
+  auto_feedback_enabled: boolean
 }
 
 export interface TokenAutoGroupsConfig {

@@ -14,11 +14,13 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
@@ -85,6 +87,7 @@ func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	optionValues := make(map[string]string)
 	channelModelWeComBotWebhookKeyConfigured := false
+	channelWeComBotWebhookKeyConfigured := false
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
@@ -93,6 +96,10 @@ func GetOptions(c *gin.Context) {
 		value := common.Interface2String(v)
 		if k == "monitor_setting.channel_model_wecom_bot_webhook_key" {
 			channelModelWeComBotWebhookKeyConfigured = strings.TrimSpace(value) != ""
+			continue
+		}
+		if k == "monitor_setting.channel_wecom_bot_webhook_key" {
+			channelWeComBotWebhookKeyConfigured = strings.TrimSpace(value) != ""
 			continue
 		}
 		// The WeCom group bot URLs carry the bot key; the resource pool and
@@ -122,6 +129,7 @@ func GetOptions(c *gin.Context) {
 	})
 	common.OptionMapRWMutex.Unlock()
 	options = append(options, &model.Option{Key: "monitor_setting.channel_model_wecom_bot_webhook_key_configured", Value: strconv.FormatBool(channelModelWeComBotWebhookKeyConfigured)})
+	options = append(options, &model.Option{Key: "monitor_setting.channel_wecom_bot_webhook_key_configured", Value: strconv.FormatBool(channelWeComBotWebhookKeyConfigured)})
 	// Display the same effective expressions used by pricing and settlement,
 	// including built-in defaults absent from persisted administrator options.
 	for key, values := range map[string]map[string]string{
@@ -237,18 +245,22 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 		option.Value = normalized
-	case "monitor_setting.channel_model_wecom_bot_enabled":
+	case "monitor_setting.channel_model_wecom_bot_enabled", "monitor_setting.channel_wecom_bot_enabled":
 		enabled, parseErr := strconv.ParseBool(option.Value.(string))
 		if parseErr != nil {
 			common.ApiErrorMsg(c, "企业微信机器人通知开关必须是布尔值")
 			return
 		}
 		monitor := operation_setting.GetMonitorSetting()
-		if enabled && (strings.TrimSpace(monitor.ChannelModelWeComBotURL) == "" || strings.TrimSpace(monitor.ChannelModelWeComBotWebhookKey) == "") {
+		botURL, webhookKey := monitor.ChannelModelWeComBotURL, monitor.ChannelModelWeComBotWebhookKey
+		if option.Key == "monitor_setting.channel_wecom_bot_enabled" {
+			botURL, webhookKey = monitor.ChannelWeComBotURL, monitor.ChannelWeComBotWebhookKey
+		}
+		if enabled && (strings.TrimSpace(botURL) == "" || strings.TrimSpace(webhookKey) == "") {
 			common.ApiErrorMsg(c, "启用企业微信机器人通知前必须配置 URL 和 Webhook Key")
 			return
 		}
-	case "monitor_setting.channel_model_wecom_bot_url":
+	case "monitor_setting.channel_model_wecom_bot_url", "monitor_setting.channel_wecom_bot_url":
 		value := strings.TrimSpace(option.Value.(string))
 		parsed, parseErr := url.ParseRequestURI(value)
 		if parseErr != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || len(value) > 2048 {
@@ -256,14 +268,14 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 		option.Value = value
-	case "monitor_setting.channel_model_wecom_bot_webhook_key":
+	case "monitor_setting.channel_model_wecom_bot_webhook_key", "monitor_setting.channel_wecom_bot_webhook_key":
 		value := strings.TrimSpace(option.Value.(string))
 		if value == "" || len(value) > 1024 {
 			common.ApiErrorMsg(c, "Webhook Key 不能为空且长度不能超过 1024")
 			return
 		}
 		option.Value = value
-	case "monitor_setting.channel_model_wecom_bot_contact":
+	case "monitor_setting.channel_model_wecom_bot_contact", "monitor_setting.channel_wecom_bot_contact":
 		value := strings.TrimSpace(option.Value.(string))
 		if len(value) > 2048 {
 			common.ApiErrorMsg(c, "提醒成员长度不能超过 2048")
@@ -322,6 +334,11 @@ func UpdateOption(c *gin.Context) {
 	default:
 		if isPaymentComplianceOptionKey(option.Key) {
 			common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
+			return
+		}
+		// The request plugin API validates each instance config.
+		if option.Key == request_plugin_setting.InstancesOption {
+			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
 			return
 		}
 	}
@@ -528,6 +545,13 @@ func UpdateOption(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
+	case "autorouter_setting.strategy_api_key":
+		merged, mergeErr := autorouter_setting.GetAutoRouterSetting().MergeStrategyAPIKeys(option.Value.(string))
+		if mergeErr != nil {
+			common.ApiError(c, mergeErr)
+			return
+		}
+		option.Value = merged
 	}
 	isCircuitBreakerUpdate := option.Key == "monitor_setting.channel_model_circuit_breaker_enabled"
 	enableCircuitBreaker := isCircuitBreakerUpdate && option.Value == "true"

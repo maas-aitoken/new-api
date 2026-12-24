@@ -47,6 +47,7 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
       allow_ips: z.string().optional(),
       allow_user_quota_query: z.boolean(),
       auto_preference: z.enum(['default', ...AUTO_PREFERENCES]),
+      auto_feedback_enabled: z.boolean(),
       group: z.string().optional(),
       auto_groups_mode: z.enum(['inherit', 'custom']),
       auto_groups: z.array(z.string()),
@@ -119,6 +120,7 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   allow_ips: '',
   allow_user_quota_query: true,
   auto_preference: 'default',
+  auto_feedback_enabled: true,
   group: DEFAULT_GROUP,
   auto_groups_mode: 'inherit',
   auto_groups: [],
@@ -163,6 +165,7 @@ export function transformFormDataToPayload(
     allow_user_quota_query: data.allow_user_quota_query,
     auto_preference:
       data.auto_preference === 'default' ? '' : data.auto_preference,
+    auto_feedback_enabled: data.auto_feedback_enabled,
     group: data.group || '',
     auto_groups:
       data.group === 'auto' && data.auto_groups_mode === 'custom'
@@ -204,6 +207,7 @@ export function transformApiKeyToFormDefaults(
       AUTO_PREFERENCES.find(
         (preference) => preference === apiKey.auto_preference
       ) ?? 'default',
+    auto_feedback_enabled: apiKey.auto_feedback_enabled !== false,
     group: apiKey.group || DEFAULT_GROUP,
     auto_groups_mode: autoGroupsMode,
     auto_groups: autoGroups,

@@ -197,6 +197,34 @@ test('a recorded log shows its steps in order, from the request to the result', 
   expect(api.get).toHaveBeenCalledWith('/api/auto-route-logs/req-1')
 })
 
+test('user feedback on the routed answer is shown in the header with its notes', async () => {
+  mockLog({
+    ...routed,
+    feedback: {
+      rating: -1,
+      tags: ['slow'],
+      comment: '等了很久',
+      submitted_at: 1700000000,
+    },
+  })
+  renderDrawer({})
+
+  await screen.findByText('Request')
+  expect(screen.getByText('User feedback')).toBeVisible()
+  expect(screen.getByText('Negative feedback')).toBeVisible()
+  expect(screen.getByText('Feedback notes')).toBeVisible()
+  expect(screen.getByText('slow · 等了很久')).toBeVisible()
+})
+
+test('a log nobody rated shows no feedback rows', async () => {
+  mockLog(routed)
+  renderDrawer({})
+
+  await screen.findByText('Request')
+  expect(screen.queryByText('User feedback')).toBeNull()
+  expect(screen.queryByText('Feedback notes')).toBeNull()
+})
+
 test('classification shows the Langfuse observation link from the recorded detail', async () => {
   mockLog({
     ...routed,
@@ -240,7 +268,7 @@ test('a trace that lost its request facts skips that step instead of crashing th
   expect(screen.queryByText('Request')).not.toBeInTheDocument()
 })
 
-test('the model that was chosen is marked in the comparison, and a better-ranked model says why it was skipped', async () => {
+test('the model that was chosen is marked in the comparison', async () => {
   mockLog(routed)
   renderDrawer({})
 
@@ -248,11 +276,6 @@ test('the model that was chosen is marked in the comparison, and a better-ranked
   expect(chosenRow).not.toBeNull()
   expect(within(chosenRow as HTMLElement).getByText('sonnet')).toBeVisible()
   expect(screen.queryAllByText('Chosen')).toHaveLength(1)
-  expect(
-    screen.getByText('Capabilities fall short of the request', { exact: false })
-  ).toBeVisible()
-  expect(screen.getByText('opus')).toBeVisible()
-  expect(screen.getByText('and 3 more')).toBeVisible()
 })
 
 test('a comparison by platform cost shows the multiplier of each candidate, where it came from and the compared cost', async () => {
@@ -317,11 +340,6 @@ test('a comparison by platform cost shows the multiplier of each candidate, wher
     within(otherRow).getByText('The scheduler has not loaded this model yet')
   ).toBeVisible()
   expect(
-    screen.getByText(
-      /The cost multiplier never changes what the user is billed/
-    )
-  ).toBeVisible()
-  expect(
     screen.queryByText(/so every multiplier follows the native routing rules/)
   ).not.toBeInTheDocument()
 })
@@ -368,39 +386,6 @@ test.each([
   }
 )
 
-test('a model the scheduler could not place says so in the skipped list', async () => {
-  const baseTrace = routed.detail?.trace
-  if (!baseTrace) throw new Error('the fixture has no trace')
-  mockLog({
-    ...routed,
-    detail: {
-      ...routed.detail,
-      trace: {
-        ...routedTrace,
-        ladder: [
-          {
-            profile: 'code.build',
-            models: 3,
-            outcome: 'compared',
-            model: 'sonnet',
-            skipped: [
-              { model: 'opus', score: 0.97, reason: 'scheduler_no_candidate' },
-            ],
-          },
-        ],
-      },
-    },
-  })
-  renderDrawer({})
-
-  expect(
-    await screen.findByText(
-      'The scheduler has no channel that can take it right now',
-      { exact: false }
-    )
-  ).toBeVisible()
-})
-
 test('a comparison by user price alone keeps the original columns', async () => {
   mockLog(routed)
   renderDrawer({})
@@ -408,11 +393,6 @@ test('a comparison by user price alone keeps the original columns', async () => 
   await screen.findByText('Chosen')
   expect(
     screen.queryByRole('columnheader', { name: 'Cost multiplier' })
-  ).not.toBeInTheDocument()
-  expect(
-    screen.queryByText(
-      /The cost multiplier never changes what the user is billed/
-    )
   ).not.toBeInTheDocument()
 })
 
@@ -923,65 +903,11 @@ test('a deterministic adaptive comparison shows the cost penalty and utility ran
     await screen.findByRole('columnheader', { name: 'Cost penalty' })
   ).toBeVisible()
   expect(screen.getByRole('columnheader', { name: 'Utility' })).toBeVisible()
-  expect(
-    screen.getByText(/Quality scale 1\.2500.*\$8\.5 per million tokens/)
-  ).toBeVisible()
-  expect(
-    screen.getByText(/Capacity is the lowest remaining fraction/)
-  ).toBeVisible()
   expect(screen.getByText('0.0338')).toBeVisible()
   expect(
     screen.queryByRole('columnheader', { name: 'Probability' })
   ).not.toBeInTheDocument()
   expect(screen.queryByText('Sampling temperature')).not.toBeInTheDocument()
-})
-
-test.each([
-  {
-    fromDifficulty: true,
-    text: 'Capability need 0.8333 from task difficulty sets the capability and cost weights.',
-  },
-  {
-    fromDifficulty: false,
-    text: 'No task difficulty was available, so the neutral capability need 0.8333 applies.',
-  },
-])(
-  'a balanced comparison with need_from_difficulty $fromDifficulty explains where its capability need came from',
-  async ({ fromDifficulty, text }) => {
-    const log = adaptiveLog({
-      shares: { balanced: 1 },
-      position: 1,
-      cost_scale: 8.5,
-      weights: balancedWeights,
-      tiers,
-    })
-    const pick = log.detail?.result?.pick
-    if (!pick) throw new Error('the fixture has no comparison')
-    pick.cost_scale = 8.5
-    pick.need = 0.8333
-    pick.need_from_difficulty = fromDifficulty
-    mockLog(log)
-    renderDrawer({})
-
-    expect(await screen.findByText(text)).toBeVisible()
-  }
-)
-
-test('a comparison without a capability need shows no need line', async () => {
-  const log = adaptiveLog({
-    shares: { balanced: 1 },
-    position: 1,
-    cost_scale: 8.5,
-    weights: balancedWeights,
-    tiers,
-  })
-  mockLog(log)
-  renderDrawer({})
-
-  expect(
-    await screen.findByRole('columnheader', { name: 'Utility' })
-  ).toBeVisible()
-  expect(screen.queryByText(/capability need/i)).not.toBeInTheDocument()
 })
 
 const legacyPick = {
@@ -1035,7 +961,6 @@ test.each([
       screen.getByRole('columnheader', { name: 'Capacity premium' })
     ).toBeVisible()
     expect(screen.getByText('Pool pressure 80%')).toBeVisible()
-    expect(screen.getByText(/Candidates within 0.0700/)).toBeVisible()
     expect(
       screen.queryByRole('columnheader', { name: 'Cost score' })
     ).not.toBeInTheDocument()
@@ -1118,7 +1043,41 @@ test('a legacy busy pool explains the reselection instead of calling the model u
   ).not.toBeInTheDocument()
 })
 
-test('a channel-capacity comparison omits historical request counts and explains its capacity', async () => {
+test('models the conversation failed on are listed as skipped in the model selection', async () => {
+  mockLog(
+    structuredClone({
+      ...logItem,
+      detail: {
+        result: { resolved_model: 'general', model: 'general' },
+        trace: {
+          request: { human_turns: 1, text_runes: 4, session: true },
+          judgment: 'cache',
+          failed_models: ['grok-4.6', 'coder'],
+          ladder: [{ outcome: 'first_available', models: 1, model: 'general' }],
+        },
+      },
+    }) as RouteLog
+  )
+  renderDrawer({})
+
+  expect(
+    await screen.findByText(
+      'Skipped after failing in this conversation: grok-4.6, coder'
+    )
+  ).toBeVisible()
+})
+
+test('a selection without failed models shows no skipped line', async () => {
+  mockLog(routed)
+  renderDrawer({})
+
+  await screen.findByText('Chosen')
+  expect(
+    screen.queryByText(/Skipped after failing in this conversation/)
+  ).not.toBeInTheDocument()
+})
+
+test('a channel-capacity comparison omits historical request counts', async () => {
   mockLog(routed)
   renderDrawer({})
 
@@ -1126,15 +1085,19 @@ test('a channel-capacity comparison omits historical request counts and explains
   expect(
     screen.queryByRole('columnheader', { name: 'Requests' })
   ).not.toBeInTheDocument()
-  expect(screen.getByRole('columnheader', { name: 'Samples' })).toBeVisible()
   expect(
-    screen.getByText(
-      'Capacity is the lowest remaining fraction of configured RPM, TPM and in-flight limits. Scheduler and affinity use their concrete channel; native estimates use first-attempt probabilities. No effective limit or estimate means full capacity; an exhausted pool means none.'
-    )
-  ).toBeVisible()
+    screen.queryByRole('columnheader', { name: 'Samples' })
+  ).not.toBeInTheDocument()
+  expect(screen.getByRole('columnheader', { name: 'TTFT' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'TTFT score' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('columnheader', { name: 'TTFT penalty' })
+  ).not.toBeInTheDocument()
 })
 
-test('a historical request-share comparison keeps its request and outcome evidence', async () => {
+test('a historical request-share comparison keeps its request evidence', async () => {
   const historical = structuredClone(routed) as RouteLog
   const band = historical.detail?.result?.pick?.band
   if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
@@ -1145,18 +1108,61 @@ test('a historical request-share comparison keeps its request and outcome eviden
 
   await screen.findByText('Chosen')
   expect(screen.getByRole('columnheader', { name: 'Requests' })).toBeVisible()
-  expect(screen.getByRole('columnheader', { name: 'Samples' })).toBeVisible()
+  expect(
+    screen.queryByRole('columnheader', { name: 'Samples' })
+  ).not.toBeInTheDocument()
   const chosenRow = screen.getByText('Chosen').closest('tr') as HTMLElement
   expect(within(chosenRow).getByText('0')).toBeVisible()
-  expect(within(chosenRow).getByText('20')).toBeVisible()
-  expect(
-    screen.getByText(
-      'Capacity is one minus the request share. Success adds four prior successes to the measured outcomes; Samples shows the evidence strength.'
-    )
-  ).toBeVisible()
 })
 
-test('a compacted current comparison states its retained count and omitted probability', async () => {
+test('a comparison with measured TTFT shows each model’s time', async () => {
+  const measured = structuredClone(routed) as RouteLog
+  const band = measured.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].ttft_ms = 800
+  band[0].ttft_samples = 20
+  band[1].ttft_ms = 1600
+  band[1].ttft_samples = 20
+  if (!measured.detail?.result?.pick) throw new Error('the fixture has no pick')
+  measured.detail.result.pick.ttft_reference_ms = 800
+  measured.detail.result.pick.ttft_penalty = 0.15
+  mockLog(measured)
+  renderDrawer({})
+
+  await screen.findByText('Chosen')
+  const chosenRow = screen.getByText('Chosen').closest('tr') as HTMLElement
+  expect(within(chosenRow).getByText('0.8 s')).toBeVisible()
+  const otherRow = screen.getByText('haiku').closest('tr') as HTMLElement
+  expect(within(otherRow).getByText('1.6 s')).toBeVisible()
+  expect(within(otherRow).queryByText('0.6000')).not.toBeInTheDocument()
+})
+
+test('a model with no measured TTFT sorts last in both directions like the dash it shows', async () => {
+  const user = userEvent.setup()
+  const unmeasured = structuredClone(routed) as RouteLog
+  const band = unmeasured.detail?.result?.pick?.band
+  if (!band?.[0] || !band[1]) throw new Error('the fixture has no candidates')
+  band[0].ttft_ms = 2400
+  band[1].ttft_ms = 0
+  mockLog(unmeasured)
+  renderDrawer({})
+
+  const models = () =>
+    screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => row.querySelector('span.font-mono')?.textContent)
+
+  await screen.findByText('Chosen')
+  const otherRow = screen.getByText('haiku').closest('tr') as HTMLElement
+  expect(within(otherRow).getByText('-')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'TTFT' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+  await user.click(screen.getByRole('button', { name: 'TTFT: Descending' }))
+  expect(models()).toEqual(['sonnet', 'haiku'])
+})
+
+test('a compacted comparison still marks the chosen model and lists the shortened collections', async () => {
   const compacted = structuredClone(routed) as RouteLog
   if (!compacted.detail) throw new Error('the fixture has no detail')
   compacted.detail.truncated = {
@@ -1178,12 +1184,7 @@ test('a compacted current comparison states its retained count and omitted proba
   mockLog(compacted)
   renderDrawer({})
 
-  expect(
-    await screen.findByText(
-      'Showing 2 of 4 compared models; omitted sampling probability 0.2500.'
-    )
-  ).toBeVisible()
-  expect(screen.getByText('Chosen')).toBeVisible()
+  expect(await screen.findByText('Chosen')).toBeVisible()
   expect(
     screen.getByText(
       'Some routing details were omitted or shortened to fit the log.'
@@ -1191,7 +1192,6 @@ test('a compacted current comparison states its retained count and omitted proba
   ).toBeVisible()
   expect(screen.getByText('trace.ladder: 1/3')).toBeVisible()
   expect(screen.getByText('trace.ladder.skipped: 0/8')).toBeVisible()
-  expect(screen.getByText('and 2 more')).toBeVisible()
 })
 
 test('partial current data omits unavailable algorithm fields instead of inventing zeros', async () => {
@@ -1667,3 +1667,135 @@ test('non-array pick.band in corrupted detail does not crash selection rendering
   expect(screen.getByText('Routed to')).toBeVisible()
 })
 
+test('an autorouterd decision shows its classification, comparison and version like the built-in algorithm', async () => {
+  mockLog({
+    ...logItem,
+    judgment: 'remote',
+    source: 'remote',
+    detail: {
+      result: {
+        model: 'sonnet',
+        resolved_model: 'sonnet',
+        source: 'remote',
+        strategy_id: 'autorouterd',
+        strategy_latency_ms: 430,
+      },
+      trace: {
+        request: { protocol: 'anthropic', human_turns: 2, text_runes: 80 },
+        judgment: 'remote',
+        ladder: [
+          {
+            profile: 'code.build',
+            models: 2,
+            outcome: 'compared',
+            model: 'sonnet',
+          },
+        ],
+      },
+      decisions: [
+        {
+          model: 'sonnet',
+          effort_mode: 'set',
+          effort: 'high',
+          score: 0.8,
+          reason: 'jev',
+        },
+        {
+          model: 'haiku',
+          effort_mode: 'set',
+          effort: 'high',
+          score: 0.7,
+          reason: 'utility_runner_up',
+        },
+      ],
+      attempts: [
+        { retry_index: 0, route: { model: 'sonnet' }, status: 'succeeded' },
+      ],
+      strategy_trace: {
+        schema: 'autorouterd.trace/v1',
+        build: 'a968e090c',
+        config: '9c41e2d0',
+        catalog_version: 'cat-1',
+        ranking: '2026-12-14T07:36:49Z',
+        elapsed_ms: 412,
+        judgment: 'live',
+        source: 'jev',
+        jev_latency_ms: 388,
+        jev: { model: 'jev-mock' },
+        decision: routed.detail?.result?.decision,
+        trace: {
+          ...routedTrace,
+          ladder: [
+            {
+              profile: 'code.build',
+              models: 39,
+              outcome: 'compared',
+              model: 'sonnet',
+              skipped: [
+                { model: 'opus', score: 0.97, reason: 'not_candidate' },
+              ],
+            },
+          ],
+        },
+        pick: { ...routed.detail?.result?.pick, band_total: 115 },
+        route: {
+          profile: 'code.build',
+          model: 'sonnet',
+          effort: 'high',
+          effort_mode: 'set',
+        },
+      },
+    },
+  })
+  renderDrawer({})
+
+  expect(await screen.findByText('Classified just now')).toBeVisible()
+  expect(screen.getByText('Validity check')).toBeVisible()
+  expect(screen.getByText('388 ms')).toBeVisible()
+  const chosenRow = (await screen.findByText('Chosen')).closest('tr')
+  expect(within(chosenRow as HTMLElement).getByText('sonnet')).toBeVisible()
+  expect(screen.getByText('a968e090c')).toBeVisible()
+  expect(screen.getByText('9c41e2d0')).toBeVisible()
+  expect(screen.getByText('412 ms')).toBeVisible()
+  expect(screen.getByText('Strategy Top-K candidates')).toBeVisible()
+})
+
+test('a request that recovered on a retry lists each failed try and marks the model that served it', async () => {
+  mockLog({
+    ...routed,
+    detail: {
+      ...routed.detail,
+      attempts: [
+        {
+          retry_index: 0,
+          route: { profile: 'code.build', model: 'sonnet' },
+          status: 'failed',
+          failures: [
+            {
+              channel_id: 5,
+              status_code: 500,
+              code: 'do_request_failed',
+              error: 'http2: timeout awaiting response headers',
+            },
+          ],
+          failures_more: 2,
+        },
+        {
+          retry_index: 1,
+          route: { profile: 'code.build', model: 'haiku' },
+          status: 'succeeded',
+        },
+      ],
+    },
+  })
+  renderDrawer({})
+
+  expect(
+    await screen.findByText(
+      'sonnet · Channel #5 · 500 · do_request_failed · http2: timeout awaiting response headers'
+    )
+  ).toBeVisible()
+  expect(screen.getByText('sonnet · 2 more failed tries')).toBeVisible()
+  const servedRow = screen.getByText('Chosen').closest('tr') as HTMLElement
+  expect(within(servedRow).getByText('haiku')).toBeVisible()
+})

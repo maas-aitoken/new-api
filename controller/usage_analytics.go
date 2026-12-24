@@ -16,7 +16,7 @@ import (
 
 const (
 	adminUsageAnalyticsMaxDays = 92
-	selfUsageAnalyticsMaxDays  = 30
+	selfUsageAnalyticsMaxDays  = 31
 )
 
 // parseUsageAnalyticsRange validates timestamps and the allowed time span.
@@ -68,6 +68,14 @@ func usageIselfFromQuery(c *gin.Context) (iself bool, ok bool) {
 	return true, true
 }
 
+// usageKeyScopeFromQuery reads which of the caller's keys a self view counts. An
+// unknown value falls back to "all" rather than erroring, so an older console
+// keeps working. See model.UsageKeyScope for the meanings.
+func usageKeyScopeFromQuery(c *gin.Context) model.UsageKeyScope {
+	scope, _ := model.ParseUsageKeyScope(c.Query("key_scope"))
+	return scope
+}
+
 func usagePlatformFromQuery(c *gin.Context) string {
 	platform := strings.ToLower(strings.TrimSpace(c.Query("platform")))
 	if platform == "" {
@@ -105,13 +113,16 @@ func GetUsagePlatforms(c *gin.Context) {
 		if withUsage != nil && !withUsage[config.Name] {
 			continue
 		}
-		label := config.Label
-		if label == "" {
-			label = strings.ToUpper(config.Name)
-		}
-		platforms = append(platforms, gin.H{"value": config.Name, "label": label})
+		platforms = append(platforms, gin.H{"value": config.Name, "label": externalPlatformLabel(config)})
 	}
 	common.ApiSuccess(c, platforms)
+}
+
+func externalPlatformLabel(config service.ExternalPlatformConfig) string {
+	if config.Label != "" {
+		return config.Label
+	}
+	return strings.ToUpper(config.Name)
 }
 
 // usageViewerScope: everyone (nil UserIDs) for administrators and SSO accounts above every department;
@@ -236,6 +247,8 @@ func GetUsageDataScope(c *gin.Context) {
 		"user_count":            len(scope.UserIDs),
 		"default_business_unit": scope.DefaultBusinessUnit,
 		"default_department":    scope.DefaultDepartment,
+		// The own-usage endpoints narrow by token_id and iself; an older new-api has no such flag.
+		"self_filters": true,
 	})
 }
 
@@ -286,6 +299,7 @@ func GetSelfUsageAnalytics(c *gin.Context) {
 		Platform:  usagePlatformFromQuery(c),
 		TokenID:   usageTokenIDFromQuery(c),
 		Iself:     iself,
+		KeyScope:  usageKeyScopeFromQuery(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -364,43 +378,7 @@ func GetSelfPeakTPM(c *gin.Context) {
 		UserID:    userID,
 		TokenID:   usageTokenIDFromQuery(c),
 		Iself:     iself,
-	})
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	common.ApiSuccess(c, points)
-}
-
-// selfMinuteUsageMaxDays bounds the log scan behind the minute-level chart.
-const selfMinuteUsageMaxDays = 2
-
-// GetSelfMinuteUsage returns the caller's usage per minute and model, for ranges the hourly data cannot show.
-func GetSelfMinuteUsage(c *gin.Context) {
-	userID := c.GetInt("id")
-	if userID <= 0 {
-		common.ApiErrorMsg(c, "invalid user")
-		return
-	}
-	start, end, ok := parseUsageAnalyticsRange(c, selfMinuteUsageMaxDays)
-	if !ok {
-		return
-	}
-	if usagePlatformFromQuery(c) != "local" {
-		common.ApiErrorMsg(c, "minute usage is only available for the local platform")
-		return
-	}
-	iself, ok := usageIselfFromQuery(c)
-	if !ok {
-		return
-	}
-	points, err := model.GetMinuteUsage(model.MinuteUsageParams{
-		Start:     start,
-		End:       end,
-		ModelName: c.Query("model"),
-		UserID:    userID,
-		TokenID:   usageTokenIDFromQuery(c),
-		Iself:     iself,
+		KeyScope:  usageKeyScopeFromQuery(c),
 	})
 	if err != nil {
 		common.ApiError(c, err)

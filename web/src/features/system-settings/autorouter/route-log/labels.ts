@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 
 import type { RoutePresentationSchema } from './presentation'
-import type { RoutePreviewOutcome, RouteResult } from './types'
+import type {
+  RouteFeedback,
+  RoutePreviewOutcome,
+  RouteResult,
+} from './types'
 
 export type RouteTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral'
 
@@ -38,6 +42,24 @@ export function outcomeTone(outcome: string): RouteTone {
   return outcome === 'failed' ? 'danger' : 'success'
 }
 
+export function feedbackLabel(t: TFunction, feedback: RouteFeedback): string {
+  return feedback.rating > 0
+    ? t('Positive feedback')
+    : t('Negative feedback')
+}
+
+export function feedbackTone(feedback: RouteFeedback): RouteTone {
+  return feedback.rating > 0 ? 'success' : 'danger'
+}
+
+/** The reason tags and the comment the user added, separated by " · "; empty when there are none. */
+export function feedbackNote(feedback: RouteFeedback): string {
+  return [...(feedback.tags ?? []), feedback.comment ?? '']
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(' · ')
+}
+
 export function judgmentLabel(t: TFunction, judgment: string): string {
   switch (judgment) {
     case 'live':
@@ -50,12 +72,16 @@ export function judgmentLabel(t: TFunction, judgment: string): string {
       return t('Classifier failed recently')
     case 'session':
       return t('Followed the session')
-    case 'auxiliary':
-      return t('Background request')
+    case 'compaction':
+      return t('Context compaction')
     case 'no_instruction':
       return t('No instruction to classify')
     case 'unroutable':
       return t('No model available')
+    case 'remote':
+      return t('Strategy decision')
+    case 'remote_failed':
+      return t('Strategy failed')
     default:
       return judgment
   }
@@ -79,17 +105,25 @@ export function judgmentNote(t: TFunction, judgment: string): string {
       )
     case 'session':
       return t(
-        'A sub-agent task without readable text follows the route of its session.'
+        'The request follows the route of its session: it continues the previous task, or it is a sub-agent task without readable text.'
       )
-    case 'auxiliary':
+    case 'compaction':
       return t(
-        'Background requests such as titles or suggestions are never classified.'
+        'A context compaction summarizes the conversation for the model that holds it, so it follows the route of its session.'
       )
     case 'no_instruction':
       return t('The request holds no readable instruction to classify.')
     case 'unroutable':
       return t(
         'None of the ranked models can serve this request, so the classifier was not called.'
+      )
+    case 'remote':
+      return t(
+        'Selected by a pluggable HTTP routing strategy using gateway candidate signals.'
+      )
+    case 'remote_failed':
+      return t(
+        'No strategy, including the built-in fallback, returned a valid decision.'
       )
     default:
       return ''
@@ -99,13 +133,16 @@ export function judgmentNote(t: TFunction, judgment: string): string {
 export function judgmentTone(judgment: string): RouteTone {
   switch (judgment) {
     case 'live':
+    case 'remote':
       return 'success'
     case 'cache':
     case 'session':
+    case 'compaction':
       return 'info'
     case 'recent_failure':
       return 'warning'
     case 'live_failed':
+    case 'remote_failed':
     case 'unroutable':
       return 'danger'
     default:
@@ -133,6 +170,8 @@ export function skipReasonLabel(t: TFunction, reason: string): string {
       return t("Ruled out by the client's own reasoning settings")
     case 'unavailable':
       return t('Unavailable')
+    case 'not_candidate':
+      return t('Not among the gateway candidates')
     case 'scheduler_no_candidate':
       return t('The scheduler has no channel that can take it right now')
     default:
@@ -249,8 +288,71 @@ export function routeSourceLabel(t: TFunction, source: string): string {
       return t('Previous route')
     case 'default':
       return t('Default models')
+    case 'remote':
+      return t('External strategy')
     default:
       return source
+  }
+}
+
+export function fallbackReasonLabel(t: TFunction, reason: string): string {
+  switch (reason) {
+    case 'strategy_timeout':
+      return t('Strategy timed out')
+    case 'strategy_error':
+      return t('Strategy call failed')
+    case 'abstained':
+      return t('Strategy abstained')
+    case 'invalid_decision':
+      return t('Returned ineligible model')
+    case 'strategy_not_found':
+      return t('Strategy not registered')
+    case 'no_candidates':
+      return t('No candidate in the strategy pool')
+    case 'empty_response':
+      return t('Empty strategy response')
+    default:
+      return reason
+  }
+}
+
+export type RouteParamsMeta = {
+  strategy?: string
+  experiment?: string
+  variant?: string
+  fallback?: string
+  cleanParams: string
+}
+
+export function parseRouteParamsMeta(raw: string): RouteParamsMeta {
+  if (!raw || raw.trim() === '') {
+    return { cleanParams: '' }
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { cleanParams: raw }
+    }
+    const obj = parsed as Record<string, unknown>
+    const strategy =
+      typeof obj._auto_strategy === 'string' ? obj._auto_strategy : undefined
+    const experiment =
+      typeof obj._auto_exp === 'string' ? obj._auto_exp : undefined
+    const variant =
+      typeof obj._auto_var === 'string' ? obj._auto_var : undefined
+    const fallback =
+      typeof obj._auto_fallback === 'string' ? obj._auto_fallback : undefined
+    const rest: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (!k.startsWith('_auto_')) {
+        rest[k] = v
+      }
+    }
+    const cleanParams =
+      Object.keys(rest).length > 0 ? JSON.stringify(rest) : ''
+    return { strategy, experiment, variant, fallback, cleanParams }
+  } catch {
+    return { cleanParams: raw }
   }
 }
 

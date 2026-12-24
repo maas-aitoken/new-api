@@ -2,6 +2,9 @@ package config
 
 import (
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testConfigWithMap struct {
@@ -93,4 +96,55 @@ func TestUpdateConfigFromMap_ScalarFieldsUnchanged(t *testing.T) {
 	if cfg.Modes["m"] != "v" {
 		t.Errorf("Modes should be unchanged, got %v", cfg.Modes)
 	}
+}
+
+type testExperiment struct {
+	ID string `json:"id"`
+}
+
+type testTrafficPolicy struct {
+	ActiveStrategy string          `json:"active_strategy,omitempty"`
+	Experiment     *testExperiment `json:"experiment,omitempty"`
+	Allowlist      []string        `json:"allowlist,omitempty"`
+}
+
+type testConfigWithPolicy struct {
+	TrafficPolicy testTrafficPolicy `json:"traffic_policy"`
+}
+
+func TestUpdateConfigFromMap_ObjectReplacement(t *testing.T) {
+	cfg := &testConfigWithPolicy{}
+	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{
+		"traffic_policy": `{"active_strategy":"s1","experiment":{"id":"exp1"},"allowlist":["token:1"]}`,
+	}))
+	require.NotNil(t, cfg.TrafficPolicy.Experiment)
+	require.Equal(t, []string{"token:1"}, cfg.TrafficPolicy.Allowlist)
+
+	// 关闭实验后下发的策略不再带 experiment / allowlist，内存里的旧值也必须清掉。
+	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{
+		"traffic_policy": `{"active_strategy":"s1"}`,
+	}))
+	assert.Nil(t, cfg.TrafficPolicy.Experiment)
+	assert.Empty(t, cfg.TrafficPolicy.Allowlist)
+	assert.Equal(t, "s1", cfg.TrafficPolicy.ActiveStrategy)
+}
+
+type testPointerTarget struct {
+	A string `json:"a"`
+	B string `json:"b"`
+}
+
+type testConfigWithPointer struct {
+	Target *testPointerTarget `json:"target"`
+}
+
+func TestUpdateConfigFromMap_PointerIdentityAndReplacement(t *testing.T) {
+	target := &testPointerTarget{A: "a", B: "b"}
+	cfg := &testConfigWithPointer{Target: target}
+	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{
+		"target": `{"a":"next"}`,
+	}))
+	assert.Same(t, target, cfg.Target, "已有指针身份必须保留，包级别名才能读到新值")
+	assert.Equal(t, "next", target.A)
+	assert.Empty(t, target.B, "新 JSON 省略的字段不能残留旧值")
 }

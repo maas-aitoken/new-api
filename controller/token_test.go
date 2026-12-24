@@ -606,6 +606,235 @@ func TestUpdateTokenMasksKeyInResponse(t *testing.T) {
 	}
 }
 
+// user_rpm is the ceiling a key's owner sets for themselves, independent of the
+// admin-only rpm column. Three things have to hold: a client that does not know
+// the field cannot clear it (hence the pointer in tokenRequest), the owner can
+// set it back to 0 (hence the single-column write, since Update()'s Select list
+// skips zero values), and -1 stays an administrator's privilege.
+func TestUpdateTokenAppliesTheOwnersOwnRateLimit(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "self-limited-token", "selfrpm1234token567")
+
+	updateBody := func(extra map[string]any) map[string]any {
+		body := map[string]any{
+			"id":                   token.Id,
+			"name":                 "self-limited-token",
+			"expired_time":         -1,
+			"unlimited_quota":      true,
+			"model_limits_enabled": false,
+			"model_limits":         "",
+			"group":                "default",
+			"cross_group_retry":    false,
+		}
+		maps.Copy(body, extra)
+		return body
+	}
+	update := func(extra map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", updateBody(extra), 1)
+		UpdateToken(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	stored := func() (int, int) {
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		return row.UserRPM, row.UserTPM
+	}
+	assertStored := func(wantRPM, wantTPM int, msg string) {
+		t.Helper()
+		gotRPM, gotTPM := stored()
+		assert.Equal(t, wantRPM, gotRPM, "user_rpm: "+msg)
+		assert.Equal(t, wantTPM, gotTPM, "user_tpm: "+msg)
+	}
+
+	require.True(t, update(map[string]any{"user_rpm": 30, "user_tpm": 50000}).Success)
+	assertStored(30, 50000, "both ceilings are stored")
+
+	require.True(t, update(nil).Success)
+	assertStored(30, 50000, "a request without the fields must keep both ceilings")
+
+	require.True(t, update(map[string]any{"user_tpm": 0}).Success)
+	assertStored(30, 0, "an explicit 0 clears only the field it names")
+
+	require.True(t, update(map[string]any{"user_rpm": 0}).Success)
+	assertStored(0, 0, "an explicit 0 must clear the ceiling")
+
+	require.True(t, update(map[string]any{"user_rpm": 45, "user_tpm": 8000}).Success)
+	for _, field := range []string{"user_rpm", "user_tpm"} {
+		rejected := update(map[string]any{field: -1})
+		assert.False(t, rejected.Success, "%s: -1 means unlimited and is the administrator's to set", field)
+	}
+	assertStored(45, 8000, "a refused request must not touch either stored ceiling")
+}
+
+// The owner sets the daily spend alert on the API keys page and an administrator
+// then adjusts it from the key list, so the value the owner saved has to come back
+// in the admin list response. A column missing from a write's Select or from the
+// list response makes the admin form open blank and silently reset the threshold.
+func TestOwnerDailySpendAlertIsReadableByTheAdminList(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "alerting-token", "dailyalert1234token5")
+
+	// 拥有者在「API 密钥」页保存阈值。
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id": token.Id, "name": "alerting-token", "expired_time": -1, "unlimited_quota": true,
+		"model_limits_enabled": false, "model_limits": "", "group": "default", "cross_group_retry": false,
+		"daily_spend_alert": 2500000,
+	}, 1)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var row model.Token
+	require.NoError(t, db.First(&row, token.Id).Error)
+	require.Equal(t, 2500000, row.DailySpendAlert, "owner's save must reach the column")
+
+	// 管理员页读的是这个列表接口。
+	listCtx, listRecorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/admin?p=1&size=10", nil, 1)
+	AdminListTokens(listCtx)
+	require.Equal(t, http.StatusOK, listRecorder.Code)
+	assert.Contains(t, listRecorder.Body.String(), "\"daily_spend_alert\":2500000",
+		"the admin list must carry the threshold, or the admin form opens blank")
+}
+
+// An administrator provisioning a key edits the owner's own ceilings and the
+// daily spend alert in the same form, so the admin config request has to carry
+// all three. Leaving one out of the request struct or out of AdminUpdateConfig's
+// Select makes the console accept the edit, report success and silently drop the
+// value, which is why each one is asserted as stored here rather than returned.
+func TestAdminUpdateTokenConfigStoresOwnerCeilingsAndDailyAlert(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "admin-configured-token", "adminconfig1234token")
+
+	update := func(body map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/admin/1", body, 1)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+		AdminUpdateTokenConfig(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	assertStored := func(wantRPM, wantTPM, wantAlert int, msg string) {
+		t.Helper()
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		assert.Equal(t, wantRPM, row.UserRPM, "user_rpm: "+msg)
+		assert.Equal(t, wantTPM, row.UserTPM, "user_tpm: "+msg)
+		assert.Equal(t, wantAlert, row.DailySpendAlert, "daily_spend_alert: "+msg)
+	}
+
+	require.True(t, update(map[string]any{"user_rpm": 30, "user_tpm": 50000, "daily_spend_alert": 2500000}).Success)
+	assertStored(30, 50000, 2500000, "an administrator may set all three for the owner")
+
+	require.True(t, update(map[string]any{"name": "renamed"}).Success)
+	assertStored(30, 50000, 2500000, "a request without the fields must keep them")
+
+	// 0 清除/跟默认、-1 关闭提醒，都是零值或负值，只有显式 Select 才落得了库。
+	require.True(t, update(map[string]any{"user_rpm": 0, "user_tpm": 0, "daily_spend_alert": -1}).Success)
+	assertStored(0, 0, -1, "clearing the ceilings and turning the alert off must persist")
+
+	require.True(t, update(map[string]any{"user_rpm": 45, "user_tpm": 8000, "daily_spend_alert": 700}).Success)
+	for _, field := range []string{"user_rpm", "user_tpm"} {
+		rejected := update(map[string]any{field: -1})
+		assert.False(t, rejected.Success, "%s: negative is not a ceiling the owner can have", field)
+	}
+	assert.False(t, update(map[string]any{"daily_spend_alert": -2}).Success, "-2 is not a valid alert state")
+	assertStored(45, 8000, 700, "a refused request must not touch any of the three")
+}
+
+// The three quota modes are mutually exclusive and share three columns, so every
+// switch has to clear the two columns it no longer owns. A leftover remain_quota
+// would keep charging a monthly key against a stale one-time balance, and a
+// leftover monthly_quota_limit would keep refusing a key switched back to
+// unlimited. This is what UpdateQuotaLimit's explicit Select protects.
+func TestAdminUpdateTokenQuotaLimitKeepsTheThreeModesExclusive(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "quota-limited-token", "quotalimit1234token5")
+
+	setLimit := func(body map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPatch, "/api/token/admin/1/quota-limit", body, 1)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+		AdminUpdateTokenQuotaLimit(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	assertStored := func(wantUnlimited bool, wantRemain int, wantMonthly int, msg string) {
+		t.Helper()
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		assert.Equal(t, wantUnlimited, row.UnlimitedQuota, "unlimited_quota: "+msg)
+		assert.Equal(t, wantRemain, row.RemainQuota, "remain_quota: "+msg)
+		assert.Equal(t, wantMonthly, row.MonthlyQuotaLimit, "monthly_quota_limit: "+msg)
+	}
+
+	require.True(t, setLimit(map[string]any{"mode": "monthly", "amount": 500000}).Success)
+	assertStored(true, 0, 500000, "a monthly cap leaves the one-time balance gate open")
+
+	require.True(t, setLimit(map[string]any{"mode": "onetime", "amount": 1200}).Success)
+	assertStored(false, 1200, 0, "switching to one-time must clear the monthly cap")
+
+	require.True(t, setLimit(map[string]any{"mode": "none"}).Success)
+	assertStored(true, 0, 0, "switching to unlimited must clear both")
+
+	require.True(t, setLimit(map[string]any{"mode": "monthly", "amount": 800}).Success)
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "unknown mode", body: map[string]any{"mode": "weekly", "amount": 100}},
+		{name: "monthly without an amount", body: map[string]any{"mode": "monthly", "amount": 0}},
+		{name: "one-time without an amount", body: map[string]any{"mode": "onetime", "amount": 0}},
+		{name: "negative amount", body: map[string]any{"mode": "monthly", "amount": -1}},
+		{name: "amount above the token ceiling", body: map[string]any{"mode": "monthly", "amount": maxTokenQuota() + 1}},
+	} {
+		assert.False(t, setLimit(tc.body).Success, tc.name)
+	}
+	assertStored(true, 0, 800, "a refused request must not touch any of the three columns")
+}
+
+// 管理员锁定的 Key 是「给用户单开一把能用隐藏分组模型、但他复刻不了」的载体，所以
+// 拥有者既不能改配置也不能删除（删掉重建就绕过了管理员配的分组授权和额度），但必须
+// 还能停用——Key 泄露时拥有者要能自己止损。
+func TestConfigLockedKeyRejectsOwnerEditsButStillAllowsDisabling(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "locked-token", "locked1234token5678")
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).
+		Update("config_locked", true).Error)
+
+	body := map[string]any{
+		"id": token.Id, "name": "renamed-by-owner", "expired_time": -1,
+		"unlimited_quota": true, "group": "default",
+	}
+
+	// 改配置：拒。断言到具体文案，免得这个用例因为别的校验失败而误过。
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
+	UpdateToken(ctx)
+	editResp := decodeAPIResponse(t, recorder)
+	assert.False(t, editResp.Success, "锁定的 Key 不允许拥有者改配置")
+	assert.Contains(t, editResp.Message, "locked by an administrator")
+
+	// 删除：拒。
+	ctx, recorder = newAuthenticatedContext(t, http.MethodDelete, "/api/token/", nil, 1)
+	ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+	DeleteToken(ctx)
+	deleteResp := decodeAPIResponse(t, recorder)
+	assert.False(t, deleteResp.Success, "锁定的 Key 不允许拥有者删除")
+	assert.Contains(t, deleteResp.Message, "locked by an administrator")
+
+	// 批量删除也要挡住，否则单删的限制从这条路被绕过。
+	deleted, err := model.BatchDeleteTokens([]int{token.Id}, 1)
+	require.NoError(t, err)
+	assert.Zero(t, deleted, "批量删除必须跳过锁定的 Key")
+
+	var row model.Token
+	require.NoError(t, db.First(&row, token.Id).Error)
+	assert.Equal(t, "locked-token", row.Name, "被拒的请求不该改到任何字段")
+
+	// 停用：放行（status_only）。
+	ctx, recorder = newAuthenticatedContext(t, http.MethodPut,
+		"/api/token/?status_only=1", map[string]any{"id": token.Id, "status": 2}, 1)
+	ctx.Request.URL.RawQuery = "status_only=1"
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success, "锁定的 Key 仍要能被拥有者停用")
+	require.NoError(t, db.First(&row, token.Id).Error)
+	assert.Equal(t, 2, row.Status)
+}
+
 func TestGetTokenKeyRequiresOwnershipAndReturnsFullKey(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	token := seedToken(t, db, 1, "owned-token", "owner1234token5678")
@@ -753,6 +982,83 @@ func TestTokenAutoPreferenceOnCreateAndUpdate(t *testing.T) {
 	}
 }
 
+// auto_feedback_enabled 是 MaaS 加的字段：新建不传即允许在 auto 回复末尾插入反馈链接，
+// 更新不传保留原值，老控制台改一次令牌不会把拥有者关掉的开关悄悄打开。
+func TestTokenAutoFeedbackEnabledOnCreateAndUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target string
+		stored *bool // nil 创建令牌；非 nil 先存下这个开关再更新
+		field  *bool // nil 表示请求里不带 auto_feedback_enabled
+		want   bool  // 期望的开关状态，true 为允许插入反馈链接
+	}{
+		{name: "create without the field allows feedback", target: "/api/token/", want: true},
+		{name: "create with feedback turned off", target: "/api/token/", field: common.GetPointer(false), want: false},
+		{name: "update without the field keeps the stored switch", target: "/api/token/", stored: common.GetPointer(false), want: false},
+		{name: "update turns it back on", target: "/api/token/", stored: common.GetPointer(false), field: common.GetPointer(true), want: true},
+		{name: "update turns it off", target: "/api/token/", stored: common.GetPointer(true), field: common.GetPointer(false), want: false},
+		{name: "status update leaves it alone", target: "/api/token/?status_only=true", stored: common.GetPointer(false), field: common.GetPointer(true), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			body := map[string]any{"name": "auto-feedback", "expired_time": -1, "unlimited_quota": true, "status": common.TokenStatusEnabled}
+			if tc.field != nil {
+				body["auto_feedback_enabled"] = *tc.field
+			}
+			var recorder *httptest.ResponseRecorder
+			if tc.stored == nil {
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPost, tc.target, body, 1)
+				AddToken(ctx)
+			} else {
+				token := seedToken(t, db, 1, "auto-feedback", "auto-feedback-key")
+				require.NoError(t, db.Model(token).Update("auto_feedback_disabled", !*tc.stored).Error)
+				body["id"] = token.Id
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPut, tc.target, body, 1)
+				UpdateToken(ctx)
+			}
+			response := decodeAPIResponse(t, recorder)
+			require.True(t, response.Success, response.Message)
+
+			var saved []model.Token
+			require.NoError(t, db.Where("name = ?", "auto-feedback").Find(&saved).Error)
+			require.Len(t, saved, 1)
+			assert.Equal(t, !tc.want, saved[0].AutoFeedbackDisabled)
+			var returned struct {
+				AutoFeedbackEnabled bool `json:"auto_feedback_enabled"`
+			}
+			require.NoError(t, common.Unmarshal(response.Data, &returned))
+			assert.Equal(t, tc.want, returned.AutoFeedbackEnabled)
+		})
+	}
+}
+
+// 管理员代拥有者改配置走的是另一条更新路径和另一份 Select，开关在那里同样要能落库、能保留。
+func TestAdminUpdateTokenConfigStoresAutoFeedbackEnabled(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "admin-feedback-token", "adminfeedback1234token")
+
+	update := func(body map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/admin/1", body, 1)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+		AdminUpdateTokenConfig(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	stored := func() bool {
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		return !row.AutoFeedbackDisabled
+	}
+
+	require.True(t, update(map[string]any{"auto_feedback_enabled": false}).Success)
+	assert.False(t, stored(), "管理员替拥有者关闭反馈")
+	require.True(t, update(map[string]any{"name": "renamed"}).Success)
+	assert.False(t, stored(), "不带该字段的请求必须保留原值")
+	require.True(t, update(map[string]any{"auto_feedback_enabled": true}).Success)
+	assert.True(t, stored(), "重新打开是零值，只有显式 Select 才写得了库")
+}
+
 // 场景、模型配置方式和描述是 MaaS 加的字段，new-api 自带控制台和老脚本不传：
 // 更新时没传必须保留原值，否则在旧控制台改一次，业务 key 就变成办公 key。
 // 没传 routing_mode 建的令牌存空值（锁定模型），业务 key 一律锁定模型。
@@ -843,8 +1149,12 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 	saved := *routerSetting
 	t.Cleanup(func() { *routerSetting = saved })
 	routerSetting.Enabled = true
-	routerSetting.TaskModels = map[string][]string{}
-	routerSetting.DefaultModels = []string{"ranked-model"}
+	routerSetting.Strategies = []autorouter_setting.StrategyConfig{{
+		ID:              "autorouter_v1",
+		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
+		Endpoint:        "http://127.0.0.1:8310/v1/route",
+		CandidateModels: []string{"ranked-model"},
+	}}
 
 	for _, tc := range []struct {
 		name     string
@@ -853,7 +1163,8 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 		rejected bool
 	}{
 		{name: "a pool with a ranked model", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "ranked-model,private-model"}},
-		{name: "a pool with only unranked models", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "private-model,auto"}, rejected: true},
+		{name: "a pool outside every strategy's candidates is routed by the built-in strategy", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "private-model,auto"}},
+		{name: "a pool holding nothing but auto", request: map[string]any{"routing_mode": "smart", "model_limits_enabled": true, "model_limits": "auto"}, rejected: true},
 		{name: "no pool", request: map[string]any{"routing_mode": "smart"}},
 		{name: "a locked key may hold unranked models", request: map[string]any{"routing_mode": "fixed", "model_limits_enabled": true, "model_limits": "private-model"}},
 		{name: "a hybrid key may hold unranked models for direct calls", request: map[string]any{"routing_mode": "hybrid", "model_limits_enabled": true, "model_limits": "private-model"}},
@@ -886,7 +1197,7 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 		token := seedToken(t, db, 1, "smart-pool", "smart-pool-key")
 		require.NoError(t, db.Model(token).UpdateColumns(map[string]any{"routing_mode": "smart"}).Error)
 		body := map[string]any{"id": token.Id, "name": "smart-pool", "expired_time": -1, "unlimited_quota": true,
-			"model_limits_enabled": true, "model_limits": "private-model"}
+			"model_limits_enabled": true, "model_limits": "auto"}
 		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
 		UpdateToken(ctx)
 
@@ -899,7 +1210,7 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 }
 
 // 列表里的本月用量来自看板的小时汇总表 quota_data，只算本自然月、按令牌汇总；
-// 汇总表查不到时字段不返回，前端显示占位而不是 0。
+// 调用次数和消耗额度同源，汇总表查不到时字段不返回，前端显示占位而不是 0。
 func TestTokenListShowsThisMonthsUsage(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	busy := seedToken(t, db, 1, "busy-token", "busy1234busy5678")
@@ -937,11 +1248,27 @@ func TestTokenListShowsThisMonthsUsage(t *testing.T) {
 		{TokenID: busy.Id, CreatedAt: monthStart - 3600, Count: 9, Quota: 900},               // 上个月
 	}).Error)
 
+	// 调用次数和消耗额度都来自汇总表：本月 300 + 50，上个月 900 不算。
 	items = listUsage()
 	assert.EqualValues(t, 5, items["busy-token"]["monthly_calls"])
-	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"])
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "本月费用与调用次数同源，取汇总表")
 	assert.EqualValues(t, 0, items["idle-token"]["monthly_calls"], "a key without calls this month shows 0, not a placeholder")
 	assert.EqualValues(t, 0, items["idle-token"]["monthly_quota"])
+
+	// 令牌上的实时计数器只服务月度上限，不再影响列表展示。
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).Updates(map[string]any{
+		"monthly_quota_used": 420,
+		"monthly_reset_at":   monthStart,
+	}).Error)
+	items = listUsage()
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "列表金额不取令牌月度计数器")
+
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).Updates(map[string]any{
+		"monthly_quota_used": 0,
+		"monthly_reset_at":   monthStart - 1,
+	}).Error)
+	items = listUsage()
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "计数器未回填或跨月时不影响列表金额")
 }
 
 func TestGetTokenUsageFollowsTheUserQuotaSwitchAndIPWhitelist(t *testing.T) {
