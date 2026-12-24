@@ -62,7 +62,7 @@ func collectTierCheckpoints(expr string) []int64 {
 
 // BuildAutoRouterCatalog 导出无敏感凭证的 Auto 选路聚合目录：
 // 拆解后的模型基础价格、分组倍率、渠道费用倍率与优先级/权重、能力声明、实时容量余量、
-// 近 1 小时性能统计与 15 分钟成败计数。
+// 近 1 小时性能统计与 10/30 分钟模型成功率、平均 TTFT。
 func BuildAutoRouterCatalog() (*autorouter.CatalogSnapshot, error) {
 	channels, err := model.GetAllChannels(0, 0, true, true)
 	if err != nil {
@@ -72,14 +72,15 @@ func BuildAutoRouterCatalog() (*autorouter.CatalogSnapshot, error) {
 	groupNames := append(slices.Sorted(maps.Keys(groupRatios)), "auto")
 	now := time.Now().Unix()
 	perfByModel := queryCatalogPerf1h(now, groupNames)
-	metrics15m := queryCatalogMetrics15m(now)
+	metrics10m := queryCatalogMetrics(10)
+	metrics30m := queryCatalogMetrics(30)
 	capacities := model.GetModelUsageCapacities()
-	return buildAutoRouterCatalogSnapshot(channels, perfByModel, metrics15m, capacities)
+	return buildAutoRouterCatalogSnapshot(channels, perfByModel, metrics10m, metrics30m, capacities)
 }
 
 // BuildAutoRouterCatalogFromChannels 与数据库解耦，便于单元测试验证脱敏规则与价格/容量聚合。
 func BuildAutoRouterCatalogFromChannels(channels []*model.Channel) (*autorouter.CatalogSnapshot, error) {
-	return buildAutoRouterCatalogSnapshot(channels, nil, nil, nil)
+	return buildAutoRouterCatalogSnapshot(channels, nil, nil, nil, nil)
 }
 
 func queryCatalogPerf1h(now int64, groupNames []string) map[string]*autorouter.CatalogPerfSummary {
@@ -126,20 +127,28 @@ func queryCatalogPerf1h(now int64, groupNames []string) map[string]*autorouter.C
 	return perfByModel
 }
 
-func queryCatalogMetrics15m(now int64) map[string]autorouter.MetricSample {
-	result := make(map[string]autorouter.MetricSample)
-	rows, err := model.QueryAutoAttemptMetrics(now-int64(autorouter.MetricsWindow/time.Second), now, nil)
+// queryCatalogMetrics 复用模型可用性看板的窗口统计，返回各模型的成功率与平均 TTFT。
+func queryCatalogMetrics(minutes int) map[string]*autorouter.CatalogModelMetrics {
+	result := make(map[string]*autorouter.CatalogModelMetrics)
+	window, err := model.GetRecentModelAvailability(minutes, nil)
 	if err != nil {
-		common.SysError("failed to query auto model metrics: " + err.Error())
+		common.SysError("failed to query model availability for auto catalog: " + err.Error())
 		return result
 	}
-	for _, row := range rows {
-		result[row.ModelName] = autorouter.MetricSample{
-			Successes: row.Successes,
-			Failures:  row.Failures,
-			TtftSumMs: row.TtftSumMs,
-			TtftCount: row.TtftCount,
+	for _, row := range window.Models {
+		scored := row.SuccessCount + row.StreamErrorCount + row.FailedCount
+		if scored <= 0 {
+			continue
 		}
+		item := &autorouter.CatalogModelMetrics{
+			SuccessRate: math.Round(float64(row.SuccessCount)/float64(scored)*10000) / 100,
+			Samples:     scored,
+		}
+		if row.TtftCount > 0 {
+			item.AvgTtftMs = row.TtftSumMs / row.TtftCount
+			item.TtftSamples = row.TtftCount
+		}
+		result[row.ModelName] = item
 	}
 	return result
 }
@@ -147,7 +156,8 @@ func queryCatalogMetrics15m(now int64) map[string]autorouter.MetricSample {
 func buildAutoRouterCatalogSnapshot(
 	channels []*model.Channel,
 	perfByModel map[string]*autorouter.CatalogPerfSummary,
-	metrics15m map[string]autorouter.MetricSample,
+	metrics10m map[string]*autorouter.CatalogModelMetrics,
+	metrics30m map[string]*autorouter.CatalogModelMetrics,
 	capacities map[string]model.ModelCapacity,
 ) (*autorouter.CatalogSnapshot, error) {
 	setting := autorouter_setting.GetAutoRouterSetting()
@@ -224,11 +234,12 @@ func buildAutoRouterCatalogSnapshot(
 			Pricing:         pricing,
 			Channels:        servingChannels,
 			Perf1h:          perfByModel[modelName],
-			Metrics15m:      metrics15m[modelName],
+			Metrics10m:      metrics10m[modelName],
+			Metrics30m:      metrics30m[modelName],
 		}
 	}
 
-	// 版本哈希只针对结构化配置（价格、分组倍率、渠道拓扑与倍率），排除每秒变化的 15m 计数器，
+	// 版本哈希只针对结构化配置（价格、分组倍率、渠道拓扑与倍率），排除实时变化的可用性指标，
 	// 方便调用方对比静态配置是否变更。
 	versionDigest := computeCatalogVersion(groupRatios, modelsMap)
 

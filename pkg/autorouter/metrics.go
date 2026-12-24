@@ -1,16 +1,11 @@
 package autorouter
 
-import "time"
-
-// MetricsWindow is how far back a MetricSample reaches.
-const MetricsWindow = 15 * time.Minute
-
-// MetricSample is a model's outcomes over MetricsWindow, aggregated across the gateway's
-// instances. Successes and Failures count only outcomes attributable to the model.
-// TtftSumMs and TtftCount add up the measured times to first content.
-type MetricSample struct {
-	Successes int64 `json:"successes"`
-	Failures  int64 `json:"failures"`
-	TtftSumMs int64 `json:"ttft_sum_ms,omitempty"`
-	TtftCount int64 `json:"ttft_count,omitempty"`
+// CatalogModelMetrics 是模型在一个可用性窗口内的成功率与平均首 token 延迟，
+// 口径与数据看板的模型可用性表一致：调用方问题不计入成功率的分母，
+// 平均 TTFT 只统计记到 TTFT 的尝试。Samples、TtftSamples 是对应的样本数，供策略判断样本是否足够。
+type CatalogModelMetrics struct {
+	SuccessRate float64 `json:"success_rate"`
+	Samples     int64   `json:"samples"`
+	AvgTtftMs   int64   `json:"avg_ttft_ms,omitempty"`
+	TtftSamples int64   `json:"ttft_samples,omitempty"`
 }
