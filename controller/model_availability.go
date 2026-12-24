@@ -4,8 +4,8 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/attemptlog"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -34,7 +34,8 @@ func GetModelAvailability(c *gin.Context) {
 		common.ApiErrorMsg(c, "failed to query model availability")
 		return
 	}
-	window.ErrorLogEnabled = constant.ErrorLogEnabled
+	window.AttemptLogEnabled = attemptlog.Enabled()
+	window.AttemptLogSampleRate = attemptlog.SampleRate()
 	common.ApiSuccess(c, window)
 }
 

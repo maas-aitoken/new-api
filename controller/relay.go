@@ -18,7 +18,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/observability"
 	"github.com/QuantumNous/new-api/pkg/attemptlog"
-	"github.com/QuantumNous/new-api/pkg/autorouter"
 	channelcapacity "github.com/QuantumNous/new-api/pkg/channel_capacity"
 	channelmetrics "github.com/QuantumNous/new-api/pkg/channel_metrics"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -223,20 +222,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}()
 	}
 
-	defer func() {
-		recovered := recover()
-		resultErr := newAPIError
-		if recovered != nil {
-			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
-		}
-		if relayFormat != types.RelayFormatOpenAIRealtime {
-			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
-		}
-		if recovered != nil {
-			panic(recovered)
-		}
-	}()
-
 	// 上游拒答时重试：每次尝试写给客户端的数据先压着，拒答的尝试才能丢掉重来。
 	// 要装在心跳之前，处在最里层，写超时和心跳都包在它外面。「仅 auto」下锁定模型的
 	// 请求不装：拒答照原样透传，不重试。
@@ -399,6 +384,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		attempt := attemptScope.BeginAttempt(c, relayInfo.RetryIndex, attemptlog.ChannelTarget{
 			ChannelId:         channel.Id,
 			ChannelType:       channel.Type,
+			ModelName:         relayInfo.OriginModelName,
 			UpstreamModelName: relayInfo.GetUpstreamModelName(),
 			UsingGroup:        relayInfo.UsingGroup,
 		}, &attemptlog.Pricing{
@@ -409,12 +395,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			ModelPrice:      priceData.ModelPrice,
 			UsePrice:        priceData.UsePrice,
 		})
-		// The auto router's success rate counts every attempt on a ranked model,
-		// whether auto chose it or the client named it.
-		autoModel := service.AutoRankedModel(relayInfo.OriginModelName)
-		if autoRoute := service.GetAutoRouterResult(c); common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && autoRoute != nil {
-			autoModel = autoRoute.Route.Model
-		}
 
 		// The closure keeps the in-flight counter balanced even when the relay
 		// panics, because the deferred decrement still runs while unwinding.
@@ -425,6 +405,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			attemptCtx, attemptSpan = otelRuntime.StartAttempt(attemptParentCtx)
 		}
 		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					panicErr := types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
+					attempt.Finish(c, finishInputFor(c, relayInfo, panicErr))
+					panic(recovered)
+				}
+			}()
 			c.Request = c.Request.WithContext(attemptCtx)
 			defer func() { c.Request = c.Request.WithContext(attemptParentCtx) }()
 			channelmetrics.IncInFlight(channel.Id)
@@ -509,16 +496,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		finishInput := finishInputFor(c, relayInfo, attemptOutcomeErr)
 		outcome := attempt.Finish(c, finishInput)
-		measuredTtft, sentContent := attempt.TTFTMs()
-		judgesModel := attemptJudgesModel(outcome, finishInput.InternalErrCode,
-			common.GetContextKeyBool(c, constant.ContextKeyAutoRouted), sentContent, attempt.Elapsed())
-		if autoModel != "" && judgesModel {
-			ttftMs := int64(-1)
-			if sentContent {
-				ttftMs = measuredTtft
-			}
-			autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK, ttftMs)
-		}
+		judgesModel := attempt.JudgesModel()
 
 		if newAPIError == nil {
 			// 兜底：成功的尝试一定到过上游，没经过发送钩子的路径在这里补交用户渠道限流计数并告警。
@@ -689,7 +667,15 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	}
 
 	if info.StreamStatus != nil {
-		in.StreamEndReason = string(info.StreamStatus.EndReason)
+		snapshot := info.StreamStatus.OutcomeSnapshot()
+		in.StreamEndReason = string(snapshot.EndReason)
+		in.StreamOutcome = string(snapshot.Response)
+		in.StreamHasErrors = snapshot.HasErrors
+		in.StreamExpectsTerminal = snapshot.ExpectsTerminal
+		in.StreamErrorCode = snapshot.ErrorCode
+		in.StreamErrorType = snapshot.ErrorType
+		in.StreamErrorStatus = snapshot.ErrorStatus
+		in.StreamIncompleteReason = snapshot.IncompleteReason
 	}
 
 	if apiErr != nil {
@@ -700,36 +686,6 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	}
 
 	return in
-}
-
-// clientGiveUpWait is how long a client waits without seeing any content
-// before its cancellation counts against the model. Over 98% of successful
-// attempts have shown content by then: a stream its first content, a
-// non-stream request its whole answer.
-const clientGiveUpWait = 60 * time.Second
-
-// attemptJudgesModel reports whether an attempt's outcome says how the model
-// serves auto requests, which is what the auto router's success rate predicts:
-// a failure counts when another model could have served the same request.
-func attemptJudgesModel(outcome, internalErrCode string, autoRouted, sentContent bool, elapsed time.Duration) bool {
-	switch outcome {
-	case attemptlog.OutcomeInvalidRequest:
-		// A channel without the model rejects every request for it.
-		if internalErrCode == string(types.ErrorCodeModelNotFound) {
-			return true
-		}
-		// auto writes the model and its reasoning into the request, so a model
-		// that rejects one auto request rejects the next. A client that names
-		// the model writes them for that model itself.
-		return autoRouted
-	case attemptlog.OutcomeClientCancelled:
-		// Waiting this long without seeing anything is giving up on the model;
-		// leaving earlier or after content arrived is the client's own choice.
-		return autoRouted && !sentContent && elapsed >= clientGiveUpWait
-	case attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
-		return false
-	}
-	return true
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {

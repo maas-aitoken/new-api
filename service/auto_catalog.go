@@ -15,9 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
-	channelcapacity "github.com/QuantumNous/new-api/pkg/channel_capacity"
-	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/autorouter_setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -71,57 +68,87 @@ func BuildAutoRouterCatalog() (*autorouter.CatalogSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pools []*model.CapacityPool
-	if allPools, pErr := model.GetCapacityPools(""); pErr == nil {
-		pools = allPools
-	}
 	groupRatios := ratio_setting.GetGroupRatioCopy()
 	groupNames := append(slices.Sorted(maps.Keys(groupRatios)), "auto")
-	perfByModel := queryCatalogPerf1h(groupNames)
-	return buildAutoRouterCatalogSnapshot(channels, pools, perfByModel)
+	now := time.Now().Unix()
+	perfByModel := queryCatalogPerf1h(now, groupNames)
+	metrics15m := queryCatalogMetrics15m(now)
+	capacities := model.GetModelUsageCapacities()
+	return buildAutoRouterCatalogSnapshot(channels, perfByModel, metrics15m, capacities)
 }
 
 // BuildAutoRouterCatalogFromChannels 与数据库解耦，便于单元测试验证脱敏规则与价格/容量聚合。
 func BuildAutoRouterCatalogFromChannels(channels []*model.Channel) (*autorouter.CatalogSnapshot, error) {
-	return buildAutoRouterCatalogSnapshot(channels, nil, nil)
+	return buildAutoRouterCatalogSnapshot(channels, nil, nil, nil)
 }
 
-func queryCatalogPerf1h(groupNames []string) map[string]*autorouter.CatalogPerfSummary {
+func queryCatalogPerf1h(now int64, groupNames []string) map[string]*autorouter.CatalogPerfSummary {
 	perfByModel := make(map[string]*autorouter.CatalogPerfSummary)
-	perfAll, perfErr := perfmetrics.QuerySummaryAll(1, groupNames)
-	if perfErr != nil {
+	rows, err := model.QueryRelayAttemptPerfBuckets(now-3600, now, 3600, groupNames, nil)
+	if err != nil {
+		common.SysError("failed to query model performance metrics: " + err.Error())
 		return perfByModel
 	}
-	for _, item := range perfAll.Models {
-		perfByModel[item.ModelName] = &autorouter.CatalogPerfSummary{
-			AvgLatencyMs: item.AvgLatencyMs,
-			AvgTps:       item.AvgTps,
-			SuccessRate:  item.SuccessRate,
+	type aggregate struct {
+		requests, successes, latencyMs, ttftMs, ttftCount, outputTokens, generationMs int64
+	}
+	byModel := make(map[string]*aggregate)
+	for _, row := range rows {
+		item := byModel[row.ModelName]
+		if item == nil {
+			item = &aggregate{}
+			byModel[row.ModelName] = item
 		}
-		if detail, qErr := perfmetrics.Query(perfmetrics.QueryParams{
-			Model:         item.ModelName,
-			Hours:         1,
-			AllowedGroups: groupNames,
-		}); qErr == nil && len(detail.Series) > 0 {
-			var sumTtft, countTtft int64
-			for _, pt := range detail.Series {
-				if pt.AvgTtftMs > 0 {
-					sumTtft += pt.AvgTtftMs
-					countTtft++
-				}
-			}
-			if countTtft > 0 {
-				perfByModel[item.ModelName].AvgTtftMs = sumTtft / countTtft
-			}
+		item.requests += row.RequestCount
+		item.successes += row.SuccessCount
+		item.latencyMs += row.TotalLatencyMs
+		item.ttftMs += row.TtftSumMs
+		item.ttftCount += row.TtftCount
+		item.outputTokens += row.OutputTokens
+		item.generationMs += row.GenerationMs
+	}
+	for modelName, item := range byModel {
+		if item.requests <= 0 {
+			continue
 		}
+		summary := &autorouter.CatalogPerfSummary{
+			AvgLatencyMs: item.latencyMs / item.requests,
+			SuccessRate:  math.Round(float64(item.successes)/float64(item.requests)*10000) / 100,
+		}
+		if item.ttftCount > 0 {
+			summary.AvgTtftMs = item.ttftMs / item.ttftCount
+		}
+		if item.generationMs > 0 {
+			summary.AvgTps = math.Round(float64(item.outputTokens)/(float64(item.generationMs)/1000)*100) / 100
+		}
+		perfByModel[modelName] = summary
 	}
 	return perfByModel
 }
 
+func queryCatalogMetrics15m(now int64) map[string]autorouter.MetricSample {
+	result := make(map[string]autorouter.MetricSample)
+	rows, err := model.QueryAutoAttemptMetrics(now-int64(autorouter.MetricsWindow/time.Second), now, nil)
+	if err != nil {
+		common.SysError("failed to query auto model metrics: " + err.Error())
+		return result
+	}
+	for _, row := range rows {
+		result[row.ModelName] = autorouter.MetricSample{
+			Successes: row.Successes,
+			Failures:  row.Failures,
+			TtftSumMs: row.TtftSumMs,
+			TtftCount: row.TtftCount,
+		}
+	}
+	return result
+}
+
 func buildAutoRouterCatalogSnapshot(
 	channels []*model.Channel,
-	allPools []*model.CapacityPool,
 	perfByModel map[string]*autorouter.CatalogPerfSummary,
+	metrics15m map[string]autorouter.MetricSample,
+	capacities map[string]model.ModelCapacity,
 ) (*autorouter.CatalogSnapshot, error) {
 	setting := autorouter_setting.GetAutoRouterSetting()
 	groupRatios := ratio_setting.GetGroupRatioCopy()
@@ -163,13 +190,11 @@ func buildAutoRouterCatalogSnapshot(
 	}
 
 	modelNames := slices.Sorted(maps.Keys(modelSet))
-	capacityLookup := buildCatalogCapacityLookup(enabledChannels, allPools)
-	metrics15m := autoModelMetricsStore.Snapshot(modelNames)
 
 	modelsMap := make(map[string]autorouter.CatalogModel, len(modelNames))
 	for _, modelName := range modelNames {
 		pricing, priced := resolveCatalogModelPricing(modelName)
-		servingChannels := collectCatalogChannels(modelName, channelsByExactModel, capacityLookup)
+		servingChannels := collectCatalogChannels(modelName, channelsByExactModel, capacities)
 		if !priced && len(servingChannels) == 0 {
 			continue
 		}
@@ -215,106 +240,10 @@ func buildAutoRouterCatalogSnapshot(
 	}, nil
 }
 
-type channelModelKey struct {
-	channelID int
-	serving   string
-}
-
-type channelCapacityResult struct {
-	score float64
-	known bool
-}
-
-func buildCatalogCapacityLookup(channels []*model.Channel, allPools []*model.CapacityPool) map[channelModelKey]channelCapacityResult {
-	out := make(map[channelModelKey]channelCapacityResult)
-	if len(channels) == 0 {
-		return out
-	}
-
-	var poolMap map[int]*model.CapacityPool
-	var poolViews map[int]CapacityPoolLimitView
-	if len(allPools) > 0 {
-		poolMap = make(map[int]*model.CapacityPool, len(allPools))
-		for _, p := range allPools {
-			poolMap[p.Id] = p
-		}
-		poolViews, _ = ResolveCapacityPoolLimits(allPools)
-	}
-
-	type refEntry struct {
-		key       channelModelKey
-		bucketKey string
-		limit     dto.ModelLimit
-		exhausted bool
-	}
-	var refs []refEntry
-	bucketSet := make(map[string]bool)
-
-	for _, ch := range channels {
-		settingRaw := ""
-		if ch.Setting != nil {
-			settingRaw = *ch.Setting
-		}
-		mapping := ch.GetModelMapping()
-		chModels := ch.GetModels()
-		for _, m := range chModels {
-			m = strings.TrimSpace(m)
-			if m == "" {
-				continue
-			}
-			capModel := model.ChannelCapacityModel(chModels, mapping, m)
-			capCfg := model.ChannelModelCapacityOf(settingRaw, mapping, capModel)
-			bKey := channelcapacity.PoolID(ch.Id, capCfg.UpstreamModel)
-			limit := capCfg.Limit
-			exhausted := false
-			if poolMap != nil && capCfg.CapacityPoolId > 0 {
-				if _, bound := poolMap[capCfg.CapacityPoolId]; bound {
-					bKey = channelcapacity.CapacityPoolID(capCfg.CapacityPoolId)
-					view := poolViews[capCfg.CapacityPoolId]
-					limit, exhausted = view.Limit, view.Exhausted
-				}
-			}
-			if limit.IsZero() && !exhausted {
-				continue
-			}
-			bucketSet[bKey] = true
-			refs = append(refs, refEntry{
-				key:       channelModelKey{channelID: ch.Id, serving: m},
-				bucketKey: bKey,
-				limit:     limit,
-				exhausted: exhausted,
-			})
-		}
-	}
-
-	if len(bucketSet) == 0 {
-		return out
-	}
-	usages, err := channelcapacity.Snapshot(slices.Sorted(maps.Keys(bucketSet)))
-	if err != nil {
-		return out
-	}
-	for _, r := range refs {
-		usage := usages[r.bucketKey]
-		score := autorouter.AggregateCapacity([]autorouter.CapacitySample{{
-			Share:            1,
-			RPMLimit:         float64(r.limit.RPM),
-			RPMUsed:          float64(usage.RPM),
-			TPMLimit:         float64(r.limit.TPM),
-			TPMUsed:          float64(usage.TPM),
-			ConcurrencyLimit: float64(r.limit.MaxConcurrency),
-			ConcurrencyUsed:  float64(usage.InFlight),
-			Exhausted:        r.exhausted,
-		}})
-		out[r.key] = channelCapacityResult{score: score, known: true}
-	}
-	return out
-}
-
 func collectCatalogChannels(
 	modelName string,
 	channelsByExactModel map[string][]*model.Channel,
-	capacityLookup map[channelModelKey]channelCapacityResult,
+	capacities map[string]model.ModelCapacity,
 ) []autorouter.CatalogChannel {
 	type agg struct {
 		ch      *model.Channel
@@ -379,10 +308,15 @@ func collectCatalogChannels(
 				groups = append(groups, g)
 			}
 		}
-		capRes, hasCap := capacityLookup[channelModelKey{channelID: ch.Id, serving: item.serving}]
 		capScore := 1.0
-		if hasCap {
-			capScore = capRes.score
+		capKnown := false
+		capRes, ok := capacities[item.serving]
+		if !ok {
+			capRes, ok = capacities[modelName]
+		}
+		if ok {
+			capScore = capRes.Score
+			capKnown = capRes.Known
 		}
 		result = append(result, autorouter.CatalogChannel{
 			ChannelID:      ch.Id,
@@ -392,7 +326,7 @@ func collectCatalogChannels(
 			CostMultiplier: mult,
 			Efforts:        item.efforts,
 			CapacityScore:  capScore,
-			CapacityKnown:  hasCap,
+			CapacityKnown:  capKnown,
 		})
 	}
 	return result

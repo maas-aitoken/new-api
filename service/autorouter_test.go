@@ -703,38 +703,6 @@ func TestAutoRouteLogKeepsTheFailedTriesOfARecoveredRequest(t *testing.T) {
 	})
 }
 
-func TestAutoRankedModelCountsDirectRequests(t *testing.T) {
-	setting := autorouter_setting.GetAutoRouterSetting()
-	saved := *setting
-	t.Cleanup(func() { *setting = saved })
-	setting.Enabled = true
-	setting.Strategies = []autorouter_setting.StrategyConfig{{
-		ID:              "s1",
-		Type:            autorouter_setting.StrategyTypeRemoteHTTP,
-		Endpoint:        "http://127.0.0.1:8310/v1/route",
-		CandidateModels: []string{"coder", "gpt-5.1-codex-max"},
-	}}
-
-	tests := []struct {
-		name string
-		want string
-	}{
-		{"coder", "coder"},
-		{"coder-high", "coder"},
-		{"chat-none", "chat"},
-		{"gpt-5.1-codex-max", "gpt-5.1-codex-max"},
-		{"coder-turbo", "coder-turbo"},
-		{"unranked", "unranked"},
-		{"", ""},
-	}
-	for _, tt := range tests {
-		assert.Equal(t, tt.want, AutoRankedModel(tt.name), tt.name)
-	}
-
-	setting.Enabled = false
-	assert.Empty(t, AutoRankedModel("coder"))
-}
-
 // captureAutoRouteFeedbacks 换掉反馈 writer 以截获异步落库的行，用法同 captureAutoRouteLogs。
 func captureAutoRouteFeedbacks(t *testing.T) func() []*model.AutoRouteFeedback {
 	t.Helper()
@@ -1119,4 +1087,16 @@ func TestResolveStrategyFeedbackURL(t *testing.T) {
 			}))
 		})
 	}
+}
+
+func TestCollectCatalogChannelsFallsBackToBaseModelCapacity(t *testing.T) {
+	channel := &model.Channel{Id: 1, Models: "deepseek-r1-high", Group: "default"}
+	channels := map[string][]*model.Channel{"deepseek-r1-high": {channel}}
+	capacities := map[string]model.ModelCapacity{
+		"deepseek-r1": {Score: 0.4, Known: true},
+	}
+	got := collectCatalogChannels("deepseek-r1", channels, capacities)
+	require.Len(t, got, 1)
+	assert.Equal(t, 0.4, got[0].CapacityScore)
+	assert.True(t, got[0].CapacityKnown)
 }

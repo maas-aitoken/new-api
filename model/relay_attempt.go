@@ -23,11 +23,17 @@ type RelayAttempt struct {
 	AttemptIndex int    `json:"attempt_index"`
 
 	/* channel identity */
-	ChannelId         int    `json:"channel_id" gorm:"index:idx_relay_attempts_channel_id"`
-	ChannelType       int    `json:"channel_type"`
-	ModelName         string `json:"model_name" gorm:"type:varchar(255);index:idx_relay_attempts_model_name"`
+	ChannelId   int `json:"channel_id" gorm:"index:idx_relay_attempts_channel_id"`
+	ChannelType int `json:"channel_type"`
+	// ModelName is the logical model this attempt requested: for an auto
+	// request it is the model chosen for this attempt, updated when auto
+	// switches models between retries.
+	ModelName string `json:"model_name" gorm:"type:varchar(255);index:idx_relay_attempts_model_name"`
+	// UpstreamModelName is the model sent upstream after channel model mapping.
 	UpstreamModelName string `json:"upstream_model_name" gorm:"type:varchar(255)"`
-	UsingGroup        string `json:"using_group" gorm:"type:varchar(64)"`
+	// AutoRouted reports whether the request asked for the auto model.
+	AutoRouted bool   `json:"auto_routed"`
+	UsingGroup string `json:"using_group" gorm:"type:varchar(64)"`
 
 	/* request-side features */
 	InputTokensEst int      `json:"input_tokens_est"`

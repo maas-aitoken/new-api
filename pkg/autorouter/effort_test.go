@@ -3,7 +3,6 @@ package autorouter
 import (
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -137,24 +136,30 @@ func TestResolveVariant(t *testing.T) {
 	}
 }
 
-func TestAggregateCapacityUsesWeightedLimitsAndBottleneck(t *testing.T) {
-	capacity := AggregateCapacity([]CapacitySample{
-		{Share: 0.75, RPMLimit: 100, RPMUsed: 25, TPMLimit: 1000, TPMUsed: 100, ConcurrencyLimit: 10, ConcurrencyUsed: 2},
-		{Share: 0.25, RPMLimit: 20, RPMUsed: 10, TPMLimit: 200, TPMUsed: 100, ConcurrencyLimit: 4, ConcurrencyUsed: 4},
-	})
-	assert.InDelta(t, 6.0/8.5, capacity, 1e-9)
+func TestUsageCapacityUsesWorstRPMOrTPMRatio(t *testing.T) {
+	baseline := UsageBaseline{RPM: 100, TPM: 1000}
 
-	assert.Equal(t, 1.0, AggregateCapacity([]CapacitySample{{Share: 1, RPMUsed: 100}}))
-	assert.Equal(t, 0.0, AggregateCapacity([]CapacitySample{{Share: 1, Exhausted: true}}))
-}
+	capacity, known := UsageCapacity(25, 100, baseline)
+	assert.True(t, known)
+	assert.InDelta(t, 0.75, capacity, 1e-9)
 
-func TestMemoryMetricsWindow(t *testing.T) {
-	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
-	metrics := NewMemoryMetricsClock(5*time.Minute, func() time.Time { return now })
-	metrics.Finish("a", true, 120)
-	now = now.Add(2 * time.Minute)
-	metrics.Finish("a", false, -1)
-	assert.Equal(t, map[string]MetricSample{"a": {Successes: 1, Failures: 1, TtftSumMs: 120, TtftCount: 1}}, metrics.Snapshot([]string{"a", "b"}))
-	now = now.Add(5 * time.Minute)
-	assert.Empty(t, metrics.Snapshot([]string{"a"}))
+	capacity, known = UsageCapacity(10, 800, baseline)
+	assert.True(t, known)
+	assert.InDelta(t, 0.2, capacity, 1e-9)
+
+	capacity, known = UsageCapacity(150, 2000, baseline)
+	assert.True(t, known)
+	assert.InDelta(t, 0, capacity, 1e-9)
+
+	capacity, known = UsageCapacity(0, 0, baseline)
+	assert.True(t, known)
+	assert.Equal(t, 1.0, capacity)
+
+	capacity, known = UsageCapacity(50, 500, UsageBaseline{RPM: 100})
+	assert.True(t, known)
+	assert.InDelta(t, 0.5, capacity, 1e-9)
+
+	capacity, known = UsageCapacity(50, 500, UsageBaseline{})
+	assert.False(t, known)
+	assert.Equal(t, 1.0, capacity)
 }

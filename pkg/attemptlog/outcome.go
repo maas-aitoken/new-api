@@ -61,6 +61,21 @@ type ClassifyInput struct {
 	ErrMessage string
 	// StreamEndReason is StreamStatus.EndReason, empty for non-stream attempts.
 	StreamEndReason string
+	// StreamOutcome is StreamStatus.Response, empty when no terminal response
+	// event was recorded.
+	StreamOutcome string
+	// StreamHasErrors reports soft errors recorded while reading the stream.
+	StreamHasErrors bool
+	// StreamExpectsTerminal reports whether the protocol always ends with a
+	// terminal event.
+	StreamExpectsTerminal bool
+	// StreamErrorCode, StreamErrorType, and StreamErrorStatus describe a failed
+	// stream response.
+	StreamErrorCode   string
+	StreamErrorType   string
+	StreamErrorStatus int
+	// StreamIncompleteReason is the reason carried by an incomplete response.
+	StreamIncompleteReason string
 	// SentFirstToken reports whether any content chunk reached the client.
 	SentFirstToken bool
 	// IsStream reports whether this attempt was a streaming request.
@@ -87,6 +102,25 @@ type ClassifyInput struct {
 func Classify(in ClassifyInput) string {
 	if in.StreamEndReason == streamEndClientGone || in.InternalErrCode == "client_cancelled" || errors.Is(in.Err, context.Canceled) {
 		return OutcomeClientCancelled
+	}
+	if in.StreamOutcome == "cancelled" {
+		return OutcomeClientCancelled
+	}
+	if in.StreamOutcome == "failed" {
+		return classifyStreamFailure(in)
+	}
+	if in.StreamOutcome == "incomplete" {
+		switch in.StreamIncompleteReason {
+		case "max_output_tokens", "max_tokens":
+			return OutcomeOK
+		case "content_filter", "safety", "content_policy_violation":
+			return OutcomeContentFilter
+		default:
+			if in.SentFirstToken {
+				return OutcomeStreamInterrupted
+			}
+			return OutcomeEmptyResponse
+		}
 	}
 
 	if in.SentFirstToken && isAbnormalStreamEnd(in.StreamEndReason) {
@@ -116,7 +150,20 @@ func Classify(in ClassifyInput) string {
 		return OutcomeEmptyResponse
 	}
 
+	if in.StreamHasErrors {
+		if in.SentFirstToken {
+			return OutcomeStreamInterrupted
+		}
+		return OutcomeEmptyResponse
+	}
+
 	if in.Err == nil {
+		if in.StreamExpectsTerminal && in.StreamOutcome == "" && in.StreamEndReason != streamEndDone {
+			if in.SentFirstToken {
+				return OutcomeStreamInterrupted
+			}
+			return OutcomeEmptyResponse
+		}
 		if in.IsStream && in.StreamEndReason != "" && !in.SentFirstToken {
 			// The stream completed cleanly but never emitted content.
 			return OutcomeEmptyResponse
@@ -134,6 +181,40 @@ func Classify(in ClassifyInput) string {
 		return OutcomeUpstream5xx
 	}
 	return OutcomeMalformedResponse
+}
+
+func classifyStreamFailure(in ClassifyInput) string {
+	code := in.StreamErrorCode
+	if code == "" {
+		code = in.StreamErrorType
+	}
+	if code == "" {
+		code = in.InternalErrCode
+	}
+	message := in.ErrMessage
+	if message == "" {
+		message = in.StreamErrorType
+	} else if in.StreamErrorType != "" {
+		message += " " + in.StreamErrorType
+	}
+	probe := ClassifyInput{
+		InternalErrCode: code,
+		HTTPStatus:      in.StreamErrorStatus,
+		ErrMessage:      message,
+		SentFirstToken:  in.SentFirstToken,
+		StreamEndReason: in.StreamEndReason,
+		IsStream:        in.IsStream,
+	}
+	if outcome := classifyByInternalCode(probe); outcome != "" {
+		return outcome
+	}
+	if outcome := classifyByStatus(probe); outcome != "" {
+		return outcome
+	}
+	if in.SentFirstToken {
+		return OutcomeStreamInterrupted
+	}
+	return OutcomeEmptyResponse
 }
 
 func isAbnormalStreamEnd(reason string) bool {
@@ -249,13 +330,33 @@ func classifyByInternalCode(in ClassifyInput) string {
 		return OutcomeEmptyResponse
 	case "bad_response_body", "json_marshal_failed", "convert_request_failed":
 		return OutcomeMalformedResponse
-	case "sensitive_words_detected", "prompt_blocked":
+	case "sensitive_words_detected", "prompt_blocked", "content_filter", "content_policy_violation", "safety":
 		return OutcomeContentFilter
 	case "insufficient_user_quota", "pre_consume_token_quota_failed":
 		return OutcomeQuotaExhausted
-	case "invalid_request", "bad_request_body", "model_not_found":
+	case "context_length_exceeded":
+		return OutcomeContextLengthExceeded
+	case "invalid_request", "bad_request_body", "invalid_request_error", "invalid_argument":
+		msg := strings.ToLower(errText(in))
+		if isContextLengthMessage(msg) {
+			return OutcomeContextLengthExceeded
+		}
+		if isContentFilterMessage(msg) {
+			return OutcomeContentFilter
+		}
+		if isQuotaMessage(msg) {
+			return OutcomeQuotaExhausted
+		}
 		return OutcomeInvalidRequest
-	case "channel:invalid_key":
+	case "model_not_found":
+		return OutcomeInvalidRequest
+	case "rate_limit_exceeded", "rate_limit_error":
+		return OutcomeRatelimit429
+	case "overloaded_error", "server_error", "internal_error", "service_unavailable":
+		return OutcomeUpstream5xx
+	case "channel:invalid_key", "invalid_api_key", "api_key_invalid", "api_key_expired",
+		"api_key_service_blocked", "invalid_authentication", "authentication_error", "unauthenticated",
+		"permission_denied", "permission_error", "access_denied":
 		return OutcomeAuthError
 	case "channel:response_time_exceeded":
 		return OutcomeTimeoutTotal

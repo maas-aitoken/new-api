@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/attemptlog"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,12 +45,12 @@ func availabilityModelNames(window model.ModelAvailabilityWindow) []string {
 func setupModelAvailabilityControllerTestDB(t *testing.T) {
 	t.Helper()
 	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.RelayAttempt{}))
 	// Keep fixtures inside the window and stable across cached queries.
 	createdAt := time.Now().Unix()/60*60 - 120
-	require.NoError(t, db.Create(&[]model.Log{
-		{RequestId: "a", Type: model.LogTypeConsume, ModelName: "gpt-a", CreatedAt: createdAt},
-		{RequestId: "b", Type: model.LogTypeConsume, ModelName: "gpt-b", CreatedAt: createdAt},
+	require.NoError(t, db.Create(&[]model.RelayAttempt{
+		{ModelName: "gpt-a", CreatedAt: createdAt, Ok: true},
+		{ModelName: "gpt-b", CreatedAt: createdAt, Ok: false, OutcomeCode: "upstream_5xx"},
 	}).Error)
 	require.NoError(t, db.Create(&model.User{
 		Id: 3001, Username: "availability-user", Password: "password",
@@ -82,6 +83,8 @@ func TestGetModelAvailabilityValidatesMinutes(t *testing.T) {
 			}
 			assert.Equal(t, tt.minutes, payload.Data.Minutes)
 			assert.Equal(t, int64(tt.minutes*60), payload.Data.EndTimestamp-payload.Data.StartTimestamp)
+			assert.Equal(t, attemptlog.Enabled(), payload.Data.AttemptLogEnabled)
+			assert.Equal(t, attemptlog.SampleRate(), payload.Data.AttemptLogSampleRate)
 		})
 	}
 }

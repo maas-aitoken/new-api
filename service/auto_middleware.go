@@ -1029,16 +1029,21 @@ func (s *autoRouteSession) finalizeRemotePick(
 	s.pendingMemo = resp.SessionMemo
 	s.strategyTrace = resp.Trace
 
-	// autorouterd 判定延续上一个任务、网关也落在上一轮的模型上时，这次选路沿用了会话路由。
+	// autorouterd 判定延续上一个任务，或模型选择沿用了上一轮路由，网关也落在该模型上时，这次选路沿用了会话路由。
 	judgment := autorouter.JudgmentRemote
 	var record struct {
 		Schema string `json:"schema"`
 		Trace  struct {
 			Continuation *autorouter.Continuation `json:"continuation"`
+			Ladder       []autorouter.LadderStep  `json:"ladder"`
 		} `json:"trace"`
 	}
 	if common.Unmarshal(resp.Trace, &record) == nil && record.Schema == autorouterdTraceSchema {
-		if continuation := record.Trace.Continuation; continuation != nil && continuation.Continued && continuation.Previous == res.Model {
+		inherited := slices.ContainsFunc(record.Trace.Ladder, func(step autorouter.LadderStep) bool {
+			return step.Outcome == autorouter.OutcomeInherited && step.Model == res.Model
+		})
+		continuation := record.Trace.Continuation
+		if inherited || (continuation != nil && continuation.Continued && continuation.Previous == res.Model) {
 			judgment = autorouter.JudgmentSession
 		}
 	}

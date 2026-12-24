@@ -206,6 +206,11 @@ func TestClassifyOutcomeCodes(t *testing.T) {
 			expected: OutcomeAuthError,
 		},
 		{
+			name:     "upstream invalid api key code",
+			in:       ClassifyInput{InternalErrCode: "invalid_api_key", HTTPStatus: 400, Err: errors.New("test rejection")},
+			expected: OutcomeAuthError,
+		},
+		{
 			name:     "context length exceeded",
 			in:       ClassifyInput{HTTPStatus: 400, Err: errors.New("This model's maximum context length is 8192 tokens")},
 			expected: OutcomeContextLengthExceeded,
@@ -353,4 +358,40 @@ func TestTerminatedBy(t *testing.T) {
 			assert.Equal(t, tc.expected, TerminatedBy(tc.in, tc.outcome))
 		})
 	}
+}
+
+func TestClassifyRequiresTerminalEvent(t *testing.T) {
+	cases := []struct {
+		name           string
+		sentFirstToken bool
+		outcome        string
+		endReason      string
+		expected       string
+	}{
+		{name: "truncated after content", sentFirstToken: true, endReason: streamEndEOF, expected: OutcomeStreamInterrupted},
+		{name: "truncated before content", endReason: streamEndEOF, expected: OutcomeEmptyResponse},
+		{name: "completed terminal event", sentFirstToken: true, outcome: "completed", endReason: streamEndDone, expected: OutcomeOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, Classify(ClassifyInput{
+				IsStream:              true,
+				HTTPStatus:            200,
+				StreamExpectsTerminal: true,
+				StreamOutcome:         tc.outcome,
+				StreamEndReason:       tc.endReason,
+				SentFirstToken:        tc.sentFirstToken,
+			}))
+		})
+	}
+}
+
+func TestClassifyStreamFailureUsesMessageWhenCodeIsGeneric(t *testing.T) {
+	assert.Equal(t, OutcomeContextLengthExceeded, Classify(ClassifyInput{
+		IsStream:          true,
+		StreamOutcome:     "failed",
+		StreamErrorType:   "invalid_request_error",
+		StreamErrorStatus: 400,
+		ErrMessage:        "This model's maximum context length is 8192 tokens",
+	}))
 }

@@ -2,60 +2,33 @@ package autorouter
 
 import "math"
 
-// CapacitySample 是一个实际路由容量桶的加权用量与上限。
-type CapacitySample struct {
-	Share            float64
-	RPMLimit         float64
-	RPMUsed          float64
-	TPMLimit         float64
-	TPMUsed          float64
-	ConcurrencyLimit float64
-	ConcurrencyUsed  float64
-	Exhausted        bool
+// UsageBaseline 是模型过去 24 小时每分钟用量的 P95 基准。
+type UsageBaseline struct {
+	RPM float64
+	TPM float64
 }
 
-// AggregateCapacity 按路由权重聚合容量桶，并取 RPM、TPM、并发三个剩余比例中的最小值。
-func AggregateCapacity(samples []CapacitySample) float64 {
-	var rpmLimit, rpmUsed, tpmLimit, tpmUsed, concurrencyLimit, concurrencyUsed float64
-	for _, sample := range samples {
-		if sample.Share <= 0 || math.IsNaN(sample.Share) || math.IsInf(sample.Share, 0) {
-			continue
-		}
-		if sample.Exhausted {
-			return 0
-		}
-		if sample.RPMLimit > 0 {
-			rpmLimit += sample.Share * sample.RPMLimit
-			rpmUsed += sample.Share * max(sample.RPMUsed, 0)
-		}
-		if sample.TPMLimit > 0 {
-			tpmLimit += sample.Share * sample.TPMLimit
-			tpmUsed += sample.Share * max(sample.TPMUsed, 0)
-		}
-		if sample.ConcurrencyLimit > 0 {
-			concurrencyLimit += sample.Share * sample.ConcurrencyLimit
-			concurrencyUsed += sample.Share * max(sample.ConcurrencyUsed, 0)
-		}
+// UsageCapacity 按当前 RPM/TPM 相对 24 小时 P95 基准的比例估算剩余容量：
+// 容量 = 1 - min(1, max(当前 RPM/基准 RPM, 当前 TPM/基准 TPM))。
+// 没有任何基准时容量按 1 处理，第二个返回值 false 表示容量未知。
+func UsageCapacity(currentRPM, currentTPM float64, baseline UsageBaseline) (float64, bool) {
+	peak := 0.0
+	known := false
+	if baseline.RPM > 0 {
+		peak = max(peak, max(currentRPM, 0)/baseline.RPM)
+		known = true
 	}
-
-	capacity := 1.0
-	if rpmLimit > 0 {
-		capacity = min(capacity, remainingCapacity(rpmLimit, rpmUsed))
+	if baseline.TPM > 0 {
+		peak = max(peak, max(currentTPM, 0)/baseline.TPM)
+		known = true
 	}
-	if tpmLimit > 0 {
-		capacity = min(capacity, remainingCapacity(tpmLimit, tpmUsed))
+	if !known {
+		return 1, false
 	}
-	if concurrencyLimit > 0 {
-		capacity = min(capacity, remainingCapacity(concurrencyLimit, concurrencyUsed))
+	if math.IsNaN(peak) || math.IsInf(peak, 0) {
+		return 1, false
 	}
-	return clampCapacity(capacity)
-}
-
-func remainingCapacity(limit, used float64) float64 {
-	if limit <= 0 || math.IsNaN(limit) || math.IsInf(limit, 0) {
-		return 1
-	}
-	return (limit - used) / limit
+	return clampCapacity(1 - min(peak, 1)), true
 }
 
 func clampCapacity(value float64) float64 {
