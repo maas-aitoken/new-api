@@ -809,7 +809,7 @@ func degradeUserChannelRPM(c *gin.Context, request *userChannelRPMRequest, runti
 		if request.selectedFallback && len(fallbackSet) > 0 {
 			return installUserChannelRPMSelfOutage(c, request, fallbackSet)
 		}
-		return nil, userChannelRPMError(c, http.StatusServiceUnavailable, ErrorCodeUserChannelRPMSelfUnavailable, i18n.MsgUserChannelRPMSelfUnavailable, nil)
+		return nil, userChannelRPMError(c, http.StatusServiceUnavailable, ErrorCodeUserChannelRPMSelfUnavailable, i18n.MsgUserChannelRPMSelfUnavailable, map[string]any{"Model": request.modelName})
 	}
 	request.decision, request.reason = rpmSelf, "redis_degraded"
 	return installUserChannelRPMScope(c, request, selfSet, nil)
@@ -824,25 +824,26 @@ func retryAfterSeconds(ms int64) int64 {
 }
 
 func userChannelRPMRejection(c *gin.Context, request *userChannelRPMRequest, outcome userChannelRPMOutcome) *types.NewAPIError {
-	policy := request.scope.policy
+	// 报错里写请求的模型名；策略名是管理员起的内部名称，不给用户看。
+	model := map[string]any{"Model": request.modelName}
 	switch outcome.Code {
 	case rpmRejectFull:
 		seconds := retryAfterSeconds(outcome.RetryAfterMs)
 		c.Header("Retry-After", strconv.FormatInt(seconds, 10))
 		return userChannelRPMError(c, http.StatusTooManyRequests, ErrorCodeUserChannelRPMExceeded, i18n.MsgUserChannelRPMExceeded,
-			map[string]any{"Policy": policy.Name, "Limit": policy.RPM, "Seconds": seconds})
+			map[string]any{"Model": request.modelName, "Limit": request.scope.policy.RPM, "Seconds": seconds})
 	case rpmRejectHold:
 		seconds := retryAfterSeconds(outcome.RetryAfterMs)
 		c.Header("Retry-After", strconv.FormatInt(seconds, 10))
 		return userChannelRPMError(c, http.StatusTooManyRequests, ErrorCodeUserChannelRPMHold, i18n.MsgUserChannelRPMHold,
-			map[string]any{"Policy": policy.Name, "Seconds": seconds})
+			map[string]any{"Model": request.modelName, "Seconds": seconds})
 	case rpmBusy, rpmCommitFailed:
 		c.Header("Retry-After", strconv.FormatInt(retryAfterSeconds(outcome.RetryAfterMs), 10))
-		return userChannelRPMError(c, http.StatusTooManyRequests, ErrorCodeUserChannelRPMBusy, i18n.MsgUserChannelRPMBusy, map[string]any{"Policy": policy.Name})
+		return userChannelRPMError(c, http.StatusTooManyRequests, ErrorCodeUserChannelRPMBusy, i18n.MsgUserChannelRPMBusy, model)
 	case rpmFallbackUnavailable:
-		return userChannelRPMError(c, http.StatusServiceUnavailable, ErrorCodeUserChannelRPMFallbackUnavailable, i18n.MsgUserChannelRPMFallbackUnavailable, map[string]any{"Policy": policy.Name})
+		return userChannelRPMError(c, http.StatusServiceUnavailable, ErrorCodeUserChannelRPMFallbackUnavailable, i18n.MsgUserChannelRPMFallbackUnavailable, model)
 	case rpmSelfUnavailable:
-		return userChannelRPMError(c, http.StatusServiceUnavailable, ErrorCodeUserChannelRPMSelfUnavailable, i18n.MsgUserChannelRPMSelfUnavailable, map[string]any{"Policy": policy.Name})
+		return userChannelRPMError(c, http.StatusServiceUnavailable, ErrorCodeUserChannelRPMSelfUnavailable, i18n.MsgUserChannelRPMSelfUnavailable, model)
 	default:
 		return userChannelRPMError(c, http.StatusServiceUnavailable, ErrorCodeUserChannelRPMUnavailable, i18n.MsgUserChannelRPMUnavailable, nil)
 	}
@@ -910,7 +911,7 @@ func commitUserChannelRPM(c *gin.Context, request *userChannelRPMRequest, late b
 	}
 	logUserChannelRPMDecision(c, request, outcome, nil)
 	if request.enforce() && request.decision == rpmSelf && request.scope.policy.WarningEnabled && outcome.Usage >= int64(request.scope.policy.WarningAt) {
-		queueUserChannelRPMWarning(request, outcome.Usage)
+		queueUserChannelRPMWarning(request)
 	}
 	return nil
 }

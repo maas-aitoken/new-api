@@ -86,6 +86,7 @@ type UserChannelRPMRuntimePolicy struct {
 	Limited             map[int]struct{}
 	Fallback            map[int]struct{}
 	RPM                 int
+	WarningPercent      int
 	WarningAt           int // A = ceil(R × warning% / 100)
 	RecoveryAt          int // H = floor(R × recovery% / 100)
 	HoldMs              int64
@@ -368,6 +369,7 @@ func (s *UserChannelRPMSetting) Compile() *UserChannelRPMRuntime {
 			Limited:             map[int]struct{}{},
 			Fallback:            map[int]struct{}{},
 			RPM:                 policy.UserRPM,
+			WarningPercent:      policy.WarningPercent,
 			WarningAt:           (policy.UserRPM*policy.WarningPercent + 99) / 100,
 			RecoveryAt:          policy.UserRPM * policy.RecoveryPercent / 100,
 			HoldMs:              int64(policy.FallbackHoldSeconds) * 1000,

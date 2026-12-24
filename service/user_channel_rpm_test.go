@@ -784,34 +784,35 @@ func TestUserChannelRPMNotices(t *testing.T) {
 
 	selfOnly := newUser("rpm-notice-a")
 	failuresLeft = 1
-	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_self_only", usage: 24})
+	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_self_only", model: "claude-test"})
 	require.Equal(t, 1, count(), "a transient failure is retried")
 	assert.Equal(t, "rpm-notice-a@example.test", last().Email)
-	// 用户能在自己的「API 密钥」里按模型选第三方渠道，仅自建预警只有这一种文案，不再让人联系管理员。
-	assert.Equal(t, "【Maas平台频率提醒】您的Claude 自建渠道最近 60 秒已使用 24/30 次。该上限按您所有个人密钥合计。"+
+	// 文案写模型名和渠道限速，策略名只给管理员看；仅自建预警只有这一种文案，引导用户在「API 密钥」里自选第三方。
+	assert.Equal(t, "【Maas平台频率提醒】您的claude-test模型调用已超过当前渠道限速的80%（渠道限速 30 RPM），该上限按您所有个人密钥合计。"+
 		"当前密钥仅允许自建，超限后请求将被拒绝。如需使用第三方渠道，请前往「API 密钥」，在该模型的渠道选项中选择第三方渠道。", last().Message)
-	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_self_only", usage: 26})
+	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_self_only", model: "claude-test"})
 	assert.Equal(t, 1, count(), "the same type stays quiet during the cooldown")
-	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_with_fallback", usage: 27})
+	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_with_fallback", model: "claude-test"})
 	assert.Equal(t, 2, count(), "the other warning type is sent once")
-	assert.Contains(t, last().Message, "27/30")
-	assert.Contains(t, last().Message, "临时切换至第三方")
+	assert.Equal(t, "【Maas平台频率提醒】您的claude-test模型调用已超过当前渠道限速的80%（渠道限速 30 RPM），该上限按您所有个人密钥合计。"+
+		"超过上限后，允许第三方的请求将临时切换至第三方，按实际渠道价格计费；仅自建的请求可能被拒绝。业务密钥不受影响。", last().Message)
 
 	switched := newUser("rpm-notice-c")
 	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(switched), event: "switch", holdGen: 1})
 	assert.Equal(t, 2, count(), "no switch notice without an active hold")
 	newRPMUser(t, policy, switched).enterHold(clock, rpmT0)
-	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(switched), event: "switch", holdGen: 1})
-	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(switched), event: "switch", holdGen: 1})
+	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(switched), event: "switch", model: "claude-test", holdGen: 1})
+	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(switched), event: "switch", model: "claude-test", holdGen: 1})
 	assert.Equal(t, 3, count(), "one switch notice per hold")
-	assert.Contains(t, last().Message, "30 RPM")
-	assert.Contains(t, last().Message, "5 分钟")
+	assert.Equal(t, "【Maas平台渠道切换通知】您的claude-test模型调用已超过渠道限速 30 RPM，允许使用第三方的个人请求已切换至第三方，按实际渠道价格计费。"+
+		"至少保持 5 分钟，连续 3 分钟不高于 21 RPM 且自建可用后恢复，持续高频时会继续保持。期间仅自建请求将被拒绝，业务密钥不受影响。", last().Message)
+	assert.NotContains(t, last().Message, policy.Name, "the policy name is for administrators only")
 
 	failing := newUser("rpm-notice-d")
 	failuresLeft = 3
-	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(failing), event: "warning_with_fallback", usage: 24})
+	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(failing), event: "warning_with_fallback", model: "claude-test"})
 	assert.Equal(t, 3, count())
-	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(failing), event: "warning_with_fallback", usage: 25})
+	deliverUserChannelRPMNotice(userChannelRPMNotice{scope: scopeFor(failing), event: "warning_with_fallback", model: "claude-test"})
 	assert.Equal(t, 4, count(), "a failed delivery leaves no cooldown behind")
 
 	// 其他语言的页面名称跟 maas-ui 菜单一致：繁体「API 金鑰」，英文 API Key。
@@ -820,6 +821,6 @@ func TestUserChannelRPMNotices(t *testing.T) {
 		"en":    "To use third-party channels, go to API Key and select a third-party channel in this model's channel options.",
 	} {
 		common.DefaultLanguage = language
-		assert.True(t, strings.HasSuffix(userChannelRPMNoticeMessage(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_self_only", usage: 24}), guidance), language)
+		assert.True(t, strings.HasSuffix(userChannelRPMNoticeMessage(userChannelRPMNotice{scope: scopeFor(selfOnly), event: "warning_self_only", model: "claude-test"}), guidance), language)
 	}
 }
