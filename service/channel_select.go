@@ -82,6 +82,12 @@ type RetryParam struct {
 	resetNextTry bool
 }
 
+// SchedulerChannelSelection records the channel and group accepted by the distributor.
+type SchedulerChannelSelection struct {
+	ChannelID int
+	Group     string
+}
+
 func (p *RetryParam) GetRetry() int {
 	if p.Retry == nil {
 		return 0
@@ -108,8 +114,8 @@ func (p *RetryParam) ResetRetryNextTry() {
 	p.resetNextTry = true
 }
 
-// CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies the requirements.
-// 尝试获取一个满足要求的随机渠道。
+// CacheGetRandomSatisfiedChannel reuses an accepted Scheduler channel.
+// Native routing selects a random channel that satisfies the requirements.
 //
 // For "auto" tokenGroup with cross-group Retry enabled:
 // 对于启用了跨分组重试的 "auto" tokenGroup：
@@ -145,6 +151,19 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
+	if selection, ok := common.GetContextKeyType[SchedulerChannelSelection](param.Ctx, constant.ContextKeySchedulerChannelSelection); ok {
+		channel, err := model.CacheGetChannel(selection.ChannelID)
+		if err != nil {
+			return nil, selection.Group, err
+		}
+		if channel.Status != common.ChannelStatusEnabled || !model.IsChannelEnabledForGroupModel(selection.Group, param.ModelName, channel.Id) {
+			return nil, selection.Group, nil
+		}
+		if matches, _ := model.ChannelSatisfiesFilters(channel, param.ModelName, filters); !matches {
+			return nil, selection.Group, nil
+		}
+		return channel, selection.Group, nil
+	}
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {

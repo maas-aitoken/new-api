@@ -44,7 +44,9 @@ type tokenRequest struct {
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
 	// 指针区分“未传”和显式空串（空串表示用平台默认）：更新时未传则保留原值，
 	// 不认识这个字段的老客户端改令牌时不会把偏好清掉。
-	AutoPreference        *string                       `json:"auto_preference"`
+	AutoPreference *string `json:"auto_preference"`
+	// 智能路由响应末尾反馈链接开关：新建未传默认开启，更新未传保留原值。
+	AutoFeedbackEnabled   *bool                         `json:"auto_feedback_enabled"`
 	RoutingPreferenceMode *common.RoutingPreferenceMode `json:"routing_preference_mode"`
 	ProjectMembers        *[]int                        `json:"project_members"`
 	ProjectEditors        *[]int                        `json:"project_editors"`
@@ -102,7 +104,8 @@ func (r tokenRequest) validAutoPreference() bool {
 
 type tokenResponse struct {
 	*model.Token
-	AutoGroups []string `json:"auto_groups"`
+	AutoFeedbackEnabled bool     `json:"auto_feedback_enabled"`
+	AutoGroups          []string `json:"auto_groups"`
 	// GrantedGroups 管理员授权给这把 Key 的分组
 	GrantedGroups []string `json:"granted_groups,omitempty"`
 	// ModelChannels: 模型公开名 -> 锁定的 channel id 列表
@@ -176,13 +179,14 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 		}
 	}
 	return &tokenResponse{
-		Token:             &maskedToken,
-		AutoGroups:        autoGroups,
-		GrantedGroups:     token.GetGrantedGroups(),
-		ModelChannels:     channelMap,
-		ModelChannelNames: channelNames,
-		PreferenceMode:    token.GetRoutingPreferenceMode(),
-		EffectiveRPM:      effectiveTokenRPM(token.RPM),
+		Token:               &maskedToken,
+		AutoFeedbackEnabled: !token.AutoFeedbackDisabled,
+		AutoGroups:          autoGroups,
+		GrantedGroups:       token.GetGrantedGroups(),
+		ModelChannels:       channelMap,
+		ModelChannelNames:   channelNames,
+		PreferenceMode:      token.GetRoutingPreferenceMode(),
+		EffectiveRPM:        effectiveTokenRPM(token.RPM),
 	}
 }
 
@@ -714,14 +718,26 @@ func GetSelfModelChannels(c *gin.Context) {
 				successRate = float64(success) / float64(total)
 			}
 		}
-		out = append(out, gin.H{
+		item := gin.H{
 			"id":              ch.Id,
 			"name":            ch.Name,
 			"cost_multiplier": mult,
 			"rpm":             capacity.Limit.RPM,
 			"concurrency":     capacity.Limit.MaxConcurrency,
 			"success_rate":    successRate,
-		})
+		}
+		// 用户渠道限流（执行模式）纳管该模型时标出渠道角色和用户需要知道的规则，不含容量配置。
+		if role, policy := service.UserChannelRPMRoleForChannel(modelName, ch.Id); policy != nil {
+			item["rpm_role"] = role
+			item["rpm_policy"] = gin.H{
+				"name":           policy.Name,
+				"user_rpm":       policy.RPM,
+				"recovery_rpm":   policy.RecoveryAt,
+				"hold_seconds":   policy.HoldMs / 1000,
+				"stable_seconds": policy.StableMs / 1000,
+			}
+		}
+		out = append(out, item)
 	}
 	common.ApiSuccess(c, out)
 }
@@ -808,6 +824,9 @@ func AddToken(c *gin.Context) {
 	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
 	if request.AutoPreference != nil {
 		cleanToken.AutoPreference = *request.AutoPreference
+	}
+	if request.AutoFeedbackEnabled != nil {
+		cleanToken.AutoFeedbackDisabled = !*request.AutoFeedbackEnabled
 	}
 	if !request.applyUserRateLimits(&cleanToken) {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -955,6 +974,9 @@ func UpdateToken(c *gin.Context) {
 		}
 		if request.AutoPreference != nil {
 			cleanToken.AutoPreference = *request.AutoPreference
+		}
+		if request.AutoFeedbackEnabled != nil {
+			cleanToken.AutoFeedbackDisabled = !*request.AutoFeedbackEnabled
 		}
 		cleanToken.Group = token.Group
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
@@ -1267,17 +1289,13 @@ func attachTokenMonthlyUsage(responses []*tokenResponse) {
 		common.SysError(common.LogText("failed to load token monthly usage: %s", err.Error()))
 		return
 	}
-	periodStart := model.MonthlyQuotaPeriodStart()
 	for _, response := range responses {
 		if response == nil || response.Token == nil {
 			continue
 		}
 		row := usage[response.Id]
 		response.MonthlyCalls = &row.Calls
-		monthlyQuota := int64(0)
-		if response.Token.MonthlyResetAt >= periodStart {
-			monthlyQuota = int64(response.Token.MonthlyQuotaUsed)
-		}
+		monthlyQuota := row.Quota
 		response.MonthlyQuota = &monthlyQuota
 	}
 }

@@ -849,7 +849,7 @@ func ResetSchedulerAttemptMetrics(c *gin.Context) {
 // SchedulerCandidateForInitial returns the first Scheduler candidate for the
 // initial attempt. It is intentionally inert unless Enforced (including a
 // selected Canary request) is active; Shadow keeps native routing authoritative.
-// 重试不再回到调度器，由 new-api 原生选路接手。
+// 重试由 new-api 继续使用已接受的渠道。
 func SchedulerCandidateForInitial(c *gin.Context) (SchedulerCandidate, bool) {
 	if !SchedulerEnforcedForRequest(c) {
 		return SchedulerCandidate{}, false

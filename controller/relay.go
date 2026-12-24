@@ -18,7 +18,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/observability"
 	"github.com/QuantumNous/new-api/pkg/attemptlog"
-	"github.com/QuantumNous/new-api/pkg/autorouter"
 	channelcapacity "github.com/QuantumNous/new-api/pkg/channel_capacity"
 	channelmetrics "github.com/QuantumNous/new-api/pkg/channel_metrics"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -223,20 +222,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}()
 	}
 
-	defer func() {
-		recovered := recover()
-		resultErr := newAPIError
-		if recovered != nil {
-			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
-		}
-		if relayFormat != types.RelayFormatOpenAIRealtime {
-			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
-		}
-		if recovered != nil {
-			panic(recovered)
-		}
-	}()
-
 	// 上游拒答时重试：每次尝试写给客户端的数据先压着，拒答的尝试才能丢掉重来。
 	// 要装在心跳之前，处在最里层，写超时和心跳都包在它外面。「仅 auto」下锁定模型的
 	// 请求不装：拒答照原样透传，不重试。
@@ -292,10 +277,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
-	// An auto request retries one model the native way: retryParam counts the
-	// model's attempts and picks its priority tier, and is reset when auto moves
-	// to the next model. autoRetries counts every retry of the request against
-	// the auto retry limit; attemptIndex numbers all attempts of the request.
+	autoRouted := common.GetContextKeyBool(c, constant.ContextKeyAutoRouted)
+	_, schedulerSelected := common.GetContextKeyType[service.SchedulerChannelSelection](c, constant.ContextKeySchedulerChannelSelection)
+	// retryParam counts attempts for the current model. autoRetries counts
+	// retries across the request. attemptIndex numbers every attempt.
 	autoRetries := 0
 	attemptIndex := 0
 	switchModel := false
@@ -303,7 +288,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// counts against its model, as the auto router's success rate counts it.
 	modelFailed := false
 
-	for ; retryParam.GetRetry() <= common.RetryTimes || common.GetContextKeyBool(c, constant.ContextKeyAutoRouted); retryParam.IncreaseRetry() {
+	for ; retryParam.GetRetry() <= common.RetryTimes || autoRouted; retryParam.IncreaseRetry() {
 		// 取消可能发生在预扣之后或两次尝试之间。已有错误保留给最终退款和日志；
 		// 尚无错误时补上取消错误，确保预扣按失败请求退回。
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -399,6 +384,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		attempt := attemptScope.BeginAttempt(c, relayInfo.RetryIndex, attemptlog.ChannelTarget{
 			ChannelId:         channel.Id,
 			ChannelType:       channel.Type,
+			ModelName:         relayInfo.OriginModelName,
 			UpstreamModelName: relayInfo.GetUpstreamModelName(),
 			UsingGroup:        relayInfo.UsingGroup,
 		}, &attemptlog.Pricing{
@@ -409,12 +395,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			ModelPrice:      priceData.ModelPrice,
 			UsePrice:        priceData.UsePrice,
 		})
-		// The auto router's success rate counts every attempt on a ranked model,
-		// whether auto chose it or the client named it.
-		autoModel := service.AutoRankedModel(relayInfo.OriginModelName)
-		if autoRoute := service.GetAutoRouterResult(c); common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) && autoRoute != nil {
-			autoModel = autoRoute.Route.Model
-		}
 
 		// The closure keeps the in-flight counter balanced even when the relay
 		// panics, because the deferred decrement still runs while unwinding.
@@ -425,6 +405,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			attemptCtx, attemptSpan = otelRuntime.StartAttempt(attemptParentCtx)
 		}
 		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					panicErr := types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
+					attempt.Finish(c, finishInputFor(c, relayInfo, panicErr))
+					panic(recovered)
+				}
+			}()
 			c.Request = c.Request.WithContext(attemptCtx)
 			defer func() { c.Request = c.Request.WithContext(attemptParentCtx) }()
 			channelmetrics.IncInFlight(channel.Id)
@@ -432,6 +419,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if responseHold != nil {
 				responseHold.Begin()
 				defer responseHold.Abandon()
+			}
+
+			// 若算法策略请求在终态回复末尾插入路由反馈短链，则把尾插包装器挂在 ResponseHold 之内、
+			// requestplugin.Reply 之外：内容审查插件只看原始正文，拒答重试丢弃时自动回滚短码。
+			var finishAutoFeedback func(bool)
+			if service.ShouldInstallAutoFeedbackWriter(c) {
+				_, finishAutoFeedback = helper.InstallAutoFeedbackWriter(c, relayFormat, func() string {
+					return service.PrepareAutoFeedbackFooter(c)
+				})
 			}
 
 			// The request plugins' reply checks read the answer this attempt
@@ -448,8 +444,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				newAPIError = relayHandler(c, relayInfo)
 			}
 			finishReply()
+			if finishAutoFeedback != nil {
+				finishAutoFeedback(newAPIError != nil || relayInfo.SettledStreamError != nil)
+			}
 			if responseHold != nil {
 				newAPIError = responseHold.Finish(c, newAPIError)
+			}
+			if newAPIError != nil || relayInfo.SettledStreamError != nil {
+				service.RollbackAutoFeedback(c)
 			}
 		}()
 		if newAPIError != nil && newAPIError.GetErrorCode() == types.ErrorCodeUpstreamRefusal {
@@ -494,18 +496,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		finishInput := finishInputFor(c, relayInfo, attemptOutcomeErr)
 		outcome := attempt.Finish(c, finishInput)
-		measuredTtft, sentContent := attempt.TTFTMs()
-		judgesModel := attemptJudgesModel(outcome, finishInput.InternalErrCode,
-			common.GetContextKeyBool(c, constant.ContextKeyAutoRouted), sentContent, attempt.Elapsed())
-		if autoModel != "" && judgesModel {
-			ttftMs := int64(-1)
-			if sentContent {
-				ttftMs = measuredTtft
-			}
-			autorouter.FinishModelRequest(autoModel, outcome == attemptlog.OutcomeOK, ttftMs)
-		}
+		judgesModel := attempt.JudgesModel()
 
 		if newAPIError == nil {
+			// 兜底：成功的尝试一定到过上游，没经过发送钩子的路径在这里补交用户渠道限流计数并告警。
+			service.UserChannelRPMAfterSuccessfulAttempt(c)
 			if settledStreamErr != nil {
 				settledStreamErr = service.NormalizeViolationFeeError(settledStreamErr)
 				service.RecordAutoRouteAttemptOutcome(c, settledStreamErr)
@@ -549,12 +544,20 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// success rate counts the failed conversion against the model.
 		modelFailed = judgesModel && !kitreasoning.IsClientError(newAPIError)
 
-		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
-		if common.GetContextKeyBool(c, constant.ContextKeyAutoRouted) {
-			// Native retries of this model come first; auto moves to the next
-			// model only once native gives up on this one.
-			if next, moves := service.AutoNextModelDecision(newAPIError, decision); moves {
-				decision, switchModel = next, true
+		retryTimes := common.RetryTimes - retryParam.GetRetry()
+		if autoRouted && schedulerSelected {
+			// A Scheduler decision covers one model and channel. Its retries
+			// use the auto request's budget on that selection.
+			retryTimes = max(retryTimes, 1)
+		}
+		decision := service.DecideRelayRetry(c, newAPIError, retryTimes)
+		if autoRouted {
+			if !schedulerSelected {
+				// Native retries of this model come first; auto moves to the next
+				// model only once native gives up on this one.
+				if next, moves := service.AutoNextModelDecision(newAPIError, decision); moves {
+					decision, switchModel = next, true
+				}
 			}
 			if decision.Action == "retry" && autoRetries >= autorouter_setting.GetAutoRouterSetting().MaxRetries {
 				decision, switchModel = service.PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "auto"}, false
@@ -664,7 +667,15 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	}
 
 	if info.StreamStatus != nil {
-		in.StreamEndReason = string(info.StreamStatus.EndReason)
+		snapshot := info.StreamStatus.OutcomeSnapshot()
+		in.StreamEndReason = string(snapshot.EndReason)
+		in.StreamOutcome = string(snapshot.Response)
+		in.StreamHasErrors = snapshot.HasErrors
+		in.StreamExpectsTerminal = snapshot.ExpectsTerminal
+		in.StreamErrorCode = snapshot.ErrorCode
+		in.StreamErrorType = snapshot.ErrorType
+		in.StreamErrorStatus = snapshot.ErrorStatus
+		in.StreamIncompleteReason = snapshot.IncompleteReason
 	}
 
 	if apiErr != nil {
@@ -677,38 +688,9 @@ func finishInputFor(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.N
 	return in
 }
 
-// clientGiveUpWait is how long a client waits without seeing any content
-// before its cancellation counts against the model. Over 98% of successful
-// attempts have shown content by then: a stream its first content, a
-// non-stream request its whole answer.
-const clientGiveUpWait = 60 * time.Second
-
-// attemptJudgesModel reports whether an attempt's outcome says how the model
-// serves auto requests, which is what the auto router's success rate predicts:
-// a failure counts when another model could have served the same request.
-func attemptJudgesModel(outcome, internalErrCode string, autoRouted, sentContent bool, elapsed time.Duration) bool {
-	switch outcome {
-	case attemptlog.OutcomeInvalidRequest:
-		// A channel without the model rejects every request for it.
-		if internalErrCode == string(types.ErrorCodeModelNotFound) {
-			return true
-		}
-		// auto writes the model and its reasoning into the request, so a model
-		// that rejects one auto request rejects the next. A client that names
-		// the model writes them for that model itself.
-		return autoRouted
-	case attemptlog.OutcomeClientCancelled:
-		// Waiting this long without seeing anything is giving up on the model;
-		// leaving earlier or after content arrived is the client's own choice.
-		return autoRouted && !sentContent && elapsed >= clientGiveUpWait
-	case attemptlog.OutcomeContextLengthExceeded, attemptlog.OutcomeQuotaExhausted:
-		return false
-	}
-	return true
-}
-
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
-	if info.ChannelMeta == nil {
+	_, schedulerSelected := common.GetContextKeyType[service.SchedulerChannelSelection](c, constant.ContextKeySchedulerChannelSelection)
+	if info.ChannelMeta == nil && (info.RetryIndex == 0 || !schedulerSelected) {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
 		if !autoBan {

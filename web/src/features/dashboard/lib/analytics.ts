@@ -66,15 +66,24 @@ export function ratePerMinute(value: number, minutes: number): number {
   return value / Math.max(minutes, 1)
 }
 
-export function availabilityTotal(counts: ModelAvailabilityCounts): number {
+export function availabilityScoredTotal(
+  counts: ModelAvailabilityCounts
+): number {
   return counts.success_count + counts.stream_error_count + counts.failed_count
 }
 
-/** Successful requests as a percentage of all outcomes; null without samples. */
+export function availabilityTotal(counts: ModelAvailabilityCounts): number {
+  return availabilityScoredTotal(counts) + counts.client_fault_count
+}
+
+/**
+ * Successful calls as a percentage of model-scored calls; caller faults are
+ * excluded from the denominator, and an empty sample returns null.
+ */
 export function availabilityRate(
   counts: ModelAvailabilityCounts
 ): number | null {
-  const total = availabilityTotal(counts)
+  const total = availabilityScoredTotal(counts)
   if (total <= 0) return null
   return (counts.success_count / total) * 100
 }
@@ -97,7 +106,10 @@ export function availabilityStatus(
   counts: ModelAvailabilityCounts
 ): ModelAvailabilityStatus {
   const rate = availabilityRate(counts)
-  if (availabilityTotal(counts) < AVAILABILITY_MIN_SAMPLES || rate === null) {
+  if (
+    availabilityScoredTotal(counts) < AVAILABILITY_MIN_SAMPLES ||
+    rate === null
+  ) {
     return MODEL_AVAILABILITY_STATUSES.insufficient_samples
   }
   if (rate >= 99) return MODEL_AVAILABILITY_STATUSES.stable
@@ -116,14 +128,16 @@ export function rankAvailability(
   return rows
     .map((row) => {
       const total = availabilityTotal(row)
+      const scored = availabilityScoredTotal(row)
       return {
         ...row,
         total,
         rate: availabilityRate(row),
-        wilson: wilsonLowerBound(row.success_count, total) * 100,
+        wilson: wilsonLowerBound(row.success_count, scored) * 100,
         share: grandTotal > 0 ? (total / grandTotal) * 100 : 0,
         rpm: ratePerMinute(total, minutes),
         tpm: ratePerMinute(row.total_tokens, minutes),
+        avgTtftMs: row.ttft_count > 0 ? row.ttft_sum_ms / row.ttft_count : null,
         status: availabilityStatus(row),
       }
     })

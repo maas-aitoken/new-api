@@ -29,6 +29,10 @@ type AutoRouterSetting struct {
 	TrafficPolicy  TrafficPolicy     `json:"traffic_policy"`
 	StrategyAPIKey map[string]string `json:"strategy_api_key"`
 	CatalogAPIKey  string            `json:"catalog_api_key"`
+	// FeedbackBaseURL 是反馈短链对外访问的根地址（如 https://maas.example.com）；留空回退系统 ServerAddress。
+	FeedbackBaseURL string `json:"feedback_base_url"`
+	// FeedbackCooldownSeconds 是同一会话插入反馈链接的最小间隔秒数（0 表示不限，默认 60）。
+	FeedbackCooldownSeconds int `json:"feedback_cooldown_seconds"`
 }
 
 const (
@@ -37,8 +41,10 @@ const (
 )
 
 const (
-	DefaultRouteLogRetentionDays = 7
-	MaxRouteLogRetentionDays     = 365
+	DefaultRouteLogRetentionDays   = 7
+	MaxRouteLogRetentionDays       = 365
+	DefaultFeedbackCooldownSeconds = 60
+	MaxFeedbackCooldownSeconds     = 86400
 )
 
 var RouteLogModes = []string{RouteLogOff, RouteLogOn}
@@ -67,10 +73,11 @@ func (s *AutoRouterSetting) EffectivePreference(keyPreference string) string {
 }
 
 var autoRouterSetting = AutoRouterSetting{
-	MaxRetries:            10,
-	DefaultPreference:     autorouter.PreferenceBalanced,
-	RouteLogMode:          RouteLogOn,
-	RouteLogRetentionDays: DefaultRouteLogRetentionDays,
+	MaxRetries:              10,
+	DefaultPreference:       autorouter.PreferenceBalanced,
+	RouteLogMode:            RouteLogOn,
+	RouteLogRetentionDays:   DefaultRouteLogRetentionDays,
+	FeedbackCooldownSeconds: DefaultFeedbackCooldownSeconds,
 }
 
 func init() {

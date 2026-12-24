@@ -31,8 +31,8 @@ var channelFailureStates = struct {
 // IsChannelModelFailureMatch reports whether an upstream status code belongs to
 // the per-channel, per-model circuit-breaker rule.
 func IsChannelModelFailureMatch(err *types.NewAPIError) bool {
-	// 上游拒答是内容问题，不算渠道×模型故障。
-	if err == nil || err.GetErrorCode() == types.ErrorCodeUpstreamRefusal {
+	// 上游拒答是内容问题，不算渠道×模型故障；用户渠道限流的拒绝发生在发送之前。
+	if err == nil || err.GetErrorCode() == types.ErrorCodeUpstreamRefusal || IsUserChannelRPMError(err) {
 		return false
 	}
 	setting := operation_setting.GetMonitorSetting()

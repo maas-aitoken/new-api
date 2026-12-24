@@ -181,6 +181,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/option/model_pricing/convert":                     accessTokenScopeRule("option:read"),
 	"POST /api/option/model_pricing/preview":                     accessTokenScopeRule("option:read"),
 	"POST /api/option/payment_compliance":                        accessTokenSessionRule,
+	"GET /api/option/user_channel_rpm":                           accessTokenScopeRule("option:read"),
+	"PUT /api/option/user_channel_rpm":                           accessTokenScopeRule("option:write"),
+	"POST /api/option/user_channel_rpm/preview":                  accessTokenScopeRule("option:read"),
 	"GET /api/option/channel_affinity_cache":                     accessTokenScopeRule("option:read"),
 	"DELETE /api/option/channel_affinity_cache":                  accessTokenScopeRule("option:write"),
 	"POST /api/option/rest_model_ratio":                          accessTokenScopeRule("option:write"),
@@ -360,6 +363,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 
 	// router/api-router.go: /api/usage. An administrator's scope=team also needs usage_all:read, checked by the handler.
 	"GET /api/usage/analytics": accessTokenScopeRule("usage:read"),
+	"GET /api/usage/key":       accessTokenScopeRule("usage:read"),
 	"GET /api/usage/bills":     accessTokenScopeRule("usage:read"),
 
 	// router/api-router.go: /api/group, /api/prefill_group

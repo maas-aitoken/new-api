@@ -30,6 +30,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/models", middleware.UserAuth(), controller.DashboardListModels)
 		apiRouter.GET("/scheduler/catalog", middleware.SchedulerCatalogAuth(), controller.GetSchedulerCatalog)
 		apiRouter.GET("/autorouter/catalog", middleware.AutoRouterCatalogAuth(), controller.GetAutoRouterCatalog)
+		apiRouter.GET("/f", middleware.DisableCache(), controller.GetAutoRouteFeedbackPage)
+		apiRouter.POST("/f", middleware.DisableCache(), anonymousRequestBodyLimit, controller.PostAutoRouteFeedback)
 		apiRouter.GET("/status/test", middleware.AdminAuth(), controller.TestStatus)
 		apiRouter.GET("/notice", controller.GetNotice)
 		apiRouter.GET("/user-agreement", controller.GetUserAgreement)
@@ -262,6 +264,9 @@ func SetApiRouter(router *gin.Engine) {
 			optionRoute.POST("/model_pricing/convert", controller.PreviewModelPricingConversion)
 			optionRoute.POST("/model_pricing/preview", controller.PreviewModelPricing)
 			optionRoute.POST("/payment_compliance", controller.ConfirmPaymentCompliance)
+			optionRoute.GET("/user_channel_rpm", controller.GetUserChannelRPMSetting)
+			optionRoute.PUT("/user_channel_rpm", controller.UpdateUserChannelRPMSetting)
+			optionRoute.POST("/user_channel_rpm/preview", controller.PreviewUserChannelRPMSetting)
 			optionRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
 			optionRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
 			optionRoute.POST("/rest_model_ratio", controller.ResetModelRatio)
@@ -380,6 +385,7 @@ func SetApiRouter(router *gin.Engine) {
 			}
 			// The usage page's data for scripts; limited per user, since one call can scan 60 days.
 			usageRoute.GET("/analytics", middleware.UserAuth(), middleware.UsageAPIRateLimit(), controller.GetUsageAPIAnalytics)
+			usageRoute.GET("/key", middleware.UserAuth(), middleware.UsageAPIRateLimit(), controller.GetKeyUsageAPI)
 			// The actual cost of a billed month, from the settled supplier bills.
 			usageRoute.GET("/bills", middleware.UserAuth(), middleware.UsageAPIRateLimit(), controller.GetUsageAPIBills)
 		}

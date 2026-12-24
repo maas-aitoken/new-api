@@ -185,7 +185,7 @@ func TestBuildRecordTtftFromContentTime(t *testing.T) {
 	}
 
 	firstToken := attempt.resolveFirstTokenTime(&roleOpener)
-	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, end, firstToken)
+	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, end, firstToken, "")
 
 	require.NotNil(t, record.TtftMs)
 	assert.Equal(t, int64(1200), *record.TtftMs, "TTFT must be measured to the content chunk, not the role opener")
@@ -229,7 +229,7 @@ func TestBuildRecordOmitsTtftForContentFreeStream(t *testing.T) {
 	}
 
 	firstToken := attempt.resolveFirstTokenTime(nil)
-	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeEmptyResponse, 200, end, firstToken)
+	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeEmptyResponse, 200, end, firstToken, "")
 
 	assert.Nil(t, record.TtftMs)
 	assert.Nil(t, record.TsFirstToken)
@@ -279,7 +279,7 @@ func TestBuildRecordTpsForNonStream(t *testing.T) {
 				outputTokens: tc.outputTokens,
 			}
 
-			record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, tc.end, nil)
+			record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, tc.end, nil, "")
 
 			assert.Equal(t, tc.end.UnixMilli()-start.UnixMilli(), record.TsEnd-record.TsStart)
 			if tc.wantTps == 0 {
@@ -306,7 +306,7 @@ func TestBuildRecordTpsSkipsStreamWithoutFirstToken(t *testing.T) {
 		outputTokens: 100,
 	}
 
-	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, start.Add(4*time.Second), nil)
+	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, start.Add(4*time.Second), nil, "")
 
 	assert.Nil(t, record.TpsActual)
 }
@@ -332,7 +332,7 @@ func TestBuildRecordUsesClickHouseInt32PointerTypes(t *testing.T) {
 		costActual:     20,
 	}
 
-	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, end, nil)
+	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, end, nil, "")
 
 	require.NotNil(t, record.MaxTokensReq)
 	require.NotNil(t, record.HttpStatus)
@@ -373,7 +373,7 @@ func TestBuildRecordCostActualRecordsSettledQuota(t *testing.T) {
 		costActual: 150,
 	}
 
-	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, end, nil)
+	record := attempt.buildRecord(nil, FinishInput{}, ClassifyInput{}, OutcomeOK, 200, end, nil, "")
 
 	require.NotNil(t, record.CostActual)
 	assert.Equal(t, int32(150), *record.CostActual)

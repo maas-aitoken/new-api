@@ -19,6 +19,7 @@ func TestGetOptionsHidesChannelModelWeComWebhookKey(t *testing.T) {
 	common.OptionMap = map[string]string{
 		"monitor_setting.channel_model_wecom_bot_webhook_key": "top-secret",
 		"monitor_setting.channel_model_wecom_bot_url":         operation_setting.DefaultChannelModelWeComBotURL,
+		"monitor_setting.channel_wecom_bot_webhook_key":       "health-secret",
 	}
 	t.Cleanup(func() { common.OptionMap = previousMap })
 
@@ -28,41 +29,67 @@ func TestGetOptionsHidesChannelModelWeComWebhookKey(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, response.Code)
 	assert.NotContains(t, response.Body.String(), "top-secret")
+	assert.NotContains(t, response.Body.String(), "health-secret")
 	var payload struct {
 		Data []model.Option `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &payload))
-	foundConfigured := false
+	configured := map[string]string{}
 	for _, option := range payload.Data {
-		if option.Key == "monitor_setting.channel_model_wecom_bot_webhook_key_configured" {
-			foundConfigured = true
-			assert.Equal(t, "true", option.Value)
-		}
+		configured[option.Key] = option.Value
 		assert.NotEqual(t, "monitor_setting.channel_model_wecom_bot_webhook_key", option.Key)
+		assert.NotEqual(t, "monitor_setting.channel_wecom_bot_webhook_key", option.Key)
 	}
-	assert.True(t, foundConfigured)
+	assert.Equal(t, "true", configured["monitor_setting.channel_model_wecom_bot_webhook_key_configured"])
+	assert.Equal(t, "true", configured["monitor_setting.channel_wecom_bot_webhook_key_configured"])
 }
 
-func TestUpdateOptionRejectsEnablingChannelModelWeComWithoutWebhookKey(t *testing.T) {
+func TestUpdateOptionRejectsEnablingWeComWithoutWebhookKey(t *testing.T) {
 	setting := operation_setting.GetMonitorSetting()
 	previousSetting := *setting
-	setting.ChannelModelWeComBotURL = operation_setting.DefaultChannelModelWeComBotURL
-	setting.ChannelModelWeComBotWebhookKey = ""
 	t.Cleanup(func() { *operation_setting.GetMonitorSetting() = previousSetting })
 
-	response := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(response)
-	ctx.Request = httptest.NewRequest(
-		http.MethodPut,
-		"/api/option/",
-		strings.NewReader(`{"key":"monitor_setting.channel_model_wecom_bot_enabled","value":true}`),
-	)
-	UpdateOption(ctx)
+	for _, test := range []struct {
+		name string
+		key  string
+		set  func()
+	}{
+		{
+			name: "channel model bot without key",
+			key:  "monitor_setting.channel_model_wecom_bot_enabled",
+			set: func() {
+				setting.ChannelModelWeComBotURL = operation_setting.DefaultChannelModelWeComBotURL
+				setting.ChannelModelWeComBotWebhookKey = ""
+				setting.ChannelWeComBotWebhookKey = "health-secret"
+			},
+		},
+		{
+			name: "channel health bot without key",
+			key:  "monitor_setting.channel_wecom_bot_enabled",
+			set: func() {
+				setting.ChannelWeComBotURL = operation_setting.DefaultChannelModelWeComBotURL
+				setting.ChannelWeComBotWebhookKey = ""
+				setting.ChannelModelWeComBotWebhookKey = "model-secret"
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.set()
+			response := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(response)
+			ctx.Request = httptest.NewRequest(
+				http.MethodPut,
+				"/api/option/",
+				strings.NewReader(`{"key":"`+test.key+`","value":true}`),
+			)
+			UpdateOption(ctx)
 
-	require.Equal(t, http.StatusOK, response.Code)
-	var payload struct {
-		Success bool `json:"success"`
+			require.Equal(t, http.StatusOK, response.Code)
+			var payload struct {
+				Success bool `json:"success"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &payload))
+			assert.False(t, payload.Success, "the other notification's key does not count")
+		})
 	}
-	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &payload))
-	assert.False(t, payload.Success)
 }

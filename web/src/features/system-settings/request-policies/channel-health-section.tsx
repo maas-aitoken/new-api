@@ -57,7 +57,9 @@ import {
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
+import { WeComBotFields } from '../components/wecom-bot-fields'
 import { useResetForm } from '../hooks/use-reset-form'
+import { useUpdateOption } from '../hooks/use-update-option'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import type { HealthSettings } from './defaults'
 import { useSavePolicy } from './use-save-policy'
@@ -83,6 +85,16 @@ const createChannelHealthSchema = (
     .object({
       ChannelDisableThreshold: numericString,
       AutomaticDisableChannelEnabled: z.boolean(),
+      AutomaticDisableFailureRateEnabled: z.boolean(),
+      AutomaticDisableFailureRateWindowMinutes: z.coerce
+        .number()
+        .int(t('Enter a positive integer'))
+        .min(1, t('The window must be at least 1 minute')),
+      AutomaticDisableFailureRateThreshold: z.coerce
+        .number()
+        .int(t('Enter a positive integer'))
+        .min(1, t('The gate must be between 1 and 100'))
+        .max(100, t('The gate must be between 1 and 100')),
       AutomaticEnableChannelEnabled: z.boolean(),
       AutomaticDisableKeywords: z.string(),
       AutomaticDisableStatusCodes: z.string(),
@@ -101,9 +113,35 @@ const createChannelHealthSchema = (
             t('Channel test concurrency must be between 1 and 32')
           ),
         channel_test_mode: z.enum(channelTestModes),
+        channel_wecom_bot_enabled: z.boolean(),
+        channel_wecom_bot_url: z.url(),
+        channel_wecom_bot_webhook_key: z.string().max(1024),
+        channel_wecom_bot_webhook_key_configured: z.boolean(),
+        channel_wecom_bot_contact: z.string().max(2048),
       }),
     })
     .superRefine((values, ctx) => {
+      if (
+        values.AutomaticDisableChannelEnabled &&
+        values.AutomaticDisableFailureRateEnabled
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['AutomaticDisableFailureRateEnabled'],
+          message: t('Only one automatic disable mode can be enabled'),
+        })
+      }
+      if (
+        values.monitor_setting.channel_wecom_bot_enabled &&
+        !values.monitor_setting.channel_wecom_bot_webhook_key.trim() &&
+        !values.monitor_setting.channel_wecom_bot_webhook_key_configured
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['monitor_setting', 'channel_wecom_bot_webhook_key'],
+          message: t('Webhook Key is required before enabling notifications'),
+        })
+      }
       const disableParsed = parseHttpStatusCodeRules(
         values.AutomaticDisableStatusCodes
       )
@@ -133,6 +171,9 @@ function normalizeLineEndings(value: string) {
 type NormalizedChannelHealthValues = {
   ChannelDisableThreshold: string
   AutomaticDisableChannelEnabled: boolean
+  AutomaticDisableFailureRateEnabled: boolean
+  AutomaticDisableFailureRateWindowMinutes: number
+  AutomaticDisableFailureRateThreshold: number
   AutomaticEnableChannelEnabled: boolean
   AutomaticDisableKeywords: string
   AutomaticDisableStatusCodes: string
@@ -140,7 +181,19 @@ type NormalizedChannelHealthValues = {
   'monitor_setting.auto_test_channel_minutes': number
   'monitor_setting.channel_test_concurrency': number
   'monitor_setting.channel_test_mode': ChannelTestMode
+  'monitor_setting.channel_wecom_bot_url': string
+  'monitor_setting.channel_wecom_bot_contact': string
+  'monitor_setting.channel_wecom_bot_enabled': boolean
 }
+
+// Saved through the system option API rather than the request policy API.
+// The switch stays last so the server sees the URL and key before enabling.
+const WECOM_BOT_OPTION_KEYS = [
+  'monitor_setting.channel_wecom_bot_url',
+  'monitor_setting.channel_wecom_bot_contact',
+  'monitor_setting.channel_wecom_bot_enabled',
+] as const
+const WECOM_BOT_WEBHOOK_KEY = 'monitor_setting.channel_wecom_bot_webhook_key'
 
 function normalizeChannelTestMode(value?: string): ChannelTestMode {
   if (value === 'auto_ban_only' || value === 'passive_recovery') {
@@ -154,6 +207,12 @@ const buildFormDefaults = (
 ): ChannelHealthFormInput => ({
   ChannelDisableThreshold: defaults.ChannelDisableThreshold ?? '',
   AutomaticDisableChannelEnabled: defaults.AutomaticDisableChannelEnabled,
+  AutomaticDisableFailureRateEnabled:
+    defaults.AutomaticDisableFailureRateEnabled,
+  AutomaticDisableFailureRateWindowMinutes:
+    defaults.AutomaticDisableFailureRateWindowMinutes,
+  AutomaticDisableFailureRateThreshold:
+    defaults.AutomaticDisableFailureRateThreshold,
   AutomaticEnableChannelEnabled: defaults.AutomaticEnableChannelEnabled,
   AutomaticDisableKeywords: normalizeLineEndings(
     defaults.AutomaticDisableKeywords ?? ''
@@ -169,6 +228,14 @@ const buildFormDefaults = (
     channel_test_mode: normalizeChannelTestMode(
       defaults['monitor_setting.channel_test_mode']
     ),
+    channel_wecom_bot_enabled:
+      defaults['monitor_setting.channel_wecom_bot_enabled'],
+    channel_wecom_bot_url: defaults['monitor_setting.channel_wecom_bot_url'],
+    channel_wecom_bot_webhook_key: '',
+    channel_wecom_bot_webhook_key_configured:
+      defaults['monitor_setting.channel_wecom_bot_webhook_key_configured'],
+    channel_wecom_bot_contact:
+      defaults['monitor_setting.channel_wecom_bot_contact'],
   },
 })
 
@@ -177,6 +244,12 @@ const normalizeDefaults = (
 ): NormalizedChannelHealthValues => ({
   ChannelDisableThreshold: (defaults.ChannelDisableThreshold ?? '').trim(),
   AutomaticDisableChannelEnabled: defaults.AutomaticDisableChannelEnabled,
+  AutomaticDisableFailureRateEnabled:
+    defaults.AutomaticDisableFailureRateEnabled,
+  AutomaticDisableFailureRateWindowMinutes:
+    defaults.AutomaticDisableFailureRateWindowMinutes,
+  AutomaticDisableFailureRateThreshold:
+    defaults.AutomaticDisableFailureRateThreshold,
   AutomaticEnableChannelEnabled: defaults.AutomaticEnableChannelEnabled,
   AutomaticDisableKeywords: normalizeLineEndings(
     defaults.AutomaticDisableKeywords ?? ''
@@ -193,6 +266,12 @@ const normalizeDefaults = (
   'monitor_setting.channel_test_mode': normalizeChannelTestMode(
     defaults['monitor_setting.channel_test_mode']
   ),
+  'monitor_setting.channel_wecom_bot_url':
+    defaults['monitor_setting.channel_wecom_bot_url'].trim(),
+  'monitor_setting.channel_wecom_bot_contact':
+    defaults['monitor_setting.channel_wecom_bot_contact'].trim(),
+  'monitor_setting.channel_wecom_bot_enabled':
+    defaults['monitor_setting.channel_wecom_bot_enabled'],
 })
 
 const normalizeFormValues = (
@@ -200,6 +279,11 @@ const normalizeFormValues = (
 ): NormalizedChannelHealthValues => ({
   ChannelDisableThreshold: values.ChannelDisableThreshold.trim(),
   AutomaticDisableChannelEnabled: values.AutomaticDisableChannelEnabled,
+  AutomaticDisableFailureRateEnabled: values.AutomaticDisableFailureRateEnabled,
+  AutomaticDisableFailureRateWindowMinutes:
+    values.AutomaticDisableFailureRateWindowMinutes,
+  AutomaticDisableFailureRateThreshold:
+    values.AutomaticDisableFailureRateThreshold,
   AutomaticEnableChannelEnabled: values.AutomaticEnableChannelEnabled,
   AutomaticDisableKeywords: normalizeLineEndings(
     values.AutomaticDisableKeywords
@@ -214,6 +298,12 @@ const normalizeFormValues = (
   'monitor_setting.channel_test_concurrency':
     values.monitor_setting.channel_test_concurrency,
   'monitor_setting.channel_test_mode': values.monitor_setting.channel_test_mode,
+  'monitor_setting.channel_wecom_bot_url':
+    values.monitor_setting.channel_wecom_bot_url.trim(),
+  'monitor_setting.channel_wecom_bot_contact':
+    values.monitor_setting.channel_wecom_bot_contact.trim(),
+  'monitor_setting.channel_wecom_bot_enabled':
+    values.monitor_setting.channel_wecom_bot_enabled,
 })
 
 export function ChannelHealthSection({
@@ -221,6 +311,7 @@ export function ChannelHealthSection({
 }: ChannelHealthSectionProps) {
   const { t } = useTranslation()
   const updateOption = useSavePolicy()
+  const updateSystemOption = useUpdateOption()
   const channelHealthSchema = createChannelHealthSchema(t)
   const baselineRef = useRef<NormalizedChannelHealthValues>(
     normalizeDefaults(defaultValues)
@@ -246,6 +337,10 @@ export function ChannelHealthSection({
   }, [defaultValues])
 
   const autoDisableStatusCodes = form.watch('AutomaticDisableStatusCodes')
+  const weComBotEnabled = form.watch('monitor_setting.channel_wecom_bot_enabled')
+  const weComBotWebhookKeyConfigured = form.watch(
+    'monitor_setting.channel_wecom_bot_webhook_key_configured'
+  )
   const channelTestMode = form.watch('monitor_setting.channel_test_mode')
   let channelTestModeDescription: string
   switch (channelTestMode) {
@@ -271,20 +366,53 @@ export function ChannelHealthSection({
 
   const onSubmit = async (values: ChannelHealthFormValues) => {
     const normalized = normalizeFormValues(values)
-    const updates = (
+    const changed = (
       Object.keys(normalized) as Array<keyof NormalizedChannelHealthValues>
     ).filter((key) => normalized[key] !== baselineRef.current[key])
+    const weComKeys = new Set<string>(WECOM_BOT_OPTION_KEYS)
+    const policyUpdates = changed.filter((key) => !weComKeys.has(key))
+    const weComUpdates = WECOM_BOT_OPTION_KEYS.filter((key) =>
+      changed.includes(key)
+    )
+    const webhookKey = values.monitor_setting.channel_wecom_bot_webhook_key.trim()
 
-    if (updates.length === 0) {
+    if (policyUpdates.length === 0 && weComUpdates.length === 0 && !webhookKey) {
       toast.info(t('No changes to save'))
       return
     }
 
     try {
-      await updateOption.mutateAsync(
-        Object.fromEntries(updates.map((key) => [key, String(normalized[key])]))
-      )
+      if (policyUpdates.length > 0) {
+        await updateOption.mutateAsync(
+          Object.fromEntries(
+            policyUpdates.map((key) => [key, String(normalized[key])])
+          )
+        )
+      }
+      const weComRequests: Array<{ key: string; value: string | boolean }> =
+        weComUpdates
+          .filter((key) => key !== 'monitor_setting.channel_wecom_bot_enabled')
+          .map((key) => ({ key, value: normalized[key] }))
+      if (webhookKey) {
+        weComRequests.push({ key: WECOM_BOT_WEBHOOK_KEY, value: webhookKey })
+      }
+      if (weComUpdates.includes('monitor_setting.channel_wecom_bot_enabled')) {
+        weComRequests.push({
+          key: 'monitor_setting.channel_wecom_bot_enabled',
+          value: normalized['monitor_setting.channel_wecom_bot_enabled'],
+        })
+      }
+      for (const request of weComRequests) {
+        await updateSystemOption.mutateAsync(request)
+      }
       baselineRef.current = normalized
+      if (webhookKey) {
+        form.setValue('monitor_setting.channel_wecom_bot_webhook_key', '')
+        form.setValue(
+          'monitor_setting.channel_wecom_bot_webhook_key_configured',
+          true
+        )
+      }
     } catch (error) {
       handleServerError(error)
     }
@@ -295,7 +423,8 @@ export function ChannelHealthSection({
       <div className='text-muted-foreground space-y-1 text-sm'>
         <p>{t('Source: global settings. Changes take effect after saving.')}</p>
         <p>
-          {form.watch('AutomaticDisableChannelEnabled')
+          {form.watch('AutomaticDisableChannelEnabled') ||
+          form.watch('AutomaticDisableFailureRateEnabled')
             ? t(
                 'Channels must also enable Auto Ban before automatic disabling can take effect.'
               )
@@ -493,11 +622,95 @@ export function ChannelHealthSection({
             <SettingsFormGrid>
               <FormField
                 control={form.control}
+                name='AutomaticDisableFailureRateEnabled'
+                render={({ field }) => (
+                  <SettingsSwitchItem>
+                    <SettingsSwitchContent>
+                      <FormLabel>{t('Disable by failure rate')}</FormLabel>
+                      <FormDescription>
+                        {t(
+                          'Disable the channel when its failure rate within the window reaches the gate.'
+                        )}
+                      </FormDescription>
+                    </SettingsSwitchContent>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={(checked) => {
+                          field.onChange(checked)
+                          if (checked) {
+                            form.setValue(
+                              'AutomaticDisableChannelEnabled',
+                              false
+                            )
+                          }
+                        }}
+                      />
+                    </FormControl>
+                  </SettingsSwitchItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='AutomaticDisableFailureRateWindowMinutes'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>
+                      {t('Failure window (minutes)')}
+                    </FormLabel>
+                    <FormControl>
+                      <Input
+                        type='number'
+                        min={1}
+                        step={1}
+                        {...safeNumberFieldProps(field)}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Sliding window used to calculate the channel failure rate.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='AutomaticDisableFailureRateThreshold'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Failure rate gate (%)')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        type='number'
+                        min={1}
+                        max={100}
+                        step={1}
+                        {...safeNumberFieldProps(field)}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Disable the channel when the failure rate in the window reaches this percentage.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
                 name='AutomaticDisableChannelEnabled'
                 render={({ field }) => (
                   <SettingsSwitchItem>
                     <SettingsSwitchContent>
-                      <FormLabel>{t('Disable on failure')}</FormLabel>
+                      <FormLabel>
+                        {t('Disable by failure status or keyword')}
+                      </FormLabel>
                       <FormDescription>
                         {t(
                           'Apply disable rules to upstream request errors and scheduled or bulk health checks'
@@ -507,7 +720,15 @@ export function ChannelHealthSection({
                     <FormControl>
                       <Switch
                         checked={field.value}
-                        onCheckedChange={field.onChange}
+                        onCheckedChange={(checked) => {
+                          field.onChange(checked)
+                          if (checked) {
+                            form.setValue(
+                              'AutomaticDisableFailureRateEnabled',
+                              false
+                            )
+                          }
+                        }}
                       />
                     </FormControl>
                   </SettingsSwitchItem>
@@ -595,6 +816,25 @@ export function ChannelHealthSection({
                 )}
               />
             </SettingsFormGrid>
+          </div>
+
+          <Separator />
+
+          <div className='flex min-w-0 flex-col gap-4'>
+            <h4 className='text-sm font-medium'>
+              {t('WeCom bot notifications')}
+            </h4>
+            <WeComBotFields
+              control={form.control}
+              names={{
+                enabled: 'monitor_setting.channel_wecom_bot_enabled',
+                url: 'monitor_setting.channel_wecom_bot_url',
+                webhookKey: 'monitor_setting.channel_wecom_bot_webhook_key',
+                contact: 'monitor_setting.channel_wecom_bot_contact',
+              }}
+              enabled={weComBotEnabled}
+              webhookKeyConfigured={weComBotWebhookKeyConfigured}
+            />
           </div>
         </SettingsForm>
       </Form>

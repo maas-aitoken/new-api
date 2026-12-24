@@ -52,7 +52,45 @@ const baseApiKey: ApiKey = {
   model_limits: '',
   allow_ips: '',
   allow_user_quota_query: false,
+  auto_feedback_enabled: true,
 }
+
+describe('API key routing feedback form mapping', () => {
+  test('lets a new key receive feedback links by default', () => {
+    for (const defaultUseAutoGroup of [true, false]) {
+      const defaults = getApiKeyFormDefaultValues(defaultUseAutoGroup)
+
+      expect(defaults.auto_feedback_enabled).toBe(true)
+      expect(
+        transformFormDataToPayload(defaults).auto_feedback_enabled
+      ).toBe(true)
+    }
+  })
+
+  test.each([true, false])(
+    'keeps the stored value %s when an existing key is edited and saved',
+    (stored) => {
+      const defaults = transformApiKeyToFormDefaults({
+        ...baseApiKey,
+        auto_feedback_enabled: stored,
+      })
+
+      expect(defaults.auto_feedback_enabled).toBe(stored)
+      expect(
+        transformFormDataToPayload(defaults).auto_feedback_enabled
+      ).toBe(stored)
+    }
+  )
+
+  test('treats a response written before the field existed as allowed', () => {
+    const legacyResponse: ApiKey = { ...baseApiKey }
+    Reflect.deleteProperty(legacyResponse, 'auto_feedback_enabled')
+
+    expect(
+      transformApiKeyToFormDefaults(legacyResponse).auto_feedback_enabled
+    ).toBe(true)
+  })
+})
 
 describe('API key Auto group form mapping', () => {
   test('treats legacy token responses without auto_groups as inheritance', () => {

@@ -135,22 +135,32 @@ export function OutcomeCountsCell(props: {
   succeeded: number
   interrupted: number
   failed: number
+  clientFaults?: number
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const failures = props.interrupted + props.failed
+  const counts = {
+    success: formatNumber(props.succeeded, locale),
+    interrupted: formatNumber(props.interrupted, locale),
+    failed: formatNumber(props.failed, locale),
+  }
+  const tooltip =
+    props.clientFaults === undefined
+      ? t(
+          '{{success}} succeeded · {{interrupted}} interrupted · {{failed}} failed',
+          counts
+        )
+      : t(
+          '{{success}} succeeded · {{interrupted}} interrupted · {{failed}} failed · {{clientFaults}} caller-side',
+          {
+            ...counts,
+            clientFaults: formatNumber(props.clientFaults, locale),
+          }
+        )
 
   return (
-    <TruncatedCell
-      tooltipContent={t(
-        '{{success}} succeeded · {{interrupted}} interrupted · {{failed}} failed',
-        {
-          success: formatNumber(props.succeeded, locale),
-          interrupted: formatNumber(props.interrupted, locale),
-          failed: formatNumber(props.failed, locale),
-        }
-      )}
-    >
+    <TruncatedCell tooltipContent={tooltip}>
       <span className='inline-flex items-baseline gap-1 font-mono whitespace-nowrap tabular-nums'>
         <span className={props.valueClassName}>{props.value}</span>
         <span className='text-muted-foreground'>/</span>

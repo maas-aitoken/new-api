@@ -28,6 +28,10 @@ export type AutoRouterSettings = {
   /** on or off; values saved before the switch (decisions, all) mean on. */
   'autorouter_setting.route_log_mode': string
   'autorouter_setting.route_log_retention_days': number
+  /** Root address of feedback links; blank falls back to the server address. */
+  'autorouter_setting.feedback_base_url': string
+  /** Minimum seconds between two feedback links in one conversation; 0 means no wait. */
+  'autorouter_setting.feedback_cooldown_seconds': number
 }
 
 export type AutoRouterConnectionSource = 'option' | 'env' | ''
@@ -45,6 +49,8 @@ export type AutoRouterStrategyConfig = {
   candidate_models?: string[]
   need_scheduler_preview?: boolean
   reroute_on_retry?: boolean
+  /** Where user ratings are posted; blank derives /v1/feedback from the endpoint. */
+  feedback_endpoint?: string
 }
 
 export type AutoRouterAllowlistRule = {

@@ -20,9 +20,9 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	appmodel "github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/attemptlog"
 	"github.com/QuantumNous/new-api/pkg/autorouter"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -249,6 +249,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	modelName := create.Request.Model
 	started := time.Now()
 	var info *relaycommon.RelayInfo
+	var attempt *attemptlog.Attempt
 	billingPrepared := false
 	var ingressSteps []relaycommon.RequestPluginStep
 	var ingressRecord []relaycommon.RequestPluginRecord
@@ -264,7 +265,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			info = &relaycommon.RelayInfo{OriginModelName: modelName, UsingGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), StartTime: started}
 			info.SetRequestPluginIngress(ingressSteps, ingressRecord)
 		}
-		perfmetrics.RecordRelayResult(c.Request.Context(), info, apiErr)
+		if attempt != nil {
+			attempt.Finish(c, responsesWSAttemptFinishInput(info, apiErr))
+		}
 		// Settlement already marks the request policy successful, and nothing
 		// reads a termination decision after this point on the WebSocket path,
 		// so neither policy record belongs here.
@@ -306,6 +309,19 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	if apiErr = checkResponsesWSModelAccess(c, modelName); apiErr != nil {
 		return apiErr
 	}
+	attemptScope := attemptlog.BeginRequest(attemptlog.FeaturesFrom(
+		c,
+		c.GetString(common.RequestIdKey),
+		common.GetContextKeyInt(c, appconstant.ContextKeyUserId),
+		common.GetContextKeyInt(c, appconstant.ContextKeyTokenId),
+		types.RelayFormatOpenAIResponses,
+		c.Request.URL.Path,
+		modelName,
+		0,
+		true,
+		nil,
+		&create.Request,
+	))
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 
 	if s.lockedChannelID != 0 {
@@ -325,12 +341,20 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 		}
 		billingPrepared = true
+		attempt = attemptScope.BeginAttempt(c, 0, attemptlog.ChannelTarget{
+			ChannelId:         s.lockedChannelID,
+			ChannelType:       common.GetContextKeyInt(c, appconstant.ContextKeyChannelType),
+			ModelName:         modelName,
+			UpstreamModelName: info.GetUpstreamModelName(),
+			UsingGroup:        info.UsingGroup,
+		}, responsesWSAttemptPricing(info))
 		var payload []byte
 		payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 		if apiErr != nil {
 			recordResponsesWSPluginError(c, info, apiErr)
 			return apiErr
 		}
+		attemptlog.NoteUpstream(c, time.Now(), nil)
 		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -366,6 +390,13 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 			info.RetryIndex = retry.GetRetry()
 			policy.BeginAttempt(channel, info.UsingGroup)
+			attempt = attemptScope.BeginAttempt(c, retry.GetRetry(), attemptlog.ChannelTarget{
+				ChannelId:         channel.Id,
+				ChannelType:       channel.Type,
+				ModelName:         modelName,
+				UpstreamModelName: info.GetUpstreamModelName(),
+				UsingGroup:        info.UsingGroup,
+			}, responsesWSAttemptPricing(info))
 			var payload []byte
 			payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 			if apiErr != nil {
@@ -374,6 +405,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 			adaptor := GetAdaptor(info.ApiType)
 			adaptor.Init(info)
+			attemptlog.NoteUpstream(c, time.Now(), nil)
 			target, dialErr := relaychannel.DoWssRequest(adaptor, c, info, nil)
 			if dialErr != nil {
 				apiErr = service.NormalizeViolationFeeError(types.NewError(dialErr, types.ErrorCodeDoRequestFailed))
@@ -382,6 +414,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				decision := service.DecideRelayRetry(c, apiErr, common.RetryTimes-retry.GetRetry())
 				service.RecordPolicyFailure(c, channel.Id, apiErr, decision)
 				service.ProcessChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, info.ApiKey, channel.GetAutoBan()), apiErr, info)
+				attempt.Finish(c, responsesWSAttemptFinishInput(info, apiErr))
+				attempt = nil
 				if decision.Action == "retry" {
 					continue
 				}
@@ -481,7 +515,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
@@ -500,6 +533,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				if event.Response != nil && event.Response.ID != "" && event.Response.ID == s.lastResponseID {
 					continue
 				}
+				attemptlog.NoteChunk(c, string(incoming.body))
+				info.SetFirstResponseTime()
 				if event.Type == "error" {
 					var rejection responsesWSErrorEvent
 					_ = common.Unmarshal(incoming.body, &rejection)
@@ -666,6 +701,45 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
 		return false, false, false
 	}
 	return true, len(control) > 0 && event.ResponseID == "", false
+}
+
+func responsesWSAttemptPricing(info *relaycommon.RelayInfo) *attemptlog.Pricing {
+	priceData := info.PriceData
+	return &attemptlog.Pricing{
+		ModelRatio:      priceData.ModelRatio,
+		CompletionRatio: priceData.CompletionRatio,
+		GroupRatio:      priceData.GroupRatioInfo.GroupRatio,
+		CacheRatio:      priceData.CacheRatio,
+		ModelPrice:      priceData.ModelPrice,
+		UsePrice:        priceData.UsePrice,
+	}
+}
+
+func responsesWSAttemptFinishInput(info *relaycommon.RelayInfo, apiErr *types.NewAPIError) attemptlog.FinishInput {
+	var in attemptlog.FinishInput
+	if info != nil {
+		in.RelayFirstResponseTime = attemptlog.FirstTokenTimeOf(info, info.FirstResponseTime)
+		in.StreamChunks = info.ReceivedResponseCount
+		in.UpstreamModelName = info.GetUpstreamModelName()
+		if info.StreamStatus != nil {
+			snapshot := info.StreamStatus.OutcomeSnapshot()
+			in.StreamEndReason = string(snapshot.EndReason)
+			in.StreamOutcome = string(snapshot.Response)
+			in.StreamHasErrors = snapshot.HasErrors
+			in.StreamExpectsTerminal = snapshot.ExpectsTerminal
+			in.StreamErrorCode = snapshot.ErrorCode
+			in.StreamErrorType = snapshot.ErrorType
+			in.StreamErrorStatus = snapshot.ErrorStatus
+			in.StreamIncompleteReason = snapshot.IncompleteReason
+		}
+	}
+	if apiErr != nil {
+		in.Err = apiErr
+		in.InternalErrCode = string(apiErr.GetErrorCode())
+		in.HTTPStatus = apiErr.StatusCode
+		in.ErrMessage = apiErr.Error()
+	}
+	return in
 }
 
 func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model string) *types.NewAPIError {
@@ -1114,6 +1188,10 @@ func checkResponsesWSModelAccess(c *gin.Context, modelName string) *types.NewAPI
 // speak the Responses WebSocket protocol and renders its outcome as a
 // non-retryable NewAPIError.
 func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *service.RetryParam) (*appmodel.Channel, *types.NewAPIError) {
+	// 用户渠道限流首期不接 Responses WebSocket：执行模式下的受管模型直接拒绝，不能借它绕过计数。
+	if service.UserChannelRPMWebSocketManaged(c, modelName) {
+		return nil, service.UserChannelRPMWebSocketError(c)
+	}
 	constraints := service.GetChannelConstraints(c)
 	if !slices.ContainsFunc(constraints.Filters, func(filter appdto.ChannelFilter) bool {
 		return filter.Kind == appdto.FilterResponsesWebSocket

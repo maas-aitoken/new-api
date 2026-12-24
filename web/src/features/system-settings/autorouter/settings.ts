@@ -114,6 +114,12 @@ export function normalizeStrategyConfig(
   if (raw.reroute_on_retry === true) {
     cfg.reroute_on_retry = true
   }
+  if (
+    typeof raw.feedback_endpoint === 'string' &&
+    raw.feedback_endpoint.trim() !== ''
+  ) {
+    cfg.feedback_endpoint = raw.feedback_endpoint.trim()
+  }
   return cfg
 }
 

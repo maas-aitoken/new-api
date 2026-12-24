@@ -197,6 +197,34 @@ test('a recorded log shows its steps in order, from the request to the result', 
   expect(api.get).toHaveBeenCalledWith('/api/auto-route-logs/req-1')
 })
 
+test('user feedback on the routed answer is shown in the header with its notes', async () => {
+  mockLog({
+    ...routed,
+    feedback: {
+      rating: -1,
+      tags: ['slow'],
+      comment: '等了很久',
+      submitted_at: 1700000000,
+    },
+  })
+  renderDrawer({})
+
+  await screen.findByText('Request')
+  expect(screen.getByText('User feedback')).toBeVisible()
+  expect(screen.getByText('Negative feedback')).toBeVisible()
+  expect(screen.getByText('Feedback notes')).toBeVisible()
+  expect(screen.getByText('slow · 等了很久')).toBeVisible()
+})
+
+test('a log nobody rated shows no feedback rows', async () => {
+  mockLog(routed)
+  renderDrawer({})
+
+  await screen.findByText('Request')
+  expect(screen.queryByText('User feedback')).toBeNull()
+  expect(screen.queryByText('Feedback notes')).toBeNull()
+})
+
 test('classification shows the Langfuse observation link from the recorded detail', async () => {
   mockLog({
     ...routed,

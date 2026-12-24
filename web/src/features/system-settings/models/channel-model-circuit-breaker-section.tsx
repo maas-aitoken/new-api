@@ -33,7 +33,6 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import { PasswordInput } from '@/components/password-input'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -47,6 +46,7 @@ import {
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { WeComBotFields } from '../components/wecom-bot-fields'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import { ChannelModelEventLogs } from './channel-model-event-logs'
 
@@ -555,94 +555,17 @@ export function ChannelModelCircuitBreakerSection(
                 )}
               </p>
             </div>
-            <div className='grid gap-6 lg:grid-cols-2'>
-              <FormField
-                control={form.control}
-                name='monitor_setting.channel_model_wecom_bot_enabled'
-                render={({ field }) => (
-                  <SettingsSwitchItem className='lg:col-span-2'>
-                    <SettingsSwitchContent>
-                      <FormLabel>{t('Enable WeCom bot notifications')}</FormLabel>
-                      <FormDescription>
-                        {t('Each bot is limited to 20 messages per rolling minute.')}
-                      </FormDescription>
-                    </SettingsSwitchContent>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                  </SettingsSwitchItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name='monitor_setting.channel_model_wecom_bot_url'
-                render={({ field }) => (
-                  <FormItem className='lg:col-span-2'>
-                    <FormLabel>{t('Alert webhook URL')}</FormLabel>
-                    <FormControl>
-                      <Input
-                        type='url'
-                        {...field}
-                        disabled={!weComBotEnabled}
-                      />
-                    </FormControl>
-                    <FormDescription>
-                      {t('Default: {{value}}', {
-                        value:
-                          'https://alertplus.intsig.net/api/alarm/receive/',
-                      })}
-                    </FormDescription>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name='monitor_setting.channel_model_wecom_bot_webhook_key'
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Webhook Key')}</FormLabel>
-                    <FormControl>
-                      <PasswordInput
-                        autoComplete='new-password'
-                        placeholder={t('Enter new key to update')}
-                        {...field}
-                        disabled={!weComBotEnabled}
-                      />
-                    </FormControl>
-                    <FormDescription>
-                      {weComBotWebhookKeyConfigured
-                        ? t('Configured; leave blank to keep the existing key')
-                        : t('Not configured')}
-                    </FormDescription>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-              <FormField
-                control={form.control}
-                name='monitor_setting.channel_model_wecom_bot_contact'
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t('Mention contacts')}</FormLabel>
-                    <FormControl>
-                      <Input
-                        placeholder={t('e.g. user@example.com|@all')}
-                        {...field}
-                        disabled={!weComBotEnabled}
-                      />
-                    </FormControl>
-                    <FormDescription>
-                      {t('Separate multiple contacts with |; use @all to mention everyone.')}
-                    </FormDescription>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-            </div>
+            <WeComBotFields
+              control={form.control}
+              names={{
+                enabled: 'monitor_setting.channel_model_wecom_bot_enabled',
+                url: 'monitor_setting.channel_model_wecom_bot_url',
+                webhookKey: 'monitor_setting.channel_model_wecom_bot_webhook_key',
+                contact: 'monitor_setting.channel_model_wecom_bot_contact',
+              }}
+              enabled={weComBotEnabled}
+              webhookKeyConfigured={weComBotWebhookKeyConfigured}
+            />
           </div>
 
           <Separator />

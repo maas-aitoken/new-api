@@ -185,6 +185,39 @@ func TestTokenMonthlyQuotaLimitRoundTripsThroughRedisHashCache(t *testing.T) {
 	}
 }
 
+func TestTokenModelChannelsRoundTripsThroughRedisHashCache(t *testing.T) {
+	server := useUserCacheMiniRedis(t)
+	token := Token{
+		Id:          50,
+		UserId:      7,
+		Key:         "token-model-channels-cache-key",
+		Name:        "model-channels-cache",
+		RoutingMode: common.TokenRoutingModeFixed,
+	}
+	require.NoError(t, token.SetModelChannelMap(map[string][]int{"gpt-5": {12}}))
+
+	initialized, err := cacheInitToken(token)
+	require.NoError(t, err)
+	require.Equal(t, 1, initialized)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]int{"gpt-5": {12}}, cached.GetModelChannelMap(),
+		"渠道锁定必须从缓存原样回来，否则请求会被路由到锁定之外的渠道")
+	assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)), "新字段占了 ARGV 位置，过期时间的下标要跟着后移")
+
+	refreshed, err := cacheInitToken(token)
+	require.NoError(t, err)
+	require.Equal(t, 2, refreshed)
+	cached, err = cacheGetTokenByKey(token.Key)
+	require.NoError(t, err, "刷新 TTL 不得删除哈希")
+	assert.Equal(t, map[string][]int{"gpt-5": {12}}, cached.GetModelChannelMap())
+
+	// 绑定不进 Marshal，必须显式带进 MAC：否则改掉缓存里的渠道锁定不会被校验发现。
+	server.HSet(getTokenCacheKey(token.Key), "ModelChannels", `{"gpt-5":[99]}`)
+	_, err = cacheGetTokenByKey(token.Key)
+	require.Error(t, err, "篡改缓存里的渠道锁定必须被完整性校验拒绝")
+}
+
 // RoutingMode decides whether a key's chat requests are moved to "auto". Redis is
 // read first, and a field missing from the hash comes back empty, which means
 // "locked to its models": without it in cacheInitToken a smart routing key would
@@ -207,6 +240,59 @@ func TestTokenRoutingModeRoundTripsThroughRedisHashCache(t *testing.T) {
 	server.HSet(getTokenCacheKey(legacyKey), "Id", "48", "UserId", "7", "Name", "legacy")
 	_, err = cacheGetTokenByKey(legacyKey)
 	require.Error(t, err)
+}
+
+// AutoFeedbackDisabled 决定一把 Key 的 auto 回复末尾是否插入路由反馈链接，零值表示允许插入。
+// 缓存 MAC 覆盖整个 Token 结构：字段写进了结构却漏出 HSET，读出来恒为 false，
+// 拥有者关掉的开关在走缓存时就会失效。
+func TestTokenAutoFeedbackDisabledRoundTripsThroughRedisHashCache(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{
+		{name: "feedback allowed"},
+		{name: "feedback turned off by the owner", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := useUserCacheMiniRedis(t)
+			token := Token{Id: 50, UserId: 7, Key: "token-auto-feedback-cache-key-" + tc.name, Name: "auto-feedback-cache", AutoFeedbackDisabled: tc.disabled}
+
+			initialized, err := cacheInitToken(token)
+			require.NoError(t, err)
+			require.Equal(t, 1, initialized)
+			cached, err := cacheGetTokenByKey(token.Key)
+			require.NoError(t, err)
+			assert.Equal(t, tc.disabled, cached.AutoFeedbackDisabled)
+			assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)), "新字段占了 ARGV 位置，过期时间的下标要跟着后移")
+		})
+	}
+}
+
+func TestTokenUpdatesPersistAutoFeedbackDisabled(t *testing.T) {
+	truncateTables(t)
+	useUserCacheMiniRedis(t)
+	token := Token{
+		UserId:         7,
+		Key:            "token-auto-feedback-update-key",
+		Name:           "auto-feedback-update",
+		Status:         common.TokenStatusEnabled,
+		ExpiredTime:    -1,
+		UnlimitedQuota: true,
+	}
+	require.NoError(t, token.Insert())
+
+	// Update 与 AdminUpdateConfig 的 Select 都是手工维护的白名单，漏列字段会静默不落库。
+	token.AutoFeedbackDisabled = true
+	require.NoError(t, token.Update())
+	reloaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.True(t, reloaded.AutoFeedbackDisabled, "关闭反馈必须落库")
+
+	token.AutoFeedbackDisabled = false
+	require.NoError(t, token.AdminUpdateConfig())
+	reloaded, err = GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.False(t, reloaded.AutoFeedbackDisabled, "重新打开是零值，只有显式 Select 才写得了库")
 }
 
 func TestTokenUsesSmartRoutingOnlyForAnOfficeKeySetToSmart(t *testing.T) {

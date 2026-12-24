@@ -39,7 +39,12 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { formatTimestampToDate } from '@/lib/format'
 
 import { useRouteLog } from './hooks'
-import { outcomeLabel, outcomeTone } from './labels'
+import {
+  feedbackLabel,
+  feedbackNote,
+  outcomeLabel,
+  outcomeTone,
+} from './labels'
 import { RouteProcess } from './route-process'
 import { Facts, ToneBadge } from './route-process-parts'
 import type { RouteLog, RouteLogScope, RouteResult } from './types'
@@ -67,6 +72,13 @@ function LogHeader(props: { log: RouteLog; scope: RouteLogScope }) {
     [t('Token'), log.token_id || '-'],
     [t('Group'), log.using_group || '-']
   )
+  if (log.feedback) {
+    rows.push([t('User feedback'), feedbackLabel(t, log.feedback)])
+    const note = feedbackNote(log.feedback)
+    if (note) {
+      rows.push([t('Feedback notes'), note])
+    }
+  }
   return (
     <div className='space-y-2'>
       <ToneBadge

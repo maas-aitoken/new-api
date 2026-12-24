@@ -982,6 +982,83 @@ func TestTokenAutoPreferenceOnCreateAndUpdate(t *testing.T) {
 	}
 }
 
+// auto_feedback_enabled 是 MaaS 加的字段：新建不传即允许在 auto 回复末尾插入反馈链接，
+// 更新不传保留原值，老控制台改一次令牌不会把拥有者关掉的开关悄悄打开。
+func TestTokenAutoFeedbackEnabledOnCreateAndUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target string
+		stored *bool // nil 创建令牌；非 nil 先存下这个开关再更新
+		field  *bool // nil 表示请求里不带 auto_feedback_enabled
+		want   bool  // 期望的开关状态，true 为允许插入反馈链接
+	}{
+		{name: "create without the field allows feedback", target: "/api/token/", want: true},
+		{name: "create with feedback turned off", target: "/api/token/", field: common.GetPointer(false), want: false},
+		{name: "update without the field keeps the stored switch", target: "/api/token/", stored: common.GetPointer(false), want: false},
+		{name: "update turns it back on", target: "/api/token/", stored: common.GetPointer(false), field: common.GetPointer(true), want: true},
+		{name: "update turns it off", target: "/api/token/", stored: common.GetPointer(true), field: common.GetPointer(false), want: false},
+		{name: "status update leaves it alone", target: "/api/token/?status_only=true", stored: common.GetPointer(false), field: common.GetPointer(true), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			body := map[string]any{"name": "auto-feedback", "expired_time": -1, "unlimited_quota": true, "status": common.TokenStatusEnabled}
+			if tc.field != nil {
+				body["auto_feedback_enabled"] = *tc.field
+			}
+			var recorder *httptest.ResponseRecorder
+			if tc.stored == nil {
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPost, tc.target, body, 1)
+				AddToken(ctx)
+			} else {
+				token := seedToken(t, db, 1, "auto-feedback", "auto-feedback-key")
+				require.NoError(t, db.Model(token).Update("auto_feedback_disabled", !*tc.stored).Error)
+				body["id"] = token.Id
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPut, tc.target, body, 1)
+				UpdateToken(ctx)
+			}
+			response := decodeAPIResponse(t, recorder)
+			require.True(t, response.Success, response.Message)
+
+			var saved []model.Token
+			require.NoError(t, db.Where("name = ?", "auto-feedback").Find(&saved).Error)
+			require.Len(t, saved, 1)
+			assert.Equal(t, !tc.want, saved[0].AutoFeedbackDisabled)
+			var returned struct {
+				AutoFeedbackEnabled bool `json:"auto_feedback_enabled"`
+			}
+			require.NoError(t, common.Unmarshal(response.Data, &returned))
+			assert.Equal(t, tc.want, returned.AutoFeedbackEnabled)
+		})
+	}
+}
+
+// 管理员代拥有者改配置走的是另一条更新路径和另一份 Select，开关在那里同样要能落库、能保留。
+func TestAdminUpdateTokenConfigStoresAutoFeedbackEnabled(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "admin-feedback-token", "adminfeedback1234token")
+
+	update := func(body map[string]any) tokenAPIResponse {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/admin/1", body, 1)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(token.Id)}}
+		AdminUpdateTokenConfig(ctx)
+		return decodeAPIResponse(t, recorder)
+	}
+	stored := func() bool {
+		var row model.Token
+		require.NoError(t, db.First(&row, token.Id).Error)
+		return !row.AutoFeedbackDisabled
+	}
+
+	require.True(t, update(map[string]any{"auto_feedback_enabled": false}).Success)
+	assert.False(t, stored(), "管理员替拥有者关闭反馈")
+	require.True(t, update(map[string]any{"name": "renamed"}).Success)
+	assert.False(t, stored(), "不带该字段的请求必须保留原值")
+	require.True(t, update(map[string]any{"auto_feedback_enabled": true}).Success)
+	assert.True(t, stored(), "重新打开是零值，只有显式 Select 才写得了库")
+}
+
 // 场景、模型配置方式和描述是 MaaS 加的字段，new-api 自带控制台和老脚本不传：
 // 更新时没传必须保留原值，否则在旧控制台改一次，业务 key 就变成办公 key。
 // 没传 routing_mode 建的令牌存空值（锁定模型），业务 key 一律锁定模型。
@@ -1133,7 +1210,7 @@ func TestSmartRoutingKeyRejectsAPoolAutoCannotChooseFrom(t *testing.T) {
 }
 
 // 列表里的本月用量来自看板的小时汇总表 quota_data，只算本自然月、按令牌汇总；
-// 汇总表查不到时字段不返回，前端显示占位而不是 0。
+// 调用次数和消耗额度同源，汇总表查不到时字段不返回，前端显示占位而不是 0。
 func TestTokenListShowsThisMonthsUsage(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	busy := seedToken(t, db, 1, "busy-token", "busy1234busy5678")
@@ -1171,28 +1248,27 @@ func TestTokenListShowsThisMonthsUsage(t *testing.T) {
 		{TokenID: busy.Id, CreatedAt: monthStart - 3600, Count: 9, Quota: 900},               // 上个月
 	}).Error)
 
-	// 调用次数来自汇总表（没有对应的实时计数器）。
+	// 调用次数和消耗额度都来自汇总表：本月 300 + 50，上个月 900 不算。
 	items = listUsage()
 	assert.EqualValues(t, 5, items["busy-token"]["monthly_calls"])
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "本月费用与调用次数同源，取汇总表")
 	assert.EqualValues(t, 0, items["idle-token"]["monthly_calls"], "a key without calls this month shows 0, not a placeholder")
+	assert.EqualValues(t, 0, items["idle-token"]["monthly_quota"])
 
-	// 本月费用取令牌上的实时计数器，不取汇总表：这样列表显示的数就是月度上限闸门
-	// 拦截用的同一个数。汇总表那 350 不参与。
-	assert.EqualValues(t, 0, items["busy-token"]["monthly_quota"], "汇总表不再是本月费用的来源")
-
+	// 令牌上的实时计数器只服务月度上限，不再影响列表展示。
 	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).Updates(map[string]any{
 		"monthly_quota_used": 420,
 		"monthly_reset_at":   monthStart,
 	}).Error)
 	items = listUsage()
-	assert.EqualValues(t, 420, items["busy-token"]["monthly_quota"])
-	assert.EqualValues(t, 0, items["idle-token"]["monthly_quota"])
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "列表金额不取令牌月度计数器")
 
-	// 上个计费月的陈旧计数不能显示成本月费用。
-	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).
-		Update("monthly_reset_at", monthStart-1).Error)
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", busy.Id).Updates(map[string]any{
+		"monthly_quota_used": 0,
+		"monthly_reset_at":   monthStart - 1,
+	}).Error)
 	items = listUsage()
-	assert.EqualValues(t, 0, items["busy-token"]["monthly_quota"], "跨月后陈旧计数按 0 显示")
+	assert.EqualValues(t, 350, items["busy-token"]["monthly_quota"], "计数器未回填或跨月时不影响列表金额")
 }
 
 func TestGetTokenUsageFollowsTheUserQuotaSwitchAndIPWhitelist(t *testing.T) {

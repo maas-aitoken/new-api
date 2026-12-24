@@ -3,6 +3,7 @@ package service
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,12 @@ type autoRouteCacheEntry struct {
 	Previous string `json:"previous,omitempty"`
 	// Reusable 是策略的声明。没有声明的路由照样记下，供子 Agent 继承，但同一指令的后续请求仍会调用策略。
 	Reusable bool `json:"reusable,omitempty"`
+	// RouteRequestID 记录第 1 步真正调策略写 auto_route_logs 时的 request_id，供同轮终态反馈关联。
+	RouteRequestID string `json:"route_request_id,omitempty"`
+	// FeedbackRequested / FeedbackMeta / FeedbackEmitted 保证多步工具循环的反馈意图延迟到终态自然语言回复才一次性下发。
+	FeedbackRequested bool            `json:"feedback_requested,omitempty"`
+	FeedbackMeta      json.RawMessage `json:"feedback_meta,omitempty"`
+	FeedbackEmitted   bool            `json:"feedback_emitted,omitempty"`
 }
 
 var (
@@ -122,6 +129,14 @@ func (s *autoRouteSession) reuseRoute(c *gin.Context, candidates AutoCandidates)
 	res.Trace = trace
 	s.queuedDecisions = usable[1:]
 	s.routeReusable = entry.Reusable
+	if entry.RouteRequestID != "" {
+		s.routeRequestID = entry.RouteRequestID
+	}
+	if trace.Judgment == autorouter.JudgmentCache {
+		s.feedbackRequested = entry.FeedbackRequested
+		s.feedbackMeta = append(json.RawMessage(nil), entry.FeedbackMeta...)
+		s.feedbackEmitted = entry.FeedbackEmitted
+	}
 	c.Set(ginKeyAutoRouterResult, res)
 	common.SetContextKey(c, constant.ContextKeyAutoRouted, true)
 	if trace.Judgment == autorouter.JudgmentCache {
@@ -140,10 +155,14 @@ func (s *autoRouteSession) rememberRoute(c *gin.Context) {
 		return
 	}
 	entry := autoRouteCacheEntry{
-		Decisions: append([]autorouter.DecisionItem{s.routeDecision}, s.queuedDecisions...),
-		TaskType:  s.routeTaskType,
-		Previous:  instruction.Previous,
-		Reusable:  s.routeReusable,
+		Decisions:         append([]autorouter.DecisionItem{s.routeDecision}, s.queuedDecisions...),
+		TaskType:          s.routeTaskType,
+		Previous:          instruction.Previous,
+		Reusable:          s.routeReusable,
+		RouteRequestID:    s.routeRequestID,
+		FeedbackRequested: s.feedbackRequested,
+		FeedbackMeta:      s.feedbackMeta,
+		FeedbackEmitted:   s.feedbackEmitted,
 	}
 	tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
 	cache := getAutoRouteCache()

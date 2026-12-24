@@ -32,6 +32,8 @@ const (
 	// ContextKeyTokenAutoPreference holds the token's capability/price preference for the "auto" model.
 	// It has nothing to do with the Scheduler's routing preference above.
 	ContextKeyTokenAutoPreference ContextKey = "token_auto_preference"
+	// ContextKeyTokenAutoFeedbackDisabled 为 true 时禁止在这把 Key 的 auto 响应末尾插入反馈链接（默认 false = 允许）。
+	ContextKeyTokenAutoFeedbackDisabled ContextKey = "token_auto_feedback_disabled"
 	// ContextKeyAutoRouted is true once the "auto" model has been resolved to a concrete model
 	// for this request, so the usage log can tell it apart from one that asked for that model.
 	ContextKeyAutoRouted ContextKey = "auto_routed"
@@ -57,6 +59,10 @@ const (
 	// the quota already billed to the key this month.
 	ContextKeyTokenMonthlyQuotaLimit ContextKey = "token_monthly_quota_limit"
 	ContextKeyTokenGrantedGroups     ContextKey = "token_granted_groups"
+	// ContextKeyUserChannelRPMAffinityScope is "fallback" while the user channel
+	// rate limit sends a personal request to fallback channels; affinity then uses
+	// separate keys, so the self-built binding is kept.
+	ContextKeyUserChannelRPMAffinityScope ContextKey = "user_channel_rpm_affinity_scope"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"
@@ -100,6 +106,7 @@ const (
 
 	// 调度器的决策结果：candidates 是排好序的渠道，其余是审计用的版本号。
 	ContextKeySchedulerCandidates        ContextKey = "scheduler_candidates"
+	ContextKeySchedulerChannelSelection  ContextKey = "scheduler_channel_selection"
 	ContextKeySchedulerDecisionID        ContextKey = "scheduler_decision_id"
 	ContextKeySchedulerScoreVersion      ContextKey = "scheduler_score_version"
 	ContextKeySchedulerPreferenceVersion ContextKey = "scheduler_preference_version"

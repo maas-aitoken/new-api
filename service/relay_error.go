@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -149,6 +150,11 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	if err.GetErrorCode() == types.ErrorCodeClientCancelled || errors.Is(err, context.Canceled) {
 		return
 	}
+	// 用户渠道限流在发送前拦下的请求没有到达上游：不计渠道失败，也不当作恢复信号。
+	if IsUserChannelRPMError(err) {
+		RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
+		return
+	}
 	upstreamURLs := common.UpstreamAddresses(c)
 	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))))
 	modelName := c.GetString("original_model")
@@ -172,6 +178,18 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	}
 	if modelName != "" && !modelCircuitMatched {
 		ResetChannelModelFailureConsecutive(channelError.ChannelId, modelName)
+	}
+	// Health checks pass no relay info and are not part of the channel's request failure rate.
+	if relayInfo != nil && channelError.AutoBan && common.AutomaticDisableFailureRateEnabled && IsChannelFailureForHealth(err) {
+		total, failures, reached := RecordChannelFailureRateResult(channelError.ChannelId, true)
+		if reached {
+			ClearChannelFailureRateCounters(channelError.ChannelId)
+			reason := fmt.Sprintf("channel failure rate %d%% (%d/%d attempts within %d minutes) reached the %d%% gate",
+				failures*100/total, failures, total, common.AutomaticDisableFailureRateWindowMinutes, channelFailureRateThreshold())
+			gopool.Go(func() {
+				DisableChannel(channelError, reason)
+			})
+		}
 	}
 
 	RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)

@@ -2,23 +2,15 @@ package perfmetrics
 
 import (
 	"cmp"
-	"context"
-	"fmt"
 	"math"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
-
-	"github.com/bytedance/gopkg/util/gopool"
 )
-
-var hotBuckets sync.Map
 
 // seriesSchema is a stable client cache/schema marker. Do not change it when
 // hiding fields or making response-only privacy hardening changes.
@@ -28,45 +20,10 @@ const seriesSchema = "dbcd0a3c01b55203"
 const MaxRecentModels = 50
 const recentSuccessSampleLimit = 24
 const recentSuccessHistoryHours = 7 * 24
+const recentSuccessBucketSeconds = 3600
 
 func Init() {
-	go flushLoop()
-}
-
-// RecordRelayResult samples one finished relay exactly once, at the request
-// boundary, regardless of how many channel attempts it took.
-func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
-	if info == nil {
-		return
-	}
-	outcome := ClassifyRelayOutcome(ctx, info, apiErr)
-	if outcome == OutcomeIgnored {
-		return
-	}
-	now := time.Now()
-	hasTtft := info.IsStream && info.HasSendResponse()
-	ttftMs := int64(0)
-	if hasTtft {
-		ttftMs = info.FirstResponseTime.Sub(info.StartTime).Milliseconds()
-	}
-	latencyMs := now.Sub(info.StartTime).Milliseconds()
-	generationMs := latencyMs
-	if hasTtft {
-		generationMs = now.Sub(info.FirstResponseTime).Milliseconds()
-	}
-	if generationMs <= 0 {
-		generationMs = latencyMs
-	}
-	Record(Sample{
-		Model:        info.OriginModelName,
-		Group:        info.UsingGroup,
-		LatencyMs:    latencyMs,
-		TtftMs:       ttftMs,
-		HasTtft:      hasTtft,
-		Success:      outcome == OutcomeSuccess,
-		OutputTokens: info.PerformanceOutputTokens,
-		GenerationMs: generationMs,
-	})
+	go cleanupLoop()
 }
 
 // RecordTaskResult samples one async task exactly once, at its terminal
@@ -133,17 +90,43 @@ func Record(sample Sample) {
 	if sample.LatencyMs < 0 {
 		sample.LatencyMs = 0
 	}
-
-	key := bucketKey{
-		model:    sample.Model,
-		group:    sample.Group,
-		bucketTs: bucketStart(time.Now().Unix()),
+	metric := &model.PerfMetric{
+		ModelName:    sample.Model,
+		Group:        sample.Group,
+		BucketTs:     bucketStart(time.Now().Unix()),
+		Source:       model.PerfMetricSourceTask,
+		RequestCount: 1,
 	}
-	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
-	actual.(*atomicBucket).add(sample)
-	gopool.Go(func() {
-		recordRedis(key, sample)
-	})
+	if sample.Success {
+		metric.SuccessCount = 1
+	}
+	if sample.LatencyMs > 0 {
+		metric.TotalLatencyMs = sample.LatencyMs
+	}
+	if sample.HasTtft && sample.TtftMs >= 0 {
+		metric.TtftSumMs = sample.TtftMs
+		metric.TtftCount = 1
+	}
+	if sample.OutputTokens > 0 && sample.GenerationMs > 0 {
+		metric.OutputTokens = sample.OutputTokens
+		metric.GenerationMs = sample.GenerationMs
+	}
+	if err := model.UpsertPerfMetric(metric); err != nil {
+		common.SysError(common.LogText("failed to record perf metric model=%s group=%s: %s", sample.Model, sample.Group, err.Error()))
+	}
+}
+
+// relayAttemptCounters converts one aggregated relay_attempts bucket.
+func relayAttemptCounters(row model.RelayAttemptPerfBucket) counters {
+	return counters{
+		requestCount:   row.RequestCount,
+		successCount:   row.SuccessCount,
+		totalLatencyMs: row.TotalLatencyMs,
+		ttftSumMs:      row.TtftSumMs,
+		ttftCount:      row.TtftCount,
+		outputTokens:   row.OutputTokens,
+		generationMs:   row.GenerationMs,
+	}
 }
 
 // queryWindow covers the current partial hour plus the preceding complete
@@ -160,6 +143,7 @@ func queryWindow(now time.Time, hours int) (int64, int64) {
 func Query(params QueryParams) (QueryResult, error) {
 	startTs, endTs := queryWindow(time.Now(), params.Hours)
 	allowedGroups := allowedGroupSet(params.AllowedGroups)
+	bucketSeconds := perf_metrics_setting.GetBucketSeconds()
 
 	merged := map[bucketKey]counters{}
 	rows, err := model.GetPerfMetrics(params.Model, params.Group, startTs, endTs)
@@ -187,22 +171,27 @@ func Query(params QueryParams) (QueryResult, error) {
 		})
 	}
 
-	hotBuckets.Range(func(key, value any) bool {
-		k := key.(bucketKey)
-		if k.model != params.Model || k.bucketTs < startTs || k.bucketTs > endTs {
-			return true
+	if params.Model != "" {
+		attemptRows, err := model.QueryRelayAttemptPerfBuckets(startTs, endTs, bucketSeconds, params.AllowedGroups, []string{params.Model})
+		if err != nil {
+			return QueryResult{}, err
 		}
-		if params.Group != "" && k.group != params.Group {
-			return true
-		}
-		if allowedGroups != nil {
-			if _, ok := allowedGroups[k.group]; !ok {
-				return true
+		for _, row := range attemptRows {
+			if params.Group != "" && row.Group != params.Group {
+				continue
 			}
+			if allowedGroups != nil {
+				if _, ok := allowedGroups[row.Group]; !ok {
+					continue
+				}
+			}
+			mergeCounters(merged, bucketKey{
+				model:    row.ModelName,
+				group:    row.Group,
+				bucketTs: row.BucketTs,
+			}, relayAttemptCounters(row))
 		}
-		mergeCounters(merged, k, value.(*atomicBucket).snapshot())
-		return true
-	})
+	}
 
 	result := buildQueryResult(params.Model, merged)
 	result.WindowStart, result.WindowEnd = startTs, endTs
@@ -216,8 +205,8 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 	now := time.Now()
 	startTs, endTs := queryWindow(now, hours)
 	recentStartTs, _ := queryWindow(now, recentSuccessHistoryHours)
-	allowedGroups := allowedGroupSet(groups)
 	queryStartTs := startTs
+	bucketSeconds := perf_metrics_setting.GetBucketSeconds()
 
 	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
 	for _, name := range recentModels {
@@ -241,46 +230,70 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 		}
 	}
 
-	rows, err := model.GetPerfMetricsSummaryBucketsAll(queryStartTs, endTs, groups)
+	requestedModels := make([]string, 0, len(recentBuckets))
+	for name := range recentBuckets {
+		requestedModels = append(requestedModels, name)
+	}
+	if len(requestedModels) > 0 {
+		recentAttempts, err := model.QueryRelayAttemptPerfBuckets(recentStartTs, endTs, recentSuccessBucketSeconds, groups, requestedModels)
+		if err != nil {
+			return SummaryAllResult{}, err
+		}
+		byModel := map[string]map[int64]counters{}
+		for _, row := range recentAttempts {
+			if byModel[row.ModelName] == nil {
+				byModel[row.ModelName] = map[int64]counters{}
+			}
+			current := byModel[row.ModelName][row.BucketTs]
+			value := relayAttemptCounters(row)
+			current.requestCount += value.requestCount
+			current.successCount += value.successCount
+			byModel[row.ModelName][row.BucketTs] = current
+		}
+		for name, buckets := range byModel {
+			timestamps := make([]int64, 0, len(buckets))
+			for ts, value := range buckets {
+				if value.requestCount > 0 {
+					timestamps = append(timestamps, ts)
+				}
+			}
+			sort.Slice(timestamps, func(i, j int) bool { return timestamps[i] < timestamps[j] })
+			if len(timestamps) > recentSuccessSampleLimit {
+				timestamps = timestamps[len(timestamps)-recentSuccessSampleLimit:]
+			}
+			for _, ts := range timestamps {
+				mergeModelBucket(recentBuckets, name, ts, buckets[ts])
+				queryStartTs = min(queryStartTs, ts)
+			}
+		}
+	}
+
+	rows, err := model.GetPerfMetricsSummaryBucketsAll(startTs, endTs, groups)
 	if err != nil {
 		return SummaryAllResult{}, err
 	}
 
 	modelBuckets := map[string]map[int64]counters{}
-	for _, row := range rows {
-		value := counters{
-			requestCount:   row.RequestCount,
-			successCount:   row.SuccessCount,
-			totalLatencyMs: row.TotalLatencyMs,
-			outputTokens:   row.OutputTokens,
-			generationMs:   row.GenerationMs,
-		}
-		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, value)
-	}
+	mergeTaskSummaryBuckets(modelBuckets, rows)
 
-	hotBuckets.Range(func(key, value any) bool {
-		k := key.(bucketKey)
-		if k.bucketTs > endTs {
-			return true
+	attemptRows, err := model.QueryRelayAttemptPerfBuckets(startTs, endTs, bucketSeconds, groups, nil)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+	mergeRelayAttemptBuckets(modelBuckets, attemptRows)
+
+	if len(requestedModels) > 0 && queryStartTs < startTs {
+		earlyRows, err := model.GetPerfMetricsSummaryBucketsForModels(queryStartTs, startTs-1, groups, requestedModels)
+		if err != nil {
+			return SummaryAllResult{}, err
 		}
-		if allowedGroups != nil {
-			if _, ok := allowedGroups[k.group]; !ok {
-				return true
-			}
+		mergeTaskSummaryBuckets(modelBuckets, earlyRows)
+		earlyAttempts, err := model.QueryRelayAttemptPerfBuckets(queryStartTs, startTs-1, bucketSeconds, groups, requestedModels)
+		if err != nil {
+			return SummaryAllResult{}, err
 		}
-		snap := value.(*atomicBucket).snapshot()
-		if snap.requestCount == 0 {
-			return true
-		}
-		if _, requested := recentBuckets[k.model]; requested && k.bucketTs >= recentStartTs {
-			mergeModelBucket(recentBuckets, k.model, k.bucketTs, snap)
-		}
-		if k.bucketTs < queryStartTs {
-			return true
-		}
-		mergeModelBucket(modelBuckets, k.model, k.bucketTs, snap)
-		return true
-	})
+		mergeRelayAttemptBuckets(modelBuckets, earlyAttempts)
+	}
 
 	recentSeries := make(map[string][]SuccessRatePoint, len(recentBuckets))
 	for name, buckets := range recentBuckets {
@@ -356,6 +369,24 @@ func mergeModelTotals(totals map[string]counters, modelName string, value counte
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
 	totals[modelName] = current
+}
+
+func mergeTaskSummaryBuckets(modelBuckets map[string]map[int64]counters, rows []model.PerfMetricSummaryBucket) {
+	for _, row := range rows {
+		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, counters{
+			requestCount:   row.RequestCount,
+			successCount:   row.SuccessCount,
+			totalLatencyMs: row.TotalLatencyMs,
+			outputTokens:   row.OutputTokens,
+			generationMs:   row.GenerationMs,
+		})
+	}
+}
+
+func mergeRelayAttemptBuckets(modelBuckets map[string]map[int64]counters, rows []model.RelayAttemptPerfBucket) {
+	for _, row := range rows {
+		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, relayAttemptCounters(row))
+	}
 }
 
 func mergeModelBucket(modelBuckets map[string]map[int64]counters, modelName string, bucketTs int64, value counters) {
@@ -565,54 +596,4 @@ func avgTps(value counters) float64 {
 		return 0
 	}
 	return float64(value.outputTokens) / (float64(value.generationMs) / 1000)
-}
-
-func recordRedis(key bucketKey, sample Sample) {
-	if !common.RedisEnabled || common.RDB == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	redisKey := redisBucketKey(key)
-	pipe := common.RDB.TxPipeline()
-	pipe.HIncrBy(ctx, redisKey, "req", 1)
-	if sample.Success {
-		pipe.HIncrBy(ctx, redisKey, "ok", 1)
-	}
-	if sample.LatencyMs > 0 {
-		pipe.HIncrBy(ctx, redisKey, "lat", sample.LatencyMs)
-	}
-	if sample.HasTtft && sample.TtftMs >= 0 {
-		pipe.HIncrBy(ctx, redisKey, "ttft", sample.TtftMs)
-		pipe.HIncrBy(ctx, redisKey, "ttft_n", 1)
-	}
-	if sample.OutputTokens > 0 && sample.GenerationMs > 0 {
-		pipe.HIncrBy(ctx, redisKey, "out", sample.OutputTokens)
-		pipe.HIncrBy(ctx, redisKey, "gen_ms", sample.GenerationMs)
-	}
-	pipe.Expire(ctx, redisKey, time.Hour)
-	_, _ = pipe.Exec(ctx)
-}
-
-func mergeRedisActiveBuckets(merged map[bucketKey]counters, params QueryParams, startTs int64, endTs int64) {
-	if !common.RedisEnabled || common.RDB == nil || params.Model == "" || params.Group == "" {
-		return
-	}
-	active := bucketStart(time.Now().Unix())
-	if active < startTs || active > endTs {
-		return
-	}
-	key := bucketKey{model: params.Model, group: params.Group, bucketTs: active}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	values, err := common.RDB.HGetAll(ctx, redisBucketKey(key)).Result()
-	if err != nil || len(values) == 0 {
-		return
-	}
-	mergeCounters(merged, key, redisCounters(values))
-}
-
-func redisBucketKey(key bucketKey) string {
-	return fmt.Sprintf("perf:%s:%s:%d", key.model, key.group, key.bucketTs)
 }

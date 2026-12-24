@@ -7,6 +7,8 @@ package attemptlog
 import (
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -52,6 +54,7 @@ func FeaturesFrom(
 		ModelName:      modelName,
 		InputTokensEst: estimatePromptTokens,
 		IsStream:       isStream,
+		AutoRouted:     c != nil && common.GetContextKeyBool(c, constant.ContextKeyAutoRouted),
 	}
 
 	if meta != nil {

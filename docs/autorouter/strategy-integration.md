@@ -28,6 +28,7 @@
   3. **0ms 换模重试**：算法首轮返回有序 Top-K `decisions[]` 后，若首选模型上游返回 429 / 5xx / 非本地 400 拒答，网关默认直接在内存顺延第 2、3 个候选，无需再次发起请求（也可按策略开启重试重算）。
   4. **高可用兜底**：算法服务超时、HTTP 非 200、主动弃权（`abstain`）或返回越权模型时，网关先切至配置的回退策略，再不行由网关内置兜底策略 `builtin` 接手（规则见 5.4），不会因实验策略抖动中断线上流量。
   5. **同轮复用**：策略在响应里声明 `reusable: true` 后，同一条人类指令的后续请求（Agent 循环里的工具轮）由网关直接沿用这次的路由；子 Agent 与上下文压缩沿用会话最近的路由。这些请求都不再调用策略，见第 6 节。
+  6. **效果反馈**：策略可以在响应里请求网关在这条指令的最终回答末尾附上反馈链接，用户的 👍 / 👎 会推送给策略并写进下一轮的会话账本。是否插入由策略提出、网关把关，见第 7 节。
 
 ---
 
@@ -44,12 +45,15 @@
 | `candidate_models` | 空（不限） | 策略关注的候选基础模型池。留空时网关将该请求分组下所有可用模型筛过后推给策略；填写后仅在该子集内筛选 |
 | `need_scheduler_preview` | `false` | 开启后网关在调策略前先向调度器发起只读预览（前 64 个候选），提前剔除调度器无容量的模型并填准 `preselected_channel_id` |
 | `reroute_on_retry` | `false` | `false` 时上游报错按首轮 `decisions[]` 内存 0ms 顺延；`true` 时每次换模重试都重新请求策略，已失败的模型不在 `candidates` 里 |
+| `feedback_endpoint` | 空（自动推导） | 接收用户评价的地址（`POST`，见第 7 节）。留空时从 `endpoint` 推导：路径为空、`/` 或以 `/v1/route` 结尾时替换为 `/v1/feedback`；`endpoint` 是其他自定义路径时不推导，也不推送 |
+
+效果反馈另有两个全局配置：「反馈链接根地址」`autorouter_setting.feedback_base_url`（留空时回退系统的 `ServerAddress`，两者都为空时不插入反馈链接）和「反馈冷却秒数」`autorouter_setting.feedback_cooldown_seconds`（同一会话两次插入的最小间隔，默认 `60`，`0` 表示不限）。每把 API Key 还有「允许路由效果反馈」开关（默认开启），关闭后这把 Key 的回复一律不插入。
 
 ---
 
 ## 3. 接口一：拉取慢变目录 `GET /api/autorouter/catalog`
 
-模型单价、分组倍率、渠道费用倍率、上下文窗口上限、近 1 小时性能统计与 15 分钟成败计数**不会塞入每次请求体**，由算法服务后台定时拉取并缓存在本地内存（建议间隔 **10 ~ 30 秒**）。
+模型单价、分组倍率、渠道费用倍率、上下文窗口上限、近 1 小时性能统计与 10 / 30 分钟模型成功率、平均 TTFT**不会塞入每次请求体**，由算法服务后台定时拉取并缓存在本地内存（建议间隔 **10 ~ 30 秒**）。
 
 ### 3.1 请求方式与鉴权
 
@@ -60,7 +64,7 @@
   ```
   > `<CATALOG_API_KEY>` 由平台管理员在「基础与策略 → Catalog 只读令牌」生成并提供，仅具备该只读脱敏目录的访问权限，绝不包含任何上游密钥或源站地址。
 - **Response Header**：
-  - `ETag: "<version>"`：`version` 为静态结构（分组倍率、模型价格、渠道拓扑与倍率、能力声明）的 SHA-256 摘要，**不包含**每秒波动的 `metrics_15m` 与实时容量分。若算法依赖实时容量与 15 分钟成功率，请每次轮询直接刷新内存快照，不要仅靠 `version` 跳过更新。
+  - `ETag: "<version>"`：`version` 为静态结构（分组倍率、模型价格、渠道拓扑与倍率、能力声明）的 SHA-256 摘要，**不包含**实时变化的 `metrics_10m`、`metrics_30m` 与容量分。若算法依赖实时容量与成功率，请每次轮询直接刷新内存快照，不要仅靠 `version` 跳过更新。
 
 ### 3.2 响应结构与示例
 
@@ -120,9 +124,17 @@
         "avg_tps": 74.2,
         "success_rate": 0.994
       },
-      "metrics_15m": {
-        "successes": 412,
-        "failures": 3
+      "metrics_10m": {
+        "success_rate": 99.28,
+        "samples": 138,
+        "avg_ttft_ms": 640,
+        "ttft_samples": 120
+      },
+      "metrics_30m": {
+        "success_rate": 99.04,
+        "samples": 415,
+        "avg_ttft_ms": 610,
+        "ttft_samples": 371
       }
     },
     "deepseek-v3": {
@@ -144,14 +156,24 @@
           "capacity_score": 1.0
         }
       ],
-      "metrics_15m": {
-        "successes": 180,
-        "failures": 0
+      "metrics_10m": {
+        "success_rate": 100,
+        "samples": 60
+      },
+      "metrics_30m": {
+        "success_rate": 100,
+        "samples": 180
       }
     }
   }
 }
 ```
+
+`metrics_10m` / `metrics_30m` 与数据看板「模型可用性」表的 10 分钟、30 分钟窗口同源（按 `relay_attempts` 统计，窗口截止到当前整分钟，网关缓存 30 秒）：
+
+- `success_rate`：成功尝试占模型侧尝试的百分比（0–100）。模型侧尝试 = 成功 + 流式中断 + 模型侧失败，调用方问题不计入（判定规则与模型可用性表相同）；`samples` 是模型侧尝试数。
+- `avg_ttft_ms`：记到首 token 延迟的尝试的平均值，`ttft_samples` 是这类尝试数；窗口内没有 TTFT 记录时两个字段都省略。
+- 窗口内没有模型侧尝试的模型不返回对应字段。样本量由策略自行判断是否足够。
 
 ### 3.3 价格、渠道倍率与真实平台成本换算公式
 
@@ -194,7 +216,8 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
   "caller": {
     "token_id": 308,
     "effective_group_ratio": 1.0,
-    "auto_preference": "balanced"
+    "auto_preference": "balanced",
+    "feedback_eligible": true
   },
   "instruction": {
     "text": "定位 service/auto_middleware.go 在客户端断连时返回 503 而非 499 的原因并修复",
@@ -217,7 +240,9 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
       "effort": "high",
       "effort_mode": "set",
       "task_type": "code.build",
-      "classified": true
+      "classified": true,
+      "user_rating": -1,
+      "user_feedback_tags": ["slow"]
     },
     "strategy_memo": {
       "classified_intent": "code.build",
@@ -256,6 +281,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
   - `"capability"`：能力优先（重模型质量，弱化价格敏感度）
   - `"balanced"`：均衡（默认；推荐按任务难度动态权衡质量与价格）
   - `"cost"`：成本优先（在能完成任务的前提下优先低价模型）
+- `feedback_eligible`：本次请求是否具备插入反馈链接的前提条件（Key 允许、配置了链接根地址、不是压缩请求 / 父 Agent 任务 / 结构化输出、不在冷却期内）。为 `false` 时网关一定不会插入，策略不必为这类请求消耗抽样名额；为 `true` 也只是前提，最终是否插入还取决于这一轮的回复形态，见 7.2。
 
 #### （3）`instruction`：脱敏人类指令与会话串联
 - `text`：剥离客户端注入系统包裹（如 `<system-reminder>`、IDE 环境提示块等）后的**最新一条人类指令纯文本**。工具结果回传轮中，`text` 仍是本轮用户最初下达的那条人类指令。
@@ -268,7 +294,7 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 
 #### （5）`session_context`：策略隔离的会话账本
 - 按 `(strategy_id, token_id, session_id)` 严格隔离（Redis / 内存，TTL 2 小时），A/B 不同策略的记忆互不污染；首轮无历史时省略该字段。
-- `last_turn`：本会话上一轮实际落地的路由：`model`（基础模型名）、`effort`（实际写入的推理档位，保留客户端参数时为空）、`effort_mode`（上一轮的推理处置方式）、`task_type`、`classified`（上一轮是否拿到了任务分类）。选路后网关立即写入，换模重试成功后改写为实际回答的模型。
+- `last_turn`：本会话上一轮实际落地的路由：`model`（基础模型名）、`effort`（实际写入的推理档位，保留客户端参数时为空）、`effort_mode`（上一轮的推理处置方式）、`task_type`、`classified`（上一轮是否拿到了任务分类）。选路后网关立即写入，换模重试成功后改写为实际回答的模型。用户对上一轮回复给出评价后，还会带上 `user_rating`（`1` 满意、`-1` 不佳）与 `user_feedback_tags`（用户点选的原因标签），它们只在评价之后的第一次选路请求里出现。
 - `strategy_memo`：上一轮算法在 `RouteResponse.session_memo` 中交由网关代存的任意 JSON 原样回传（上限 **2048 字节**）。
 
 #### （6）`candidates`：本次过门控的可行候选集合（核心输入）
@@ -311,6 +337,10 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
     "classifier_latency_ms": 18,
     "cache_bonus_applied": 0.06,
     "algo_version": "2.4.0"
+  },
+  "feedback": {
+    "request": true,
+    "meta": {"arm": "trial_b"}
   }
 }
 ```
@@ -344,8 +374,9 @@ Catalog 中的 `pricing` 是不含分组倍率与渠道折扣的**目录基准�
 2. **`task_type`（可选字符串）**：写入选路日志 `task_type` 列及下一轮 `session_context.last_turn.task_type`（仅作观测与会话回传，不影响下游渠道调度）。
 3. **`reusable`（可选布尔，默认 `false`）**：声明这组 `decisions` 可在同一条人类指令的后续请求里复用。只应对拿到了任务判断的决策置 `true`；分类器失败时给出的兜底路由应保持 `false`，下一轮网关会再来调用，分类器恢复后即可重新分类。复用规则见第 6 节。
 4. **`session_memo`（可选任意 JSON）**：最大 **2048 字节**。超出 2048 字节时网关会静默丢弃 `session_memo`（本次模型决策仍正常生效）。
-5. **`trace`（可选任意 JSON）**：算法自定义诊断留痕，网关原样存入 `auto_route_logs.detail.strategy_trace`（仅管理员可见，普通用户 `/self` 接口服务端已自动脱敏剥离；整行 `detail` 超过 32KB 时优先裁剪该字段）。`schema` 为 `autorouterd.trace/v1` 的记录里 `trace.continuation.continued` 为 `true`、网关也落在 `trace.continuation.previous` 这个模型上时，选路日志的判断记为 `session`（沿用会话路由），否则记为 `remote`。
-6. **触发网关自动 Fallback 的全部情形**：
+5. **`trace`（可选任意 JSON）**：算法自定义诊断留痕，网关原样存入 `auto_route_logs.detail.strategy_trace`（仅管理员可见，普通用户 `/self` 接口服务端已自动脱敏剥离；整行 `detail` 超过 32KB 时优先裁剪该字段）。`schema` 为 `autorouterd.trace/v1` 的记录里 `trace.continuation.continued` 为 `true`、网关也落在 `trace.continuation.previous` 这个模型上，或 `trace.ladder` 里有 `outcome` 为 `inherited` 的一步且网关落在这一步的 `model` 上时，选路日志的判断记为 `session`（沿用会话路由），否则记为 `remote`。
+6. **`feedback`（可选对象）**：请求网关在这条人类指令的最终回答末尾插入反馈链接。`request` 为 `true` 时生效；`meta` 是随评价原样回流给策略的自定义 JSON（最大 **2048 字节**，超出时丢弃）。它不参与决策校验，网关是否真的插入由回复形态等条件决定，完整规则见第 7 节。
+7. **触发网关自动 Fallback 的全部情形**：
    - 连接失败或超过 `timeout_ms` → `fallback_reason = "strategy_timeout"` / `"strategy_error"`
    - HTTP 状态码非 `200` 或响应非合法 JSON → `fallback_reason = "strategy_error"`
    - `abstain == true` → `fallback_reason = "abstained"`
@@ -400,9 +431,105 @@ Agent 客户端的一条人类指令通常会带出一串工具轮请求，它�
 
 ---
 
-## 7. 灰度上线演进与实验评估对齐
+## 7. 用户效果反馈（可选）
 
-### 7.1 推荐上线四步走
+网关可以在回复末尾附上一行极简的反馈链接，让最终用户对这一次的自动选路给出 👍 / 👎。它把没有界面的 API 流量变成可用的效果信号：评价会推送给策略，并写进下一轮请求的 `session_context.last_turn`。是否插入由**策略提出、网关把关**。
+
+### 7.1 策略如何提出
+
+在 `RouteResponse` 里带上 `feedback`：
+
+```json
+{
+  "decisions": ["..."],
+  "feedback": {
+    "request": true,
+    "meta": {"arm": "trial_b"}
+  }
+}
+```
+
+- `request`：请求网关在这条人类指令的**最终回答**末尾插入反馈链接。建议只对需要评估的请求采样（例如探索性的降级尝试、A/B 实验组），每次都插入会让用户很快忽略它。
+- `meta`（可选，最大 2048 字节）：随评价原样回流给策略的自定义 JSON，用来带上策略内部的实验分组、臂位等诊断信息。
+- 请求里的 `caller.feedback_eligible` 告诉策略本次请求是否具备插入前提（见 7.2）。为 `false` 时网关一定不会插入，策略不必为它消耗抽样名额。
+- **同轮复用不影响反馈**：策略只在一条人类指令的第一次请求被调用，`feedback` 的意图由网关随同轮路由一起保存，直到这条指令出现最终回答才插入，并且每条人类指令最多插入一次。Agent 任务先调用工具、最后才给出文字答案时，链接出现在最后那次回答上。
+- Shadow 旁路策略与内置兜底策略 `builtin` 的 `feedback` 不生效。
+
+### 7.2 网关的插入条件
+
+以下条件全部满足才会插入，任一不满足则回复保持原样：
+
+1. 这把 API Key 允许反馈（Key 上的「允许路由效果反馈」开关，默认开启）。
+2. 网关配置了反馈链接的根地址（`feedback_base_url`，留空时回退系统 `ServerAddress`）。
+3. 请求不是上下文压缩（`is_compaction`），不是父 Agent 下发的任务，也没有要求结构化输出（Chat Completions 的 `response_format`、Responses 的 `text.format` 为 JSON，或 Claude Messages 带了 `output_config.format`）。
+4. 这一轮是**自然结束的最终回答**：上游以 `stop` / `end_turn` 结束、不带任何工具调用，并且有非空文本。文本整体是合法 JSON 时也不插入，以免破坏按程序方式解析回复的调用方。
+5. 回复正文里没有出现过反馈链接（上游自己复述了链接时不重复插入）。
+6. 距离同一会话上一次插入已超过冷却时间（`feedback_cooldown_seconds`，默认 60 秒，`0` 表示不限）。
+
+反馈链接只追加在回复末尾，网关不缓冲正文，首字延迟不变；追加的文字不计入输出 token 计费。OpenAI Chat Completions、OpenAI Responses、Claude Messages 三种协议的流式与非流式回复都支持。
+
+### 7.3 反馈链接与落地页
+
+网关追加的内容固定为下面这一行 Markdown（`<host>` 是上面配置的根地址，`<code>` 是 12 位短码）：
+
+```markdown
+---
+*路由反馈：[👍 满意](https://<host>/api/f?c=<code>&v=1) · [👎 不佳](https://<host>/api/f?c=<code>&v=-1)*
+```
+
+- 打开 `GET /api/f?c=<code>&v=1` 或 `v=-1` 得到一个极简的确认页，由页面在真实浏览器里向 `POST /api/f` 提交评价。`GET` 本身不记录任何内容，所以聊天客户端与安全网关对链接的预抓取不会产生误评价。
+- 短码 7 天内有效。用户可以在确认页上补充原因标签和备注，也可以改选；改选与补充都作为新记录追加。
+- 一次尝试被「上游拒答重试」丢弃时，它签发的短码随之作废，重试成功的回答会带上一个新的链接。
+
+### 7.4 下一轮请求自动剥离
+
+客户端会把带反馈链接的回答原样放进下一轮请求的历史消息里。网关只对 `auto` 请求做处理：在能力门控和选路之前，把历史 `assistant` 消息末尾的反馈链接剥掉，让上游看到的文本与它自己生成的一致，既不占用上下文，也避免模型学着输出假的反馈链接。剥离只匹配网关自己追加的完整格式，不会改动其他内容；非 `auto` 请求不受影响。
+
+### 7.5 评价回流
+
+用户确认评价后，网关做三件事：
+
+1. **推送给策略**：`POST <feedback_endpoint>`，请求头带 `Authorization: Bearer <调用密钥>`（与 `/v1/route` 相同）和 `X-Request-Id`，请求体如下。网关不重试，策略服务应把它当作至多送达一次的信号，并按 `route_request_id` 与 `submitted_at` 做幂等处理。
+
+   ```json
+   {
+     "version": "v2.2",
+     "route_request_id": "202612191510301234567890abcdef",
+     "answer_request_id": "202612191510451234567890fedcba",
+     "strategy_id": "team-b-router-v1",
+     "experiment_id": "exp_2026_12_ab",
+     "variant": "treatment_b",
+     "token_id": 308,
+     "session_id": "sess_91a8c2f0",
+     "model": "claude-sonnet-4-5",
+     "effort": "high",
+     "task_type": "code.build",
+     "preference": "balanced",
+     "rating": -1,
+     "tags": ["slow"],
+     "comment": "等了很久",
+     "meta": {"arm": "trial_b"},
+     "submitted_at": 1766123456
+   }
+   ```
+
+   - `route_request_id` 是这条人类指令第一次选路时的 `request_id`（与 `auto_route_logs` 同源）；`answer_request_id` 是实际给出最终回答的那次请求的 `request_id`（与 `logs`、`relay_attempts` 同源）。单轮对话两者相同。
+   - `rating` 为 `1`（满意）或 `-1`（不佳）；`tags` 与 `comment` 是用户在确认页上补充的内容，可能为空。
+   - `experiment_id`、`variant` 取自这次请求命中的 A/B 分桶，没有实验时省略。
+2. **写进会话账本**：下一次真正调用策略时，`session_context.last_turn` 带上 `user_rating` 与 `user_feedback_tags`。它描述的是上一轮，只在评价之后的第一次选路请求里出现。
+3. **点踩后重新选路**：`rating = -1` 时，网关让这条人类指令的同轮路由缓存失效，用户重新生成或追问时不再沿用被点踩的路由，而是重新调用策略，这一次请求里就能看到 `user_rating: -1`。网关不会直接把该模型列入会话失败名单，是否换模型由策略决定；`rating = 1` 不影响同轮复用。
+
+### 7.6 评价的存储与查询
+
+每条评价写入日志库的 `auto_route_feedbacks` 表，与 `auto_route_logs` 一样是追加写的遥测数据，保留期跟随 `route_log_retention_days`。列包括 `route_request_id`、`answer_request_id`、`short_code`、`user_id`、`token_id`、`using_group`、`strategy_id`、`experiment_id`、`variant`、`model`、`effort`、`task_type`、`preference`、`rating`、`tags`（JSON 数组）、`comment`、`meta`（策略的 `feedback.meta` 原样）与 `created_at`。常用维度已经冗余进来，统计好评率不需要关联其他表；同一个 `route_request_id` 取 `created_at` 最新的一行，就是用户最终的评价。
+
+管理后台的选路日志列表与详情接口（`/api/auto-route-logs/`、`/api/auto-route-logs/:request_id` 及对应的 `/self` 接口）会在该次选路上附带 `feedback`（`rating`、`tags`、`comment`、`submitted_at`）。`meta` 只对管理员返回，`/self` 接口不返回。
+
+---
+
+## 8. 灰度上线演进与实验评估对齐
+
+### 8.1 推荐上线四步走
 
 在管理后台 **「系统设置 → 智能路由 → 灰度与实验」** 无需重启即可热切换：
 
@@ -416,7 +543,7 @@ Agent 客户端的一条人类指令通常会带出一串工具轮请求，它�
 4. **阶段四：全量切换主策略**
    - 指标验收通过后将新策略设为默认 `Active 主策略`，原主策略退居 `Fallback 兜底策略`。
 
-### 7.2 实验日志关联口径
+### 8.2 实验日志关联口径
 
 通过全局唯一的 **`request_id`** 关联三张核心日志表：
 
@@ -426,17 +553,19 @@ Agent 客户端的一条人类指令通常会带出一串工具轮请求，它�
   - `detail` JSON 包含 `result`、`decisions`（Top-K 候选）、`attempts`（上游报错换模轨迹）、`shadows`（多策略旁路对比数组）与 `strategy_trace`。
 - **`logs`（消费结算日志）**：关联同一 `request_id` 获取最终计费金额、输入/输出/缓存命中 token 数与端到端总耗时。
 - **`relay_attempts`（上游尝试明细表）**：关联同一 `request_id` 获取每次上游调用的 HTTP 状态码、渠道 ID、TTFT、TPS、拒答标记与实际扣费。
+- **`auto_route_feedbacks`（用户效果反馈）**：按 `route_request_id` 关联到选路那次的 `auto_route_logs`，按 `answer_request_id` 关联到最终回答的 `logs` 与 `relay_attempts`，见 7.6。
 
 ---
 
-## 8. 最小可运行参考实现（Python FastAPI）
+## 9. 最小可运行参考实现（Python FastAPI）
 
-以下示例展示一个符合 V2.2 契约的最小无状态算法服务骨架（含后台定时拉取 Catalog、常量时间 Bearer 鉴权、平台真实成本估算与 Top-K 返回）：
+以下示例展示一个符合 V2.2 契约的最小无状态算法服务骨架（含后台定时拉取 Catalog、常量时间 Bearer 鉴权、平台真实成本估算、Top-K 返回与评价接收）：
 
 ```python
 import asyncio
 import hmac
 import os
+import random
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -554,6 +683,9 @@ async def route(request: Request, authorization: str | None = Header(default=Non
     scored.sort(key=lambda x: x[0], reverse=True)
     top_decisions = [item for _, item in scored[:3]]
 
+    # 只对十分之一的请求请求反馈链接，并记下抽样标记；网关只在回复满足条件时才插入
+    feedback = {"request": True, "meta": {"arm": "baseline"}} if random.random() < 0.1 else None
+
     return {
         "decisions": top_decisions,
         "task_type": "general.chat",
@@ -564,7 +696,20 @@ async def route(request: Request, authorization: str | None = Header(default=Non
             "catalog_version": catalog_snapshot.get("version", ""),
             "candidate_count": len(candidates),
         },
+        "feedback": feedback,
     }
+
+
+@app.post("/v1/feedback")
+async def feedback(request: Request, authorization: str | None = Header(default=None)):
+    if SERVER_API_KEY:
+        provided = (authorization or "").removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(provided.encode(), SERVER_API_KEY.encode()):
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+    # rating 为 1（满意）或 -1（不佳）；这里只打日志，真实策略可据此更新模型评分或实验权重。
+    print(f"[feedback] {await request.json()}")
+    return {"ok": True}
 ```
 
 启动与联调验证：

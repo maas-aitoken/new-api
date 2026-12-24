@@ -8,13 +8,15 @@ import (
 const (
 	clickHouseRWSplitEnv = "LOG_SQL_CLICKHOUSE_RW_SPLIT"
 
-	clickHouseLogsWriteTable            = "buffer_logs"
-	clickHouseLogsReadTable             = "view_logs_distri"
-	clickHouseLogsReadTableExpr         = "`view_logs_distri` AS `logs`"
-	clickHouseRelayAttemptsWriteTable   = "buffer_relay_attempts"
-	clickHouseCapabilityEventsReadTable = "view_capability_gate_events_distri"
-	clickHouseAutoRouteLogsReadTable    = "view_auto_route_logs_distri"
-	clickHouseAuditLogsReadTable        = "view_audit_logs_distri"
+	clickHouseLogsWriteTable             = "buffer_logs"
+	clickHouseLogsReadTable              = "view_logs_distri"
+	clickHouseLogsReadTableExpr          = "`view_logs_distri` AS `logs`"
+	clickHouseRelayAttemptsWriteTable    = "buffer_relay_attempts"
+	clickHouseRelayAttemptsReadTable     = "view_relay_attempts_distri"
+	clickHouseCapabilityEventsReadTable  = "view_capability_gate_events_distri"
+	clickHouseAutoRouteLogsReadTable     = "view_auto_route_logs_distri"
+	clickHouseAutoRouteFeedbackReadTable = "view_auto_route_feedbacks_distri"
+	clickHouseAuditLogsReadTable         = "view_audit_logs_distri"
 )
 
 // clickHouseRWSplitEnabled 报告日志库是否开启 ClickHouse 集群读写分离模式：
@@ -56,6 +58,13 @@ func relayAttemptWriteDB() *gorm.DB {
 	return LOG_DB
 }
 
+func relayAttemptReadDB() *gorm.DB {
+	if clickHouseRWSplitEnabled() {
+		return LOG_DB.Table(clickHouseRelayAttemptsReadTable)
+	}
+	return LOG_DB.Table("relay_attempts")
+}
+
 func capabilityGateEventReadDB() *gorm.DB {
 	if clickHouseRWSplitEnabled() {
 		return LOG_DB.Table(clickHouseCapabilityEventsReadTable)
@@ -66,6 +75,13 @@ func capabilityGateEventReadDB() *gorm.DB {
 func autoRouteLogReadDB() *gorm.DB {
 	if clickHouseRWSplitEnabled() {
 		return LOG_DB.Table(clickHouseAutoRouteLogsReadTable)
+	}
+	return LOG_DB
+}
+
+func autoRouteFeedbackReadDB() *gorm.DB {
+	if clickHouseRWSplitEnabled() {
+		return LOG_DB.Table(clickHouseAutoRouteFeedbackReadTable)
 	}
 	return LOG_DB
 }

@@ -161,6 +161,10 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		claudeAdaptor := claude.Adaptor{}
 		usage, err = claudeAdaptor.DoResponse(c, resp, info)
 	} else {
+		// InvokeModel 走 AWS SDK，不经过 channel.DoRequest，发送边界放在 SDK 调用之前。
+		if rpmErr := service.UserChannelRPMBeforeUpstream(c); rpmErr != nil {
+			return nil, rpmErr
+		}
 		if a.IsNova {
 			err, usage = handleNovaRequest(c, info, a)
 		} else {

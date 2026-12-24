@@ -47,6 +47,8 @@ const baseSettings: AutoRouterSettings = {
   'autorouter_setting.traffic_policy': '{"active_strategy":"autorouter-v1"}',
   'autorouter_setting.route_log_mode': 'on',
   'autorouter_setting.route_log_retention_days': 7,
+  'autorouter_setting.feedback_base_url': '',
+  'autorouter_setting.feedback_cooldown_seconds': 60,
 }
 
 function Fixture(props: { values?: Partial<AutoRouterSettings> }) {

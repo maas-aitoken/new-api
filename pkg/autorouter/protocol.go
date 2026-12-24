@@ -12,6 +12,9 @@ const (
 	// MaxSessionMemoBytes 限制外部策略委托网关在会话缓存中代存的自定义状态体积，
 	// 防止恶意或异常响应撑爆 Redis / 内存缓存。
 	MaxSessionMemoBytes = 2048
+
+	// MaxFeedbackMetaBytes 限制策略随反馈意图附带的诊断元数据体积。
+	MaxFeedbackMetaBytes = 2048
 )
 
 // EffortMode 表达策略对请求推理强度的处置意图，协议无关。
@@ -51,6 +54,9 @@ type CallerContext struct {
 	TokenID             int     `json:"token_id"`
 	EffectiveGroupRatio float64 `json:"effective_group_ratio"`
 	AutoPreference      string  `json:"auto_preference"`
+	// FeedbackEligible 告知策略本次请求满足网关侧反馈插入前提（Key 开启、配好回调域名且非排除形态），
+	// 策略可据此决定是否采样并下发 feedback.request。
+	FeedbackEligible bool `json:"feedback_eligible,omitempty"`
 }
 
 // InstructionPayload 是剥离客户端系统注入标签后的干净人类指令。
@@ -79,6 +85,9 @@ type LastTurnLedger struct {
 	EffortMode string `json:"effort_mode,omitempty"`
 	TaskType   string `json:"task_type,omitempty"`
 	Classified bool   `json:"classified,omitempty"`
+	// UserRating 记录用户对上一轮回复点击提交的评价（1=满意，-1=不佳，0=未评价）。
+	UserRating       int      `json:"user_rating,omitempty"`
+	UserFeedbackTags []string `json:"user_feedback_tags,omitempty"`
 }
 
 // CandidateRouteInfo 是单个通过令牌白名单、分组、定价与能力门控硬约束后的可行候选模型。
@@ -100,9 +109,37 @@ type RouteResponse struct {
 	TaskType      string         `json:"task_type,omitempty"`
 	// Reusable 表示这组决策可在同一条人类指令的后续请求里复用：网关记下它，
 	// 指令与上一条指令都不变时直接落地，不再调用策略。
-	Reusable    bool            `json:"reusable,omitempty"`
-	SessionMemo json.RawMessage `json:"session_memo,omitempty"`
-	Trace       json.RawMessage `json:"trace,omitempty"`
+	Reusable    bool                    `json:"reusable,omitempty"`
+	SessionMemo json.RawMessage         `json:"session_memo,omitempty"`
+	Trace       json.RawMessage         `json:"trace,omitempty"`
+	Feedback    *RouteFeedbackDirective `json:"feedback,omitempty"`
+}
+
+// RouteFeedbackDirective 是策略提出的反馈链接注入意图；网关按 Key 开关与终态护栏把关后执行。
+type RouteFeedbackDirective struct {
+	Request bool            `json:"request"`
+	Meta    json.RawMessage `json:"meta,omitempty"`
+}
+
+// FeedbackWebhookPayload 是用户确认提交评价后网关异步推往策略 POST /v1/feedback 的回流载荷。
+type FeedbackWebhookPayload struct {
+	Version         string          `json:"version"`
+	RouteRequestID  string          `json:"route_request_id"`
+	AnswerRequestID string          `json:"answer_request_id"`
+	StrategyID      string          `json:"strategy_id"`
+	ExperimentID    string          `json:"experiment_id,omitempty"`
+	Variant         string          `json:"variant,omitempty"`
+	TokenID         int             `json:"token_id"`
+	SessionID       string          `json:"session_id,omitempty"`
+	Model           string          `json:"model"`
+	Effort          string          `json:"effort,omitempty"`
+	TaskType        string          `json:"task_type,omitempty"`
+	Preference      string          `json:"preference,omitempty"`
+	Rating          int             `json:"rating"`
+	Tags            []string        `json:"tags,omitempty"`
+	Comment         string          `json:"comment,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+	SubmittedAt     int64           `json:"submitted_at"`
 }
 
 // DecisionItem 是有序备选队列中的单个 (模型, 思考强度) 决策。
@@ -171,12 +208,13 @@ type CatalogPerfSummary struct {
 
 // CatalogModel 汇总一个基础模型的分词家族、定价、容量上限、渠道分布与运行时指标。
 type CatalogModel struct {
-	TokenizerFamily string              `json:"tokenizer_family"`
-	MaxInputTokens  *int64              `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens *int64              `json:"max_output_tokens,omitempty"`
-	DeclaredEfforts []string            `json:"declared_efforts,omitempty"`
-	Pricing         CatalogModelPricing `json:"pricing"`
-	Channels        []CatalogChannel    `json:"channels,omitempty"`
-	Perf1h          *CatalogPerfSummary `json:"perf_1h,omitempty"`
-	Metrics15m      MetricSample        `json:"metrics_15m"`
+	TokenizerFamily string               `json:"tokenizer_family"`
+	MaxInputTokens  *int64               `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int64               `json:"max_output_tokens,omitempty"`
+	DeclaredEfforts []string             `json:"declared_efforts,omitempty"`
+	Pricing         CatalogModelPricing  `json:"pricing"`
+	Channels        []CatalogChannel     `json:"channels,omitempty"`
+	Perf1h          *CatalogPerfSummary  `json:"perf_1h,omitempty"`
+	Metrics10m      *CatalogModelMetrics `json:"metrics_10m,omitempty"`
+	Metrics30m      *CatalogModelMetrics `json:"metrics_30m,omitempty"`
 }

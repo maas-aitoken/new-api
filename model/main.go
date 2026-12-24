@@ -364,6 +364,7 @@ func migrateDB() error {
 		&ChannelModelEvent{},
 		&CapabilityGateEvent{},
 		&AutoRouteLog{},
+		&AutoRouteFeedback{},
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
@@ -433,6 +434,9 @@ func migrateDB() error {
 		return err
 	}
 	BackfillHoidcId()
+	if err := BackfillTokenMonthlyQuota(); err != nil {
+		return fmt.Errorf("backfill token monthly quota: %w", err)
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err
@@ -467,6 +471,7 @@ func migrateDBFast() error {
 		{&ChannelModelEvent{}, "ChannelModelEvent"},
 		{&CapabilityGateEvent{}, "CapabilityGateEvent"},
 		{&AutoRouteLog{}, "AutoRouteLog"},
+		{&AutoRouteFeedback{}, "AutoRouteFeedback"},
 		{&Log{}, "Log"},
 		{&Midjourney{}, "Midjourney"},
 		{&TopUp{}, "TopUp"},
@@ -565,7 +570,7 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{}, &RelayAttempt{}, &CapabilityGateEvent{}, &AutoRouteLog{})
+	return LOG_DB.AutoMigrate(&Log{}, &RelayAttempt{}, &CapabilityGateEvent{}, &AutoRouteLog{}, &AutoRouteFeedback{})
 }
 
 func migrateClickHouseLogDB() error {
@@ -588,6 +593,9 @@ func migrateClickHouseLogDB() error {
 	if err := LOG_DB.Exec(clickHouseRelayAttemptCreateTableSQL()).Error; err != nil {
 		return err
 	}
+	if err := LOG_DB.Exec("ALTER TABLE relay_attempts ADD COLUMN IF NOT EXISTS auto_routed UInt8 DEFAULT 0").Error; err != nil {
+		return err
+	}
 	if err := LOG_DB.Exec(clickHouseCapabilityGateEventCreateTableSQL()).Error; err != nil {
 		return err
 	}
@@ -595,6 +603,9 @@ func migrateClickHouseLogDB() error {
 		return err
 	}
 	if err := LOG_DB.Exec("ALTER TABLE auto_route_logs ADD COLUMN IF NOT EXISTS request_params String DEFAULT '' AFTER request_id").Error; err != nil {
+		return err
+	}
+	if err := LOG_DB.Exec(clickHouseAutoRouteFeedbackCreateTableSQL()).Error; err != nil {
 		return err
 	}
 	return nil
@@ -649,6 +660,7 @@ CREATE TABLE IF NOT EXISTS relay_attempts (
 	channel_type Int32 DEFAULT 0,
 	model_name String DEFAULT '',
 	upstream_model_name String DEFAULT '',
+	auto_routed UInt8 DEFAULT 0,
 	using_group String DEFAULT '',
 	input_tokens_est Int32 DEFAULT 0,
 	chars_latin Int32 DEFAULT 0,
@@ -755,6 +767,36 @@ CREATE TABLE IF NOT EXISTS auto_route_logs (
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(toDateTime(created_at))
 ORDER BY (created_at, request_id)`
+}
+
+// clickHouseAutoRouteFeedbackCreateTableSQL mirrors the AutoRouteFeedback struct;
+// keep in sync by hand because AutoMigrate is bypassed for ClickHouse.
+func clickHouseAutoRouteFeedbackCreateTableSQL() string {
+	return `
+CREATE TABLE IF NOT EXISTS auto_route_feedbacks (
+	id Int64 DEFAULT 0,
+	created_at Int64 DEFAULT 0,
+	route_request_id String DEFAULT '',
+	answer_request_id String DEFAULT '',
+	short_code String DEFAULT '',
+	user_id Int32 DEFAULT 0,
+	token_id Int32 DEFAULT 0,
+	using_group String DEFAULT '',
+	strategy_id String DEFAULT '',
+	experiment_id String DEFAULT '',
+	variant String DEFAULT '',
+	` + "`model`" + ` String DEFAULT '',
+	effort String DEFAULT '',
+	task_type String DEFAULT '',
+	preference String DEFAULT '',
+	rating Int32 DEFAULT 0,
+	tags String DEFAULT '',
+	comment String DEFAULT '',
+	meta String DEFAULT ''
+)
+ENGINE = MergeTree()
+PARTITION BY toYYYYMM(toDateTime(created_at))
+ORDER BY (route_request_id, created_at)`
 }
 
 type sqliteColumnDef struct {

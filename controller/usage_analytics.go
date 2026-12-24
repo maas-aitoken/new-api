@@ -16,7 +16,7 @@ import (
 
 const (
 	adminUsageAnalyticsMaxDays = 92
-	selfUsageAnalyticsMaxDays  = 30
+	selfUsageAnalyticsMaxDays  = 31
 )
 
 // parseUsageAnalyticsRange validates timestamps and the allowed time span.

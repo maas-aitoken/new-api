@@ -866,6 +866,18 @@ func TestAutoRouteLogJudgesAContinuedTaskAsFollowingTheSession(t *testing.T) {
 			trace:     `{"trace":{"continuation":{"previous":"coder","continued":true}}}`,
 			want:      autorouter.JudgmentRemote,
 		},
+		{
+			name:      "autorouterd kept the previous route without a continuation check",
+			decisions: []string{"coder", "backup"},
+			trace:     `{"schema":"autorouterd.trace/v1","trace":{"judgment":"live","ladder":[{"outcome":"inherited","model":"coder"}]}}`,
+			want:      autorouter.JudgmentSession,
+		},
+		{
+			name:      "the inherited ladder step did not land on the model",
+			decisions: []string{"retired", "coder"},
+			trace:     `{"schema":"autorouterd.trace/v1","trace":{"judgment":"live","ladder":[{"outcome":"inherited","model":"retired"}]}}`,
+			want:      autorouter.JudgmentRemote,
+		},
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -473,6 +473,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	router.GET("/api/channel/resource_pools/sources", AdminAuth(), RequirePermission(authz.ResourcePoolRead), ok)
 	router.GET("/api/pricing", TryUserAuth(), ok)
 	router.GET("/api/data/analytics", UserAuth(), ok)
+	router.GET("/api/usage/key", UserAuth(), ok)
 	router.GET("/api/data/org-options", UserAuth(), ok)
 	router.GET("/api/data/peak-tpm", UserAuth(), ok)
 	router.GET("/api/data/users", AdminAuth(), ok)
@@ -506,6 +507,9 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 		{name: "profile scope reads profile summary data", path: "/api/profile/data", token: profile, status: http.StatusOK},
 		{name: "overview scope cannot read profile data", path: "/api/profile/data", token: viewerOverview, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
 		{name: "viewer usage analytics", path: "/api/data/analytics", token: viewerUsage, status: http.StatusOK},
+		{name: "viewer key usage", path: "/api/usage/key", token: viewerUsage, status: http.StatusOK},
+		{name: "key usage denied without scope", path: "/api/usage/key", token: profile, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
+		{name: "key usage expired", path: "/api/usage/key", token: expired, status: http.StatusUnauthorized, code: "ACCESS_TOKEN_EXPIRED", reason: "expired"},
 		{name: "viewer organization options", path: "/api/data/org-options", token: viewerUsage, status: http.StatusOK},
 		{name: "viewer peak tpm", path: "/api/data/peak-tpm", token: viewerUsage, status: http.StatusOK},
 		{name: "viewer logs denied by usage", path: "/api/log/self", token: viewerUsage, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},

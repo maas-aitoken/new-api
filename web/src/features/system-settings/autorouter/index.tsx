@@ -32,6 +32,8 @@ const defaultAutoRouterSettings: AutoRouterSettings = {
   'autorouter_setting.traffic_policy': '{}',
   'autorouter_setting.route_log_mode': 'on',
   'autorouter_setting.route_log_retention_days': 7,
+  'autorouter_setting.feedback_base_url': '',
+  'autorouter_setting.feedback_cooldown_seconds': 60,
 }
 
 export function AutoRouterSettingsPage() {

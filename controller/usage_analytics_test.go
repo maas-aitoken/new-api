@@ -83,12 +83,12 @@ func TestUsageAnalyticsEndpointsValidateParams(t *testing.T) {
 			target: fmt.Sprintf("/api/data/analytics?start_timestamp=1&end_timestamp=%d&group_by=summary", 1+92*day), success: true},
 		{name: "admin rejects more than 92 days", handler: GetUsageAnalytics,
 			target: fmt.Sprintf("/api/data/analytics?start_timestamp=1&end_timestamp=%d&group_by=summary", 2+92*day), message: "time range cannot exceed 92 days"},
-		{name: "manager accepts 30 days", handler: GetUsageAnalytics, role: common.RoleCommonUser,
-			target: fmt.Sprintf("/api/data/analytics?start_timestamp=1&end_timestamp=%d&group_by=summary", 1+30*day), success: true},
-		{name: "manager rejects more than 30 days", handler: GetUsageAnalytics, role: common.RoleCommonUser,
-			target: fmt.Sprintf("/api/data/analytics?start_timestamp=1&end_timestamp=%d&group_by=summary", 2+30*day), message: "time range cannot exceed 30 days"},
-		{name: "manager peak tpm rejects more than 30 days", handler: GetPeakTPM, role: common.RoleCommonUser,
-			target: fmt.Sprintf("/api/data/peak-tpm?start_timestamp=1&end_timestamp=%d", 2+30*day), message: "time range cannot exceed 30 days"},
+		{name: "manager accepts 31 days minus one second", handler: GetUsageAnalytics, role: common.RoleCommonUser,
+			target: fmt.Sprintf("/api/data/analytics?start_timestamp=1&end_timestamp=%d&group_by=summary", 31*day), success: true},
+		{name: "manager rejects more than 31 days", handler: GetUsageAnalytics, role: common.RoleCommonUser,
+			target: fmt.Sprintf("/api/data/analytics?start_timestamp=1&end_timestamp=%d&group_by=summary", 2+31*day), message: "time range cannot exceed 31 days"},
+		{name: "manager peak tpm rejects more than 31 days", handler: GetPeakTPM, role: common.RoleCommonUser,
+			target: fmt.Sprintf("/api/data/peak-tpm?start_timestamp=1&end_timestamp=%d", 2+31*day), message: "time range cannot exceed 31 days"},
 		{name: "admin rejects unknown group_by", handler: GetUsageAnalytics,
 			target: "/api/data/analytics?start_timestamp=1&end_timestamp=7200&group_by=channel", message: "invalid group_by"},
 		{name: "admin accepts organization group_by with a filter", handler: GetUsageAnalytics,
@@ -106,10 +106,10 @@ func TestUsageAnalyticsEndpointsValidateParams(t *testing.T) {
 			target: "/api/data/analytics?start_timestamp=3600&end_timestamp=3600&group_by=summary", message: "invalid end_timestamp"},
 		{name: "admin rejects missing start", handler: GetUsageAnalytics,
 			target: "/api/data/analytics?end_timestamp=3600&group_by=summary", message: "invalid start_timestamp"},
-		{name: "self accepts 30 days", handler: GetSelfUsageAnalytics,
-			target: fmt.Sprintf("/api/data/analytics/self?start_timestamp=1&end_timestamp=%d&group_by=summary", 1+30*day), success: true},
-		{name: "self rejects more than 30 days", handler: GetSelfUsageAnalytics,
-			target: fmt.Sprintf("/api/data/analytics/self?start_timestamp=1&end_timestamp=%d&group_by=summary", 2+30*day), message: "time range cannot exceed 30 days"},
+		{name: "self accepts 31 days minus one second", handler: GetSelfUsageAnalytics,
+			target: fmt.Sprintf("/api/data/analytics/self?start_timestamp=1&end_timestamp=%d&group_by=summary", 31*day), success: true},
+		{name: "self rejects more than 31 days", handler: GetSelfUsageAnalytics,
+			target: fmt.Sprintf("/api/data/analytics/self?start_timestamp=1&end_timestamp=%d&group_by=summary", 2+31*day), message: "time range cannot exceed 31 days"},
 		{name: "self accepts the export groupings", handler: GetSelfUsageAnalytics,
 			target: "/api/data/analytics/self?start_timestamp=1&end_timestamp=7200&group_by=model_channel", success: true},
 		{name: "peak tpm accepts 92 days", handler: GetPeakTPM,
@@ -406,6 +406,95 @@ func TestExternalPeakTPMRejectsPersonalViews(t *testing.T) {
 		test.handler(ctx)
 		assert.Equal(t, http.StatusNotFound, recorder.Code)
 	}
+}
+
+func TestGetKeyUsageAPI(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	require.NoError(t, i18n.Init())
+	general := operation_setting.GetGeneralSetting()
+	old := general.QuotaDisplayType
+	general.QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
+	t.Cleanup(func() { general.QuotaDisplayType = old })
+	require.NoError(t, model.DB.Create(&[]model.Token{
+		{Id: 7, UserId: 1, Name: "App A", Key: "private-test-key"},
+		{Id: 8, UserId: 2, Name: "App A", Key: "other-test-key"},
+		{Id: 9, UserId: 1, Name: "app a", Key: "lowercase"},
+		{Id: 10, UserId: 1, Name: "shared", Key: "first"},
+		{Id: 11, UserId: 1, Name: "shared", Key: "second"},
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 3, Name: "alpha", Key: "private-channel"}).Error)
+	for _, row := range []struct {
+		ts             int64
+		channel, quota int
+		name, other    string
+	}{
+		{10, 3, 50, "a", `{"cost_multiplier":0.5,"list_quota_delta":50,"usage_semantic":"anthropic","cache_tokens":5,"cache_creation_tokens":2}`},
+		{11, 3, 25, "a", `{"cost_multiplier":0.5}`},
+		{12, 3, 80, "a", `{"cost_multiplier":0.8}`},
+		{13, 3, 50, "a", `{"cost_multiplier":0.5}`},
+		{14, 4, 100, "a", ""},
+		{15, 4, 20, "b", `{"cost_multiplier":0.2}`},
+		{16, 4, 99, "b", ""},
+	} {
+		require.NoError(t, model.DB.Create(&model.Log{UserId: 1, TokenId: 7, ChannelId: row.channel, ModelName: row.name, CreatedAt: row.ts, Type: model.LogTypeConsume, PromptTokens: 10, CompletionTokens: 3, Quota: row.quota, Other: row.other}).Error)
+	}
+	require.NoError(t, model.DB.Create(&[]model.Log{
+		{UserId: 2, TokenId: 7, Type: model.LogTypeConsume, CreatedAt: 12, Quota: 200},
+		{UserId: 1, TokenId: 8, Type: model.LogTypeConsume, CreatedAt: 12, Quota: 200},
+		{UserId: 1, TokenId: 7, Type: model.LogTypeError, CreatedAt: 12, Quota: 200},
+	}).Error)
+	serve := func(id int, query string, status int) map[string]any {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Set("id", id)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/usage/key?"+query, nil)
+		GetKeyUsageAPI(c)
+		require.Equal(t, status, recorder.Code, recorder.Body.String())
+		assert.NotContains(t, recorder.Body.String(), "private-")
+		var result map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+		return result
+	}
+	const q = "token_id=7&start_timestamp=10&end_timestamp=15"
+	serve(0, q, 401)
+	assert.Equal(t, serve(2, q+"&user_id=1", 404), serve(2, "token_id=99&start_timestamp=10&end_timestamp=15", 404))
+	serve(1, "token_id=0", 400)
+	serve(1, "token_id=7&start_timestamp=1&end_timestamp=6000000", 400)
+	data := serve(1, q, 200)["data"].(map[string]any)
+	const window = "&start_timestamp=10&end_timestamp=15"
+	assert.Equal(t, data, serve(1, "token_name=App%20A"+window, 200)["data"])
+	assert.Equal(t, float64(7), data["token_id"])
+	assert.Equal(t, "App A", data["token_name"])
+	serve(1, "token_name=shared"+window, 409)
+	serve(1, "token_id=10"+window, 200)
+	serve(2, "token_name=shared"+window, 404)
+	serve(1, "token_name=App%25"+window, 404)
+	serve(1, "token_name=+"+window, 400)
+	serve(1, "token_name=App+A&"+q, 400)
+	serve(1, "token_id=9&"+q, 400)
+	summary := data["summary"].(map[string]any)
+	assert.Equal(t, float64(6), summary["request_count"])
+	assert.Equal(t, float64(85), summary["total_tokens"])
+	assert.Equal(t, float64(325), summary["amount"])
+	assert.Equal(t, float64(550), summary["list_amount"])
+	assert.Equal(t, 0.59090909, summary["discount_rate"])
+	channels := data["channels"].([]any)
+	require.Len(t, channels, 2)
+	first := channels[0].(map[string]any)
+	assert.Equal(t, "alpha", first["channel_name"])
+	assert.Equal(t, true, first["discount_changed"])
+	assert.Equal(t, float64(205), first["amount"])
+	assert.Equal(t, float64(350), first["list_amount"])
+	periods := first["discount_periods"].([]any)
+	require.Len(t, periods, 3)
+	for i, rate := range []float64{0.5, 0.8, 0.5} {
+		assert.Equal(t, rate, periods[i].(map[string]any)["cost_multiplier"])
+	}
+	assert.Equal(t, float64(11), periods[0].(map[string]any)["last_request_at"])
+	assert.Equal(t, false, channels[1].(map[string]any)["discount_changed"])
+	empty := serve(1, "token_id=7&start_timestamp=20&end_timestamp=30", 200)["data"].(map[string]any)
+	assert.Equal(t, []any{}, empty["channels"])
+	assert.Nil(t, empty["summary"].(map[string]any)["discount_rate"])
 }
 
 // The usage API returns the page's figures in the display currency, across platforms, within the

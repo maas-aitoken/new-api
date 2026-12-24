@@ -201,12 +201,16 @@ type autoRouteSession struct {
 
 	// routeDecision 是当前落地的决策，queuedDecisions 是同组里还没试过的备选；
 	// 两者连同 routeTaskType、routeReusable 记为同轮路由。
-	routeDecision   autorouter.DecisionItem
-	routeTaskType   string
-	routeReusable   bool
-	queuedDecisions []autorouter.DecisionItem
-	pendingMemo     json.RawMessage
-	strategyTrace   json.RawMessage
+	routeDecision     autorouter.DecisionItem
+	routeTaskType     string
+	routeReusable     bool
+	routeRequestID    string
+	feedbackRequested bool
+	feedbackMeta      json.RawMessage
+	feedbackEmitted   bool
+	queuedDecisions   []autorouter.DecisionItem
+	pendingMemo       json.RawMessage
+	strategyTrace     json.RawMessage
 }
 
 func getAutoRouteSession(c *gin.Context) *autoRouteSession {
@@ -542,6 +546,7 @@ func (s *autoRouteSession) buildRouteRequest(
 			TokenID:             tokenID,
 			EffectiveGroupRatio: effectiveGroupRatio,
 			AutoPreference:      setting.EffectivePreference(common.GetContextKeyString(c, constant.ContextKeyTokenAutoPreference)),
+			FeedbackEligible:    isAutoFeedbackRequestEligible(c, s),
 		},
 		Instruction:    s.instructionPayload(),
 		TurnSignals:    autorouter.TurnSignals{EstimatedInputTokensByFamily: RoutingInputTokensByFamily(c)},
@@ -1013,19 +1018,32 @@ func (s *autoRouteSession) finalizeRemotePick(
 	}
 	s.queuedDecisions = validated[1:]
 	s.routeReusable = resp.Reusable
+	s.routeRequestID = c.GetString(common.RequestIdKey)
+	s.feedbackRequested = resp.Feedback != nil && resp.Feedback.Request
+	if s.feedbackRequested {
+		s.feedbackMeta = trimFeedbackMeta(resp.Feedback.Meta)
+	} else {
+		s.feedbackMeta = nil
+	}
+	s.feedbackEmitted = false
 	s.pendingMemo = resp.SessionMemo
 	s.strategyTrace = resp.Trace
 
-	// autorouterd 判定延续上一个任务、网关也落在上一轮的模型上时，这次选路沿用了会话路由。
+	// autorouterd 判定延续上一个任务，或模型选择沿用了上一轮路由，网关也落在该模型上时，这次选路沿用了会话路由。
 	judgment := autorouter.JudgmentRemote
 	var record struct {
 		Schema string `json:"schema"`
 		Trace  struct {
 			Continuation *autorouter.Continuation `json:"continuation"`
+			Ladder       []autorouter.LadderStep  `json:"ladder"`
 		} `json:"trace"`
 	}
 	if common.Unmarshal(resp.Trace, &record) == nil && record.Schema == autorouterdTraceSchema {
-		if continuation := record.Trace.Continuation; continuation != nil && continuation.Continued && continuation.Previous == res.Model {
+		inherited := slices.ContainsFunc(record.Trace.Ladder, func(step autorouter.LadderStep) bool {
+			return step.Outcome == autorouter.OutcomeInherited && step.Model == res.Model
+		})
+		continuation := record.Trace.Continuation
+		if inherited || (continuation != nil && continuation.Continued && continuation.Previous == res.Model) {
 			judgment = autorouter.JudgmentSession
 		}
 	}
@@ -1249,6 +1267,12 @@ func (s *autoRouteSession) resolveRemoteRetry(c *gin.Context, candidates AutoCan
 	}
 	s.queuedDecisions = validated[1:]
 	s.routeReusable = resp.Reusable
+	s.routeRequestID = c.GetString(common.RequestIdKey)
+	if resp.Feedback != nil && resp.Feedback.Request {
+		s.feedbackRequested = true
+		s.feedbackMeta = trimFeedbackMeta(resp.Feedback.Meta)
+		s.feedbackEmitted = false
+	}
 	if len(resp.SessionMemo) > 0 {
 		s.pendingMemo = resp.SessionMemo
 	}

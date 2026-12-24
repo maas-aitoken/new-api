@@ -64,6 +64,7 @@ import {
   formatPercent,
   formatTimestampRelative,
   formatTimestampToDate,
+  formatUseTime,
 } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
@@ -110,14 +111,16 @@ export function ModelAvailability() {
     let success = 0
     let streamErrors = 0
     let failed = 0
+    let clientFaults = 0
     let lastCalledAt = 0
     for (const row of rows) {
       success += row.success_count
       streamErrors += row.stream_error_count
       failed += row.failed_count
+      clientFaults += row.client_fault_count
       lastCalledAt = Math.max(lastCalledAt, row.last_called_at)
     }
-    return { success, streamErrors, failed, lastCalledAt }
+    return { success, streamErrors, failed, clientFaults, lastCalledAt }
   }, [rows])
 
   // Preserve data when a background refresh fails.
@@ -125,13 +128,17 @@ export function ModelAvailability() {
   const loadFailed = query.isError && !query.data
   const topRow = rows.at(0)
   const callBreakdown = t(
-    '{{success}} succeeded · {{interrupted}} interrupted · {{failed}} failed',
+    '{{success}} succeeded · {{interrupted}} interrupted · {{failed}} failed · {{clientFaults}} caller-side',
     {
       success: formatNumber(totals.success, locale),
       interrupted: formatNumber(totals.streamErrors, locale),
       failed: formatNumber(totals.failed, locale),
+      clientFaults: formatNumber(totals.clientFaults, locale),
     }
   )
+  const attemptLogSampleRate = query.data?.attempt_log_sample_rate ?? 1
+  const attemptLogDisabled =
+    query.data?.attempt_log_enabled === false || attemptLogSampleRate <= 0
 
   let body
   if (loadFailed) {
@@ -143,14 +150,19 @@ export function ModelAvailability() {
   } else {
     body = (
       <>
-        {query.data?.error_log_enabled === false && (
+        {(attemptLogDisabled || attemptLogSampleRate < 1) && (
           <div className='px-3 pt-3 sm:px-4 sm:pt-4'>
             <Alert className='border-amber-200 bg-amber-50 py-1.5 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
               <AlertTriangle aria-hidden='true' />
               <AlertDescription className='text-xs text-current'>
-                {t(
-                  'Error logging is disabled, so failed requests are not counted here. Enable ERROR_LOG_ENABLED for accurate availability.'
-                )}
+                {attemptLogDisabled
+                  ? t(
+                      'Upstream call logging is disabled, so availability is empty. Enable RELAY_ATTEMPT_LOG_ENABLED to record calls.'
+                    )
+                  : t(
+                      'Upstream call logging samples {{rate}}% of calls, so counts here are lower than actual traffic.',
+                      { rate: formatNumber(attemptLogSampleRate * 100, locale) }
+                    )}
               </AlertDescription>
             </Alert>
           </div>
@@ -175,7 +187,10 @@ export function ModelAvailability() {
             label={t('Requests')}
             loading={loading}
             value={formatNumber(
-              totals.success + totals.streamErrors + totals.failed,
+              totals.success +
+                totals.streamErrors +
+                totals.failed +
+                totals.clientFaults,
               locale
             )}
             detail={callBreakdown}
@@ -239,12 +254,12 @@ export function ModelAvailability() {
                 <TooltipContent className='max-w-xs flex-col items-start'>
                   <p>
                     {t(
-                      'Availability is successful calls out of all calls; interrupted streams count as unsuccessful.'
+                      'Availability is successful model-sided calls out of all model-sided calls; caller faults are excluded.'
                     )}
                   </p>
                   <p>
                     {t(
-                      'Failures include interrupted streams and final failures; a request retried across channels counts once.'
+                      'Interrupted streams count as model failures; each upstream call counts once.'
                     )}
                   </p>
                   <p>
@@ -433,6 +448,7 @@ function ModelAvailabilityTable(props: {
             succeeded={row.original.success_count}
             interrupted={row.original.stream_error_count}
             failed={row.original.failed_count}
+            clientFaults={row.original.client_fault_count}
           />
         ),
       },
@@ -442,6 +458,17 @@ function ModelAvailabilityTable(props: {
         header: t('Tokens'),
         cell: ({ row }) =>
           formatCompactNumber(row.original.total_tokens, locale),
+      },
+      {
+        id: 'average-ttft',
+        accessorFn: (row) => row.avgTtftMs ?? undefined,
+        header: t('Average TTFT'),
+        sortUndefined: 'last',
+        cell: ({ getValue }) => {
+          const ms = getValue<number | undefined>()
+          if (ms === undefined) return '-'
+          return ms < 1000 ? `${Math.round(ms)}ms` : formatUseTime(ms / 1000)
+        },
       },
       {
         id: 'average-rpm',
@@ -496,7 +523,7 @@ function ModelAvailabilityTable(props: {
       splitHeader
       containerClassName='rounded-none border-0 border-t'
       bodyContainerClassName='max-h-[28rem]'
-      tableClassName='min-w-[1040px] text-sm [&_tbody>tr]:h-10'
+      tableClassName='min-w-[1160px] text-sm [&_tbody>tr]:h-10'
       tableHeaderRowClassName={tableStyles.mutedHeaderRow}
       getColumnClassName={getAvailabilityColumnClassName}
       emptyContent={t('No model calls in this window')}

@@ -122,13 +122,16 @@ func persistUserQuotaDelta(id int, delta int) error {
 func persistTokenQuotaDelta(id int, delta int) error {
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, delta)
-		return nil
+		return chargeTokenMonthlyQuota(id, -delta)
 	}
+	periodStart := MonthlyQuotaPeriodStart()
 	result := DB.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
-			"used_quota":    gorm.Expr("used_quota - ?", delta),
-			"accessed_time": common.GetTimestamp(),
+			"remain_quota":       gorm.Expr("remain_quota + ?", delta),
+			"used_quota":         gorm.Expr("used_quota - ?", delta),
+			"accessed_time":      common.GetTimestamp(),
+			"monthly_quota_used": monthlyQuotaUsedExpr(-delta, periodStart),
+			"monthly_reset_at":   monthlyResetAtExpr(periodStart),
 		},
 	)
 	if result.Error != nil {
@@ -148,12 +151,15 @@ func reserveUserQuotaDB(id int, quota int) (bool, error) {
 }
 
 func reserveTokenQuotaDB(id int, quota int) (bool, error) {
+	periodStart := MonthlyQuotaPeriodStart()
 	result := DB.Model(&Token{}).
 		Where("id = ? AND remain_quota >= ?", id, quota).
 		Updates(map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
+			"remain_quota":       gorm.Expr("remain_quota - ?", quota),
+			"used_quota":         gorm.Expr("used_quota + ?", quota),
+			"accessed_time":      common.GetTimestamp(),
+			"monthly_quota_used": monthlyQuotaUsedExpr(quota, periodStart),
+			"monthly_reset_at":   monthlyResetAtExpr(periodStart),
 		})
 	return result.RowsAffected == 1, result.Error
 }

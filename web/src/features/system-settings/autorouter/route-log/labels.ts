@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 
 import type { RoutePresentationSchema } from './presentation'
-import type { RoutePreviewOutcome, RouteResult } from './types'
+import type {
+  RouteFeedback,
+  RoutePreviewOutcome,
+  RouteResult,
+} from './types'
 
 export type RouteTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral'
 
@@ -36,6 +40,24 @@ export function outcomeLabel(t: TFunction, outcome: string): string {
 
 export function outcomeTone(outcome: string): RouteTone {
   return outcome === 'failed' ? 'danger' : 'success'
+}
+
+export function feedbackLabel(t: TFunction, feedback: RouteFeedback): string {
+  return feedback.rating > 0
+    ? t('Positive feedback')
+    : t('Negative feedback')
+}
+
+export function feedbackTone(feedback: RouteFeedback): RouteTone {
+  return feedback.rating > 0 ? 'success' : 'danger'
+}
+
+/** The reason tags and the comment the user added, separated by " · "; empty when there are none. */
+export function feedbackNote(feedback: RouteFeedback): string {
+  return [...(feedback.tags ?? []), feedback.comment ?? '']
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(' · ')
 }
 
 export function judgmentLabel(t: TFunction, judgment: string): string {

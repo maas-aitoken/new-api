@@ -228,12 +228,12 @@ func TestModelSquareGroupVisibility(t *testing.T) {
 			assert.ElementsMatch(t, []string{"default", "internal"}, member["shared"].EnableGroup)
 			assert.Equal(t, []string{"internal"}, member["private-only"].EnableGroup)
 
-			require.NoError(t, db.AutoMigrate(&model.PerfMetric{}))
+			require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.RelayAttempt{}))
 			ts := time.Now().Add(-time.Hour).Unix()
 			require.NoError(t, db.Create(&[]model.PerfMetric{
-				{ModelName: "shared", Group: "default", BucketTs: ts, RequestCount: 1, SuccessCount: 1},
-				{ModelName: "shared", Group: "internal", BucketTs: ts, RequestCount: 1},
-				{ModelName: "private-only", Group: "internal", BucketTs: ts, RequestCount: 1},
+				{ModelName: "shared", Group: "default", BucketTs: ts, Source: model.PerfMetricSourceTask, RequestCount: 1, SuccessCount: 1},
+				{ModelName: "shared", Group: "internal", BucketTs: ts, Source: model.PerfMetricSourceTask, RequestCount: 1},
+				{ModelName: "private-only", Group: "internal", BucketTs: ts, Source: model.PerfMetricSourceTask, RequestCount: 1},
 			}).Error)
 			const detailPath = "/api/perf-metrics?model=shared"
 			const summaryPath = "/api/perf-metrics/summary?recent_model=private-only"

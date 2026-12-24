@@ -33,6 +33,7 @@ type config struct {
 
 var (
 	cfgOnce sync.Once
+	cfgMu   sync.RWMutex
 	cfg     config
 )
 
@@ -61,7 +62,26 @@ func loadConfig() config {
 			cfg.flushMillis = 100
 		}
 	})
+	cfgMu.RLock()
+	defer cfgMu.RUnlock()
 	return cfg
+}
+
+// ConfigureForTest overrides the telemetry configuration for tests and returns
+// a function that restores the previous configuration.
+func ConfigureForTest(enabled bool, sampleRate float64) func() {
+	_ = loadConfig()
+	cfgMu.Lock()
+	previous := cfg
+	cfg.enabled = enabled
+	cfg.sampleRate = sampleRate
+	cfg.flushMillis = 10
+	cfgMu.Unlock()
+	return func() {
+		cfgMu.Lock()
+		cfg = previous
+		cfgMu.Unlock()
+	}
 }
 
 func parseSampleRate(raw string) float64 {
@@ -83,6 +103,11 @@ func parseSampleRate(raw string) float64 {
 // by default; set RELAY_ATTEMPT_LOG_ENABLED=true to turn it on.
 func Enabled() bool {
 	return loadConfig().enabled
+}
+
+// SampleRate reports the fraction of attempts that telemetry records.
+func SampleRate() float64 {
+	return loadConfig().sampleRate
 }
 
 func sampled() bool {

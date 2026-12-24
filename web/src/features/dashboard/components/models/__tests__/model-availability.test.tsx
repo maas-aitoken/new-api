@@ -37,14 +37,18 @@ function availabilityRow(
   modelName: string,
   success: number,
   streamErrors: number,
-  failed: number
+  failed: number,
+  clientFaults = 0
 ): ModelAvailabilityRow {
   return {
     model_name: modelName,
     success_count: success,
     stream_error_count: streamErrors,
     failed_count: failed,
+    client_fault_count: clientFaults,
     total_tokens: (success + streamErrors) * 100,
+    ttft_sum_ms: 0,
+    ttft_count: 0,
     last_called_at: NOW - 30,
   }
 }
@@ -53,7 +57,10 @@ const queryClients: QueryClient[] = []
 
 function renderPanel(
   models: ModelAvailabilityRow[] | null,
-  options: { errorLogEnabled?: boolean } = {}
+  options: {
+    attemptLogEnabled?: boolean
+    attemptLogSampleRate?: number
+  } = {}
 ) {
   vi.mocked(getModelAvailability).mockImplementation(async (minutes = 10) =>
     models === null
@@ -64,7 +71,8 @@ function renderPanel(
             minutes,
             start_timestamp: NOW - minutes * 60,
             end_timestamp: NOW,
-            error_log_enabled: options.errorLogEnabled ?? true,
+            attempt_log_enabled: options.attemptLogEnabled ?? true,
+            attempt_log_sample_rate: options.attemptLogSampleRate ?? 1,
             models,
           },
         }
@@ -163,7 +171,9 @@ describe('ModelAvailability', () => {
     expect(screen.getByTitle('100% · Stable')).toBeInTheDocument()
     expect(screen.getByTitle('253')).toBeInTheDocument()
     expect(
-      screen.getByTitle('248 succeeded · 3 interrupted · 2 failed')
+      screen.getByTitle(
+        '248 succeeded · 3 interrupted · 2 failed · 0 caller-side'
+      )
     ).toBeInTheDocument()
   })
 
@@ -204,25 +214,57 @@ describe('ModelAvailability', () => {
     expect(screen.queryByRole('table')).toBeNull()
   })
 
-  test('disabled error logging shows a notice that failures are not counted', async () => {
+  test('disabled upstream call logging shows a notice that availability is empty', async () => {
     renderPanel([availabilityRow('model-b', 200, 0, 0)], {
-      errorLogEnabled: false,
+      attemptLogEnabled: false,
     })
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Error logging is disabled, so failed requests are not counted here. Enable ERROR_LOG_ENABLED for accurate availability.'
+      'Upstream call logging is disabled, so availability is empty. Enable RELAY_ATTEMPT_LOG_ENABLED to record calls.'
     )
     expect(screen.getByRole('table')).toBeInTheDocument()
   })
 
-  test('enabled error logging shows no failure-counting notice', async () => {
+  test('zero sampling rate shows the disabled notice', async () => {
     renderPanel([availabilityRow('model-b', 200, 0, 0)], {
-      errorLogEnabled: true,
+      attemptLogSampleRate: 0,
     })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Upstream call logging is disabled, so availability is empty. Enable RELAY_ATTEMPT_LOG_ENABLED to record calls.'
+    )
+  })
+
+  test('partial upstream call sampling shows a notice that counts are understated', async () => {
+    renderPanel([availabilityRow('model-b', 200, 0, 0)], {
+      attemptLogSampleRate: 0.5,
+    })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Upstream call logging samples 50% of calls, so counts here are lower than actual traffic.'
+    )
+  })
+
+  test('enabled full upstream call logging shows no notice', async () => {
+    renderPanel([availabilityRow('model-b', 200, 0, 0)])
 
     await screen.findByRole('table')
 
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  test('overview counts caller faults as calls but excludes them from availability', async () => {
+    renderPanel([availabilityRow('model-b', 90, 0, 10, 5)])
+
+    await screen.findByRole('table')
+
+    expect(screen.getByTitle('105')).toBeInTheDocument()
+    expect(
+      screen.getByTitle(
+        '90 succeeded · 0 interrupted · 10 failed · 5 caller-side'
+      )
+    ).toBeInTheDocument()
+    expect(screen.getByTitle('90% · Degraded')).toBeInTheDocument()
   })
 
   test.each([
@@ -286,7 +328,9 @@ describe('ModelAvailability', () => {
     )
 
     expect(
-      await screen.findByText('90 succeeded · 10 interrupted · 20 failed')
+      await screen.findByText(
+        '90 succeeded · 10 interrupted · 20 failed · 0 caller-side'
+      )
     ).toBeInTheDocument()
   })
 
@@ -301,6 +345,45 @@ describe('ModelAvailability', () => {
       'sticky',
       'top-0'
     )
+  })
+
+  test('the TTFT column shows the average time to first token and a dash without samples', async () => {
+    renderPanel([
+      {
+        ...availabilityRow('model-a', 2, 0, 0),
+        ttft_sum_ms: 1500,
+        ttft_count: 2,
+      },
+      availabilityRow('model-b', 2, 0, 0),
+    ])
+    await screen.findByRole('table')
+
+    expect(cellInColumn('model-a', 'Average TTFT')).toHaveTextContent('750ms')
+    expect(cellInColumn('model-b', 'Average TTFT')).toHaveTextContent('-')
+  })
+
+  test('sorting by Average TTFT descending puts slower models first', async () => {
+    const user = userEvent.setup()
+    renderPanel([
+      {
+        ...availabilityRow('model-a', 2, 0, 0),
+        ttft_sum_ms: 500,
+        ttft_count: 1,
+      },
+      {
+        ...availabilityRow('model-b', 2, 0, 0),
+        ttft_sum_ms: 3000,
+        ttft_count: 1,
+      },
+    ])
+    await screen.findByRole('table')
+
+    await sortBy(user, 'Average TTFT', 'Desc')
+
+    expect(rankAndModelColumns().map(([, model]) => model)).toEqual([
+      'model-b',
+      'model-a',
+    ])
   })
 
   test('the per-model rate column is labelled Availability, not Success rate', async () => {

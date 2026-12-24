@@ -42,37 +42,55 @@ type channelModelWeComBotResponse struct {
 	ErrMsg  string `json:"errmsg"`
 }
 
+// NotifyChannelModelWeComBot sends a channel-model circuit breaker alert.
 func NotifyChannelModelWeComBot(content string) error {
 	setting := operation_setting.GetMonitorSetting()
 	if !setting.ChannelModelWeComBotEnabled {
 		return nil
 	}
-	if setting.ChannelModelWeComBotURL == "" || setting.ChannelModelWeComBotWebhookKey == "" {
-		return errors.New("channel model WeCom bot notification is enabled but URL or webhook key is empty")
+	return sendWeComBotAlert(setting.ChannelModelWeComBotURL, setting.ChannelModelWeComBotWebhookKey, setting.ChannelModelWeComBotContact, content)
+}
+
+// NotifyChannelWeComBot sends a channel auto-disable or recovery alert with
+// the channel health bot settings.
+func NotifyChannelWeComBot(content string) error {
+	setting := operation_setting.GetMonitorSetting()
+	if !setting.ChannelWeComBotEnabled {
+		return nil
 	}
-	allowed, err := acquireChannelModelWeComBotLimit(setting.ChannelModelWeComBotWebhookKey)
+	return sendWeComBotAlert(setting.ChannelWeComBotURL, setting.ChannelWeComBotWebhookKey, setting.ChannelWeComBotContact, content)
+}
+
+// sendWeComBotAlert posts a text alert through AlertPlus. The rate limit is
+// kept per webhook key, so two notification settings that share one bot also
+// share its limit.
+func sendWeComBotAlert(url string, webhookKey string, contact string, content string) error {
+	if url == "" || webhookKey == "" {
+		return errors.New("WeCom bot notification is enabled but URL or webhook key is empty")
+	}
+	allowed, err := acquireChannelModelWeComBotLimit(webhookKey)
 	if err != nil {
 		return err
 	}
 	if !allowed {
-		return errors.New("channel model WeCom bot notification rate limit exceeded")
+		return errors.New("WeCom bot notification rate limit exceeded")
 	}
 
 	payloadBytes, err := common.Marshal(channelModelWeComBotPayload{
 		AlarmType:  "bot",
 		Content:    content,
-		Contact:    setting.ChannelModelWeComBotContact,
+		Contact:    contact,
 		MsgType:    "text",
-		WebhookKey: setting.ChannelModelWeComBotWebhookKey,
+		WebhookKey: webhookKey,
 	})
 	if err != nil {
-		return fmt.Errorf("marshal channel model WeCom bot payload: %w", err)
+		return fmt.Errorf("marshal WeCom bot payload: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, setting.ChannelModelWeComBotURL, bytes.NewReader(payloadBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payloadBytes))
 	if err != nil {
-		return fmt.Errorf("create channel model WeCom bot request: %w", err)
+		return fmt.Errorf("create WeCom bot request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := channelModelWeComBotHTTPClient()
@@ -81,22 +99,22 @@ func NotifyChannelModelWeComBot(content string) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("send channel model WeCom bot request: %w", err)
+		return fmt.Errorf("send WeCom bot request: %w", err)
 	}
 	defer CloseResponseBodyGracefully(resp)
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
-		return fmt.Errorf("read channel model WeCom bot response: %w", err)
+		return fmt.Errorf("read WeCom bot response: %w", err)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("channel model WeCom bot returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("WeCom bot returned HTTP %d", resp.StatusCode)
 	}
 	var result channelModelWeComBotResponse
 	if err := common.Unmarshal(responseBody, &result); err != nil {
-		return fmt.Errorf("decode channel model WeCom bot response: %w", err)
+		return fmt.Errorf("decode WeCom bot response: %w", err)
 	}
 	if result.ErrCode != 0 {
-		return fmt.Errorf("channel model WeCom bot returned errcode %d: %s", result.ErrCode, result.ErrMsg)
+		return fmt.Errorf("WeCom bot returned errcode %d: %s", result.ErrCode, result.ErrMsg)
 	}
 	return nil
 }
