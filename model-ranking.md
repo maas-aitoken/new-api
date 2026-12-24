@@ -201,7 +201,7 @@ jev 的回答分三种：
 **步骤**：
 
 1. 先按当前请求的能力、白名单、分组和价格过滤候选，再估算首次尝试的比较成本。Scheduler 预览明确没有渠道的模型直接排除。不按质量分差预先截断候选。
-2. 对每个候选计算统一效用分。质量、成本和成功率始终在同一公式中发挥作用。
+2. 对每个候选计算统一效用分。质量、成本和成功率始终在同一公式中发挥作用，有足够 TTFT 样本时再扣 TTFT 惩罚。
 3. 按效用分降序排列，选第一名。效用相同先选比较成本较低者，再按模型名字稳定排序。没有随机抽样，候选数量不会稀释高分模型的选择机会。
 
 设 `Q` 为榜单分，`C` 为比较成本，`S` 为平滑成功率，`B` 为当前偏好的成本容忍度：
@@ -210,7 +210,7 @@ jev 的回答分三种：
 QualityScale = normalized_quality_strength / (0.75 - min(normalized_cost_strength, 0.5))
 CostPenalty = (C / B)^2 + 0.02 × log2(1 + C)
 SuccessPenalty = (0.04 × ln(2) / 0.10) × normalized_success_strength / 0.25 × (1 - S)
-Utility = QualityScale × Q - CostPenalty - SuccessPenalty
+Utility = QualityScale × Q - CostPenalty - SuccessPenalty - TtftPenalty
 ```
 
 `B` 由成本强度在三个内置锚点之间按对数插值，归一化成本强度达到 0.5 时取下限 0.5。比较成本为负，或成本惩罚无法表示为有限数时，该模型不参与评分比较。同等质量和运行状态下成本越低，效用越高。质量接近时，较贵模型需要足够的质量增益来覆盖额外成本。加入更便宜的模型时，其他模型的成本惩罚保持原值。
@@ -231,7 +231,17 @@ Success_i = (Successes + 4) / (Samples + 4)    (Samples ≥ 20)
 
 该统计来自网关的尝试日志（`relay_attempts`），受尝试日志开关和采样率影响：日志关闭时没有样本，成功率按 1 计、不扣 TTFT 惩罚；部分采样时样本数按比例偏少。
 
-**参数**：`autorouter_setting.preference_weights`（偏好 → 完整策略）和 `default_preference`（默认 `balanced`）。三档默认原始强度见上表。改动即时生效。JSON 里没写的偏好或维度用内置值，直接写库的负数和 NaN 按 0，大于 1 按 1；设置接口会把五个存储值都限制在 0 到 1。所有画像共用同一套偏好策略；按令牌设的只有偏好这一档。
+**TTFT**：与成功率同一个 10 分钟窗口，取 `metrics_10m` 的平均首字时间 `T`（毫秒）。只有 TTFT 样本达到 10 次的候选参与；参与的候选不足 2 个时，这次比较不扣 TTFT 惩罚。设 `T_min` 为参与候选中最快的平均 TTFT，`L` 为延迟强度：
+
+```text
+TtftScore = T_min / T
+TtftPenalty = L × (1 - TtftScore)      (TTFT 样本 ≥ 10，且参与候选 ≥ 2)
+TtftPenalty = 0                        (其余情况)
+```
+
+最快的模型不扣分，越慢扣得越多，但不超过 `L`。`L` 是绝对强度，不参与质量、成本、成功率的归一化，三档默认都是 0.15，设为 0 即关闭。`T_min` 随这次比较的候选集变化，加入更快的模型会提高其他模型的 TTFT 惩罚。
+
+**参数**：`autorouter_setting.preference_weights`（偏好 → 完整策略）和 `default_preference`（默认 `balanced`）。三档默认原始强度见上表，延迟强度见 TTFT 一段。改动即时生效。JSON 里没写的偏好或维度用内置值，直接写库的负数和 NaN 按 0，大于 1 按 1；设置接口会把五个存储值都限制在 0 到 1。所有画像共用同一套偏好策略；按令牌设的只有偏好这一档。
 
 **会落到哪个渠道**：
 
