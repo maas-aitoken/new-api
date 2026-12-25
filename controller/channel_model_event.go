@@ -15,13 +15,14 @@ func GetChannelModelEvents(c *gin.Context) {
 	startTime, _ := strconv.ParseInt(c.Query("start_time"), 10, 64)
 	endTime, _ := strconv.ParseInt(c.Query("end_time"), 10, 64)
 	events, total, err := model.GetChannelModelEvents(model.ChannelModelEventQuery{
-		ChannelId: channelID,
-		Model:     c.Query("model"),
-		Event:     c.Query("event"),
-		StartTime: startTime,
-		EndTime:   endTime,
-		Offset:    pageInfo.GetStartIdx(),
-		Limit:     pageInfo.GetPageSize(),
+		ChannelId:  channelID,
+		Model:      c.Query("model"),
+		Event:      c.Query("event"),
+		RuleEvents: c.Query("scope") == "alert_rule",
+		StartTime:  startTime,
+		EndTime:    endTime,
+		Offset:     pageInfo.GetStartIdx(),
+		Limit:      pageInfo.GetPageSize(),
 	})
 	if err != nil {
 		common.ApiError(c, err)

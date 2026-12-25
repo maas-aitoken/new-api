@@ -346,34 +346,3 @@ export function formatChannelErrorAlertRuleError(
   }
   return `${t('Channel error alert rule #{{index}}', { index: error.index })}: ${message}`
 }
-
-/**
- * Rewrites channel_ids of the rule with the given name in the raw JSON,
- * keeping every other field as the user typed it. Returns null when the JSON
- * is not an array or no rule has that name.
- */
-export function setChannelErrorAlertRuleChannelIds(
-  input: string,
-  ruleName: string,
-  channelIds: number[]
-): string | null {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(input)
-  } catch {
-    return null
-  }
-  if (!Array.isArray(parsed)) return null
-  const rule = parsed.find(
-    (item): item is Record<string, unknown> =>
-      isRecord(item) &&
-      typeof item.name === 'string' &&
-      item.name.trim() === ruleName
-  )
-  if (!rule) return null
-  const ids = [...new Set(channelIds)]
-    .filter((id) => Number.isSafeInteger(id) && id > 0)
-    .sort((left, right) => left - right)
-  rule.channel_ids = ids
-  return JSON.stringify(parsed, null, 2)
-}

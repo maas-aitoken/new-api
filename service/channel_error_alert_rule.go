@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -178,16 +179,42 @@ func EvaluateChannelErrorAlertRules(channelID int, channelName string, modelName
 		if disablesChannel {
 			shouldDisableChannel = true
 		}
-		if !ShouldSendChannelErrorAlert(rule, channelID, modelName) {
+		// Disabling is logged every time; plain alerts follow the cooldown so a
+		// failing channel does not flood the event log or the bot.
+		sendAlert := ShouldSendChannelErrorAlert(rule, channelID, modelName)
+		if !sendAlert && !disablesChannel {
 			continue
 		}
 		alertRule := rule
 		statusCode := err.UpstreamStatusCode()
 		gopool.Go(func() {
-			notifyChannelErrorAlertWeCom(alertRule, channelID, channelName, modelName, statusCode, reason, disablesChannel)
+			recordChannelErrorAlertRuleEvent(alertRule, channelID, channelName, modelName, statusCode, reason, disablesChannel)
+			if sendAlert {
+				notifyChannelErrorAlertWeCom(alertRule, channelID, channelName, modelName, statusCode, reason, disablesChannel)
+			}
 		})
 	}
 	return true, shouldDisableChannel
+}
+
+func recordChannelErrorAlertRuleEvent(rule operation_setting.ChannelErrorAlertRule, channelID int, channelName string, modelName string, statusCode int, reason string, disablesChannel bool) {
+	event := model.ChannelModelEventRuleAlert
+	action := "alerting"
+	if disablesChannel {
+		event = model.ChannelModelEventRuleChannelDisabled
+		action = "disabling channel"
+	}
+	common.SysLog(common.LogText("channel error alert rule %q matched channel %q (#%d) model %q, %s, status code: %d, reason: %s", rule.Name, channelName, channelID, modelName, action, statusCode, common.LocalLogPreview(reason)))
+	eventModel := modelName
+	if strings.TrimSpace(eventModel) == "" {
+		eventModel = "-"
+	}
+	if err := model.RecordChannelModelEvent(&model.ChannelModelEvent{
+		ChannelId: channelID, ChannelName: channelName, Model: eventModel, Event: event, StatusCode: statusCode,
+		Reason: fmt.Sprintf("[%s] %s", rule.Name, reason),
+	}); err != nil {
+		common.SysError("failed to record channel error alert rule event: " + err.Error())
+	}
 }
 
 func notifyChannelErrorAlertWeCom(rule operation_setting.ChannelErrorAlertRule, channelID int, channelName string, modelName string, statusCode int, reason string, disablesChannel bool) {
@@ -199,7 +226,7 @@ func notifyChannelErrorAlertWeCom(rule operation_setting.ChannelErrorAlertRule, 
 		"%s\n站点：%s\n渠道：%s (#%d)\n模型：%s\n规则：%s\n状态码：%d\n原因：%s\n时间：%s",
 		title, common.SystemName, channelName, channelID, modelName, rule.Name, statusCode, common.LocalLogPreview(reason), time.Now().Format(time.DateTime),
 	)
-	if err := NotifyChannelModelWeComBot(content); err != nil {
+	if err := NotifyChannelErrorAlertWeComBot(content); err != nil {
 		common.SysError("failed to send channel error alert WeCom notification: " + err.Error())
 	}
 }

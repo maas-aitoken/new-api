@@ -181,6 +181,11 @@ func TestProcessChannelErrorAlertAndDisableRuleDisablesWholeChannel(t *testing.T
 	var modelStatusCount int64
 	require.NoError(t, model.DB.Model(&model.ChannelModelStatus{}).Where("channel_id = ?", channel.Id).Count(&modelStatusCount).Error)
 	assert.Zero(t, modelStatusCount)
+	require.Eventually(t, func() bool {
+		events, _, err := model.GetChannelModelEvents(model.ChannelModelEventQuery{ChannelId: channel.Id, RuleEvents: true, Limit: 20})
+		return err == nil && len(events) == 1 && events[0].Event == model.ChannelModelEventRuleChannelDisabled &&
+			strings.HasPrefix(events[0].Reason, "[pool-claude] ")
+	}, 2*time.Second, 10*time.Millisecond)
 }
 
 func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {

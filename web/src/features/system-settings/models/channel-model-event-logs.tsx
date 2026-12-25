@@ -75,6 +75,8 @@ const eventVariants: Record<
   probe_success: 'info',
   probe_failed: 'danger',
   recovered: 'success',
+  rule_alert: 'warning',
+  rule_channel_disabled: 'danger',
 }
 
 const eventLabels: Record<ChannelModelEventType, string> = {
@@ -82,6 +84,24 @@ const eventLabels: Record<ChannelModelEventType, string> = {
   probe_success: 'Recovery probe succeeded',
   probe_failed: 'Recovery probe failed',
   recovered: 'Route recovered',
+  rule_alert: 'Rule alert',
+  rule_channel_disabled: 'Channel disabled by rule',
+}
+
+const circuitBreakerEvents: ChannelModelEventType[] = [
+  'disabled',
+  'probe_success',
+  'probe_failed',
+  'recovered',
+]
+const alertRuleEvents: ChannelModelEventType[] = [
+  'rule_alert',
+  'rule_channel_disabled',
+]
+
+type ChannelModelEventLogsProps = {
+  /** alert_rule shows channel error alert rule events instead of circuit breaker events. */
+  scope?: 'alert_rule'
 }
 
 function toTimestamp(value: string): number | undefined {
@@ -90,14 +110,16 @@ function toTimestamp(value: string): number | undefined {
   return Number.isNaN(milliseconds) ? undefined : Math.floor(milliseconds / 1000)
 }
 
-export function ChannelModelEventLogs() {
+export function ChannelModelEventLogs(props: ChannelModelEventLogsProps) {
   const { t } = useTranslation()
+  const isAlertRule = props.scope === 'alert_rule'
+  const filterEvents = isAlertRule ? alertRuleEvents : circuitBreakerEvents
   const [draft, setDraft] = useState<EventFilter>(emptyFilter)
   const [filter, setFilter] = useState<EventFilter>(emptyFilter)
   const [page, setPage] = useState(1)
 
   const eventsQuery = useQuery({
-    queryKey: ['channel-model-events', page, filter],
+    queryKey: ['channel-model-events', props.scope ?? 'circuit_breaker', page, filter],
     queryFn: async () => {
       const channelId = Number.parseInt(filter.channelId, 10)
       const response = await getChannelModelEvents({
@@ -108,6 +130,7 @@ export function ChannelModelEventLogs() {
         event: filter.event === ALL_EVENTS ? undefined : filter.event,
         start_time: toTimestamp(filter.startTime),
         end_time: toTimestamp(filter.endTime),
+        scope: props.scope,
       })
       if (!response.success || !response.data) {
         throw new Error(response.message || t('Failed to load event logs'))
@@ -153,7 +176,9 @@ export function ChannelModelEventLogs() {
   } else if (events.length === 0) {
     eventContent = (
       <div className='text-muted-foreground rounded-md border border-dashed p-8 text-center text-sm'>
-        {t('No circuit breaker events found')}
+        {isAlertRule
+          ? t('No alert rule events found')
+          : t('No circuit breaker events found')}
       </div>
     )
   } else {
@@ -167,7 +192,9 @@ export function ChannelModelEventLogs() {
               <TableHead>{t('Model')}</TableHead>
               <TableHead>{t('Event')}</TableHead>
               <TableHead>{t('Status code')}</TableHead>
-              <TableHead>{t('Consecutive successes')}</TableHead>
+              {!isAlertRule && (
+                <TableHead>{t('Consecutive successes')}</TableHead>
+              )}
               <TableHead className='min-w-[260px]'>{t('Reason')}</TableHead>
             </TableRow>
           </TableHeader>
@@ -190,7 +217,9 @@ export function ChannelModelEventLogs() {
                   />
                 </TableCell>
                 <TableCell>{event.status_code || '-'}</TableCell>
-                <TableCell>{event.success_count}</TableCell>
+                {!isAlertRule && (
+                  <TableCell>{event.success_count}</TableCell>
+                )}
                 <TableCell
                   className='max-w-[360px] truncate'
                   title={event.reason || undefined}
@@ -210,12 +239,16 @@ export function ChannelModelEventLogs() {
       <div className='flex flex-col gap-3 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5'>
         <div>
           <h3 className='text-sm font-semibold'>
-            {t('Circuit breaker and recovery logs')}
+            {isAlertRule
+              ? t('Alert rule logs')
+              : t('Circuit breaker and recovery logs')}
           </h3>
           <p className='text-muted-foreground mt-0.5 text-xs'>
-            {t(
-              'Search route disablement, recovery probes, and successful recovery events.'
-            )}
+            {isAlertRule
+              ? t('Search alerts sent and channels disabled by alert rules.')
+              : t(
+                  'Search route disablement, recovery probes, and successful recovery events.'
+                )}
           </p>
         </div>
         <Button
@@ -281,13 +314,11 @@ export function ChannelModelEventLogs() {
               <SelectContent>
                 <SelectGroup>
                   <SelectItem value={ALL_EVENTS}>{t('All events')}</SelectItem>
-                  {(Object.keys(eventLabels) as ChannelModelEventType[]).map(
-                    (event) => (
-                      <SelectItem key={event} value={event}>
-                        {t(eventLabels[event])}
-                      </SelectItem>
-                    )
-                  )}
+                  {filterEvents.map((event) => (
+                    <SelectItem key={event} value={event}>
+                      {t(eventLabels[event])}
+                    </SelectItem>
+                  ))}
                 </SelectGroup>
               </SelectContent>
             </Select>

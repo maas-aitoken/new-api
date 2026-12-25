@@ -21,6 +21,7 @@ import type { ModelSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
 import { ClaudeSettingsCard } from './claude-settings-card'
 import { CapabilityGateSection } from './capability-gate-section'
+import { ChannelErrorAlertRulesSection } from './channel-error-alert-rules-section'
 import { ChannelModelCircuitBreakerSection } from './channel-model-circuit-breaker-section'
 import { GeminiSettingsCard } from './gemini-settings-card'
 import { GlobalSettingsCard } from './global-settings-card'
@@ -90,9 +91,6 @@ const MODELS_SECTIONS = [
           'monitor_setting.channel_error_threshold': settings['monitor_setting.channel_error_threshold'],
           'monitor_setting.channel_error_consecutive_threshold': settings['monitor_setting.channel_error_consecutive_threshold'],
           'monitor_setting.channel_error_status_codes': settings['monitor_setting.channel_error_status_codes'],
-          'monitor_setting.channel_error_alert_rules': settings['monitor_setting.channel_error_alert_rules'],
-          'monitor_setting.channel_error_alert_rules_enabled': settings['monitor_setting.channel_error_alert_rules_enabled'],
-          'monitor_setting.channel_error_alert_rules_allow_disable': settings['monitor_setting.channel_error_alert_rules_allow_disable'],
           'monitor_setting.channel_model_recovery_enabled': settings['monitor_setting.channel_model_recovery_enabled'],
           'monitor_setting.channel_model_recovery_success_threshold': settings['monitor_setting.channel_model_recovery_success_threshold'],
           'monitor_setting.channel_model_recovery_delay_minutes': settings['monitor_setting.channel_model_recovery_delay_minutes'],
@@ -103,6 +101,30 @@ const MODELS_SECTIONS = [
           'monitor_setting.channel_model_wecom_bot_url': settings['monitor_setting.channel_model_wecom_bot_url'],
           'monitor_setting.channel_model_wecom_bot_webhook_key_configured': settings['monitor_setting.channel_model_wecom_bot_webhook_key_configured'],
           'monitor_setting.channel_model_wecom_bot_contact': settings['monitor_setting.channel_model_wecom_bot_contact'],
+        }}
+      />
+    ),
+  },
+  {
+    id: 'channel-error-alert-rules',
+    titleKey: 'Channel error alert rules',
+    build: (settings: ModelSettings) => (
+      <ChannelErrorAlertRulesSection
+        defaultValues={{
+          'monitor_setting.channel_error_alert_rules_enabled':
+            settings['monitor_setting.channel_error_alert_rules_enabled'],
+          'monitor_setting.channel_error_alert_rules_allow_disable':
+            settings['monitor_setting.channel_error_alert_rules_allow_disable'],
+          'monitor_setting.channel_error_alert_rules':
+            settings['monitor_setting.channel_error_alert_rules'],
+          'monitor_setting.channel_error_alert_wecom_bot_enabled':
+            settings['monitor_setting.channel_error_alert_wecom_bot_enabled'],
+          'monitor_setting.channel_error_alert_wecom_bot_url':
+            settings['monitor_setting.channel_error_alert_wecom_bot_url'],
+          'monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured':
+            settings['monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured'],
+          'monitor_setting.channel_error_alert_wecom_bot_contact':
+            settings['monitor_setting.channel_error_alert_wecom_bot_contact'],
         }}
       />
     ),

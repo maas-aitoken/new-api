@@ -83,6 +83,8 @@ export type ChannelModelEventType =
   | 'probe_success'
   | 'probe_failed'
   | 'recovered'
+  | 'rule_alert'
+  | 'rule_channel_disabled'
 
 export type ChannelModelEvent = {
   id: number
@@ -104,6 +106,8 @@ export type ChannelModelEventQuery = {
   event?: ChannelModelEventType
   start_time?: number
   end_time?: number
+  /** alert_rule lists channel error alert rule events; omitted lists circuit breaker events. */
+  scope?: 'alert_rule'
 }
 
 export type ChannelModelEventsResponse = {
@@ -398,6 +402,10 @@ export type ModelSettings = {
   'monitor_setting.channel_error_alert_rules': string
   'monitor_setting.channel_error_alert_rules_enabled': boolean
   'monitor_setting.channel_error_alert_rules_allow_disable': boolean
+  'monitor_setting.channel_error_alert_wecom_bot_enabled': boolean
+  'monitor_setting.channel_error_alert_wecom_bot_url': string
+  'monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured': boolean
+  'monitor_setting.channel_error_alert_wecom_bot_contact': string
   'monitor_setting.channel_model_recovery_enabled': boolean
   'monitor_setting.channel_model_recovery_success_threshold': number
   'monitor_setting.channel_model_recovery_delay_minutes': number

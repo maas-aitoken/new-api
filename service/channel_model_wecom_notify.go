@@ -61,6 +61,16 @@ func NotifyChannelWeComBot(content string) error {
 	return sendWeComBotAlert(setting.ChannelWeComBotURL, setting.ChannelWeComBotWebhookKey, setting.ChannelWeComBotContact, content)
 }
 
+// NotifyChannelErrorAlertWeComBot sends a channel error alert rule alert with
+// the alert rule bot settings.
+func NotifyChannelErrorAlertWeComBot(content string) error {
+	setting := operation_setting.GetMonitorSetting()
+	if !setting.ChannelErrorAlertWeComBotEnabled {
+		return nil
+	}
+	return sendWeComBotAlert(setting.ChannelErrorAlertWeComBotURL, setting.ChannelErrorAlertWeComBotWebhookKey, setting.ChannelErrorAlertWeComBotContact, content)
+}
+
 // sendWeComBotAlert posts a text alert through AlertPlus. The rate limit is
 // kept per webhook key, so two notification settings that share one bot also
 // share its limit.

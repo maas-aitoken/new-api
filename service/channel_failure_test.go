@@ -165,8 +165,13 @@ func TestExcludedChannelDoesNotAccumulateFailures(t *testing.T) {
 func setupChannelErrorAlertRuleTest(t *testing.T) {
 	t.Helper()
 	setupChannelFailureTest(t)
-	operation_setting.GetMonitorSetting().ChannelErrorAlertRulesEnabled = true
-	operation_setting.GetMonitorSetting().ChannelErrorAlertRulesAllowDisable = true
+	setting := operation_setting.GetMonitorSetting()
+	setting.ChannelErrorAlertRulesEnabled = true
+	setting.ChannelErrorAlertRulesAllowDisable = true
+	// Alert rules notify through their own bot, not the channel-model one.
+	setting.ChannelErrorAlertWeComBotEnabled = true
+	setting.ChannelErrorAlertWeComBotURL = "https://alert.example/api/alarm/receive/"
+	setting.ChannelErrorAlertWeComBotWebhookKey = "rule-secret"
 	previousRuleStates := channelErrorAlertRuleStates.values
 	channelErrorAlertRuleStates.values = make(map[channelErrorAlertRuleStateKey]channelErrorAlertRuleState)
 	t.Cleanup(func() {
@@ -299,6 +304,7 @@ func TestEvaluateChannelErrorAlertRulesAlertsWithoutDisabling(t *testing.T) {
 
 	require.Eventually(t, func() bool { return sent.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
 	payload := <-received
+	assert.Equal(t, "rule-secret", payload.WebhookKey)
 	assert.Contains(t, payload.Content, "[渠道告警]")
 	assert.Contains(t, payload.Content, "region-claude")
 	assert.Contains(t, payload.Content, "claude")
