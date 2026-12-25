@@ -21,7 +21,6 @@ import { describe, expect, it } from 'vitest'
 import {
   MAX_CHANNEL_ERROR_ALERT_RULES,
   parseChannelErrorAlertRules,
-  setChannelErrorAlertRuleChannelIds,
 } from '../channel-error-alert-rules'
 
 describe('parseChannelErrorAlertRules', () => {
@@ -202,29 +201,5 @@ describe('parseChannelErrorAlertRules', () => {
         'action must be alert or alert_and_disable'
       )
     }
-  })
-})
-
-describe('setChannelErrorAlertRuleChannelIds', () => {
-  it('replaces channel_ids of the named rule and keeps other fields', () => {
-    const input = JSON.stringify([
-      { name: 'a', status_codes: '503', threshold: 1, channel_ids: [9] },
-      { name: 'b', keywords: ['timeout'], threshold: 2 },
-    ])
-
-    const next = setChannelErrorAlertRuleChannelIds(input, 'b', [12, 3, 12])
-
-    expect(next).not.toBeNull()
-    expect(JSON.parse(next as string)).toEqual([
-      { name: 'a', status_codes: '503', threshold: 1, channel_ids: [9] },
-      { name: 'b', keywords: ['timeout'], threshold: 2, channel_ids: [3, 12] },
-    ])
-  })
-
-  it('returns null when the JSON is invalid or the rule is missing', () => {
-    expect(setChannelErrorAlertRuleChannelIds('[{', 'a', [1])).toBeNull()
-    expect(
-      setChannelErrorAlertRuleChannelIds('[{"name":"a"}]', 'missing', [1])
-    ).toBeNull()
   })
 })

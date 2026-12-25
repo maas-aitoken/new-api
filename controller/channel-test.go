@@ -1111,7 +1111,7 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 		breakerCanDisable := operation_setting.IsChannelModelCircuitBreakerEnabled() &&
 			!operation_setting.IsChannelModelCircuitBreakerExcluded(channel.Id) && channel.GetAutoBan()
 		alertRuleMatched, alertRuleDisableChannel := service.EvaluateChannelErrorAlertRules(
-			channel.Id, channel.Name, testModel, newAPIError, newAPIError.ErrorWithStatusCode(), allowDisable && channel.GetAutoBan(),
+			channel.Id, channel.Name, testModel, newAPIError, newAPIError.ErrorWithStatusCode(), allowDisable && isChannelEnabled && channel.GetAutoBan(),
 		)
 		alertRuleShouldDisableChannel = alertRuleDisableChannel
 		if alertRuleMatched || alertRuleShouldDisableChannel {

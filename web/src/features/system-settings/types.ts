@@ -83,6 +83,8 @@ export type ChannelModelEventType =
   | 'probe_success'
   | 'probe_failed'
   | 'recovered'
+  | 'rule_alert'
+  | 'rule_channel_disabled'
 
 export type ChannelModelEvent = {
   id: number
@@ -104,6 +106,8 @@ export type ChannelModelEventQuery = {
   event?: ChannelModelEventType
   start_time?: number
   end_time?: number
+  /** alert_rule lists channel error alert rule events; omitted lists circuit breaker events. */
+  scope?: 'alert_rule'
 }
 
 export type ChannelModelEventsResponse = {

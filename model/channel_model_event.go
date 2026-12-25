@@ -11,7 +11,15 @@ const (
 	ChannelModelEventProbeSuccess = "probe_success"
 	ChannelModelEventProbeFailed  = "probe_failed"
 	ChannelModelEventRecovered    = "recovered"
+
+	// Channel error alert rule events share the table but are listed apart
+	// from circuit breaker events.
+	ChannelModelEventRuleAlert           = "rule_alert"
+	ChannelModelEventRuleChannelDisabled = "rule_channel_disabled"
 )
+
+// ChannelModelRuleEvents lists the event types written by channel error alert rules.
+var ChannelModelRuleEvents = []string{ChannelModelEventRuleAlert, ChannelModelEventRuleChannelDisabled}
 
 type ChannelModelEvent struct {
 	Id           int64  `json:"id" gorm:"primaryKey"`
@@ -39,10 +47,12 @@ type ChannelModelEventQuery struct {
 	ChannelId int
 	Model     string
 	Event     string
-	StartTime int64
-	EndTime   int64
-	Offset    int
-	Limit     int
+	// RuleEvents selects alert rule events instead of circuit breaker events.
+	RuleEvents bool
+	StartTime  int64
+	EndTime    int64
+	Offset     int
+	Limit      int
 }
 
 func GetChannelModelEvents(query ChannelModelEventQuery) ([]ChannelModelEvent, int64, error) {
@@ -55,6 +65,11 @@ func GetChannelModelEvents(query ChannelModelEventQuery) ([]ChannelModelEvent, i
 	}
 	if event := strings.TrimSpace(query.Event); event != "" {
 		db = db.Where("event = ?", event)
+	}
+	if query.RuleEvents {
+		db = db.Where("event IN ?", ChannelModelRuleEvents)
+	} else {
+		db = db.Where("event NOT IN ?", ChannelModelRuleEvents)
 	}
 	if query.StartTime > 0 {
 		db = db.Where("created_at >= ?", query.StartTime)
