@@ -163,21 +163,21 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	}
 	reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
 	breakerEnabled := operation_setting.IsChannelModelCircuitBreakerEnabled()
-	alertRuleMatched, alertRuleShouldDisableChannel := EvaluateChannelErrorAlertRules(
+	alertRuleMatched, alertRuleDisableReason := EvaluateChannelErrorAlertRules(
 		channelError.ChannelId, channelError.ChannelName, modelName, err, reason,
 		channelError.AutoBan,
 	)
 	modelCircuitMatched := breakerEnabled && channelError.AutoBan && modelName != "" && IsChannelModelFailureMatch(err)
-	if !alertRuleShouldDisableChannel && modelCircuitMatched {
+	if alertRuleDisableReason == "" && modelCircuitMatched {
 		if RecordChannelModelFailure(channelError.ChannelId, modelName) {
 			gopool.Go(func() {
 				DisableChannelModel(channelError.ChannelId, modelName, channelError.ChannelName, reason, err.UpstreamStatusCode(), channelError.AutoBan)
 			})
 		}
 	}
-	if alertRuleShouldDisableChannel {
+	if alertRuleDisableReason != "" {
 		gopool.Go(func() {
-			DisableChannel(channelError, reason)
+			DisableChannel(channelError, alertRuleDisableReason)
 		})
 	}
 	if !modelCircuitMatched && !alertRuleMatched && ShouldDisableChannel(err) && channelError.AutoBan {

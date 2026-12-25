@@ -1071,25 +1071,29 @@ func runChannelModelRecoveryTask(ctx context.Context, report func(processed, tot
 	return summary, nil
 }
 
-func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, testUserID int, allowDisable bool, disableThreshold int64) channelTestSummary {
-	summary := channelTestSummary{}
-	isChannelEnabled := channel.Status == common.ChannelStatusEnabled
-	testModel := ""
+// channelHealthCheckModel picks the model automatic channel probes request:
+// the channel's test model, else its first model, skipping models the
+// channel-model circuit breaker has disabled. Empty means nothing to probe.
+func channelHealthCheckModel(channel *model.Channel) string {
 	if channel.TestModel != nil {
 		candidate := strings.TrimSpace(*channel.TestModel)
 		if candidate != "" && !model.IsChannelModelDisabled(channel.Id, candidate) {
-			testModel = candidate
+			return candidate
 		}
 	}
-	if testModel == "" {
-		for _, candidate := range channel.GetModels() {
-			candidate = strings.TrimSpace(candidate)
-			if candidate != "" && !model.IsChannelModelDisabled(channel.Id, candidate) {
-				testModel = candidate
-				break
-			}
+	for _, candidate := range channel.GetModels() {
+		candidate = strings.TrimSpace(candidate)
+		if candidate != "" && !model.IsChannelModelDisabled(channel.Id, candidate) {
+			return candidate
 		}
 	}
+	return ""
+}
+
+func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, testUserID int, allowDisable bool, disableThreshold int64) channelTestSummary {
+	summary := channelTestSummary{}
+	isChannelEnabled := channel.Status == common.ChannelStatusEnabled
+	testModel := channelHealthCheckModel(channel)
 	if testModel == "" {
 		return summary
 	}
@@ -1103,21 +1107,21 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 	summary.Tested++
 
 	shouldBanChannel := false
-	alertRuleShouldDisableChannel := false
+	alertRuleDisableReason := ""
 	newAPIError := result.newAPIError
 	modelFailureThresholdReached := false
 	if newAPIError != nil {
 		shouldBanChannel = service.ShouldDisableChannel(result.newAPIError)
 		breakerCanDisable := operation_setting.IsChannelModelCircuitBreakerEnabled() &&
 			!operation_setting.IsChannelModelCircuitBreakerExcluded(channel.Id) && channel.GetAutoBan()
-		alertRuleMatched, alertRuleDisableChannel := service.EvaluateChannelErrorAlertRules(
+		alertRuleMatched, disableReason := service.EvaluateChannelErrorAlertRules(
 			channel.Id, channel.Name, testModel, newAPIError, newAPIError.ErrorWithStatusCode(), allowDisable && isChannelEnabled && channel.GetAutoBan(),
 		)
-		alertRuleShouldDisableChannel = alertRuleDisableChannel
-		if alertRuleMatched || alertRuleShouldDisableChannel {
+		alertRuleDisableReason = disableReason
+		if alertRuleMatched {
 			shouldBanChannel = false
 		}
-		if !alertRuleShouldDisableChannel {
+		if alertRuleDisableReason == "" {
 			if breakerCanDisable && service.IsChannelModelFailureMatch(newAPIError) {
 				modelFailureThresholdReached = service.RecordChannelModelFailure(channel.Id, testModel)
 				shouldBanChannel = false
@@ -1149,8 +1153,8 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 		summary.Failed++
 	}
 
-	if allowDisable && isChannelEnabled && alertRuleShouldDisableChannel && channel.GetAutoBan() {
-		service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError.ErrorWithStatusCode())
+	if allowDisable && isChannelEnabled && alertRuleDisableReason != "" && channel.GetAutoBan() {
+		service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.GetAutoBan()), alertRuleDisableReason)
 		summary.Disabled++
 	} else if allowDisable && isChannelEnabled && modelFailureThresholdReached && channel.GetAutoBan() {
 		service.DisableChannelModel(channel.Id, testModel, channel.Name, newAPIError.ErrorWithStatusCode(), newAPIError.UpstreamStatusCode(), channel.GetAutoBan())

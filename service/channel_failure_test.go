@@ -298,9 +298,9 @@ func TestEvaluateChannelErrorAlertRulesAlertsWithoutDisabling(t *testing.T) {
 	}
 	err := types.NewOpenAIError(errors.New("No available channel for model claude"), types.ErrorCodeModelNotFound, 503)
 
-	matched, shouldDisable := EvaluateChannelErrorAlertRules(101, "region-jp", "claude", err, "No available channel", true)
+	matched, disableReason := EvaluateChannelErrorAlertRules(101, "region-jp", "claude", err, "No available channel", true)
 	require.True(t, matched)
-	assert.False(t, shouldDisable)
+	assert.Empty(t, disableReason)
 
 	require.Eventually(t, func() bool { return sent.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
 	payload := <-received
@@ -332,9 +332,9 @@ func TestEvaluateChannelErrorAlertRulesFallsBackToAlertWhenDisableUnavailable(t 
 	}
 	err := types.NewOpenAIError(errors.New("pool exhausted"), types.ErrorCodeBadResponseStatusCode, 503)
 
-	matched, shouldDisable := EvaluateChannelErrorAlertRules(102, "kiro-pool", "claude", err, "pool exhausted", false)
+	matched, disableReason := EvaluateChannelErrorAlertRules(102, "kiro-pool", "claude", err, "pool exhausted", false)
 	require.True(t, matched)
-	assert.False(t, shouldDisable)
+	assert.Empty(t, disableReason)
 	require.Eventually(t, func() bool { return sent.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
 }
 
@@ -362,9 +362,9 @@ func TestEvaluateChannelErrorAlertRulesRequestsChannelDisableWhenAllowed(t *test
 	}
 	err := types.NewOpenAIError(errors.New("pool exhausted"), types.ErrorCodeBadResponseStatusCode, 503)
 
-	matched, shouldDisable := EvaluateChannelErrorAlertRules(103, "kiro-pool", "claude", err, "pool exhausted", true)
+	matched, disableReason := EvaluateChannelErrorAlertRules(103, "kiro-pool", "claude", err, "pool exhausted", true)
 	require.True(t, matched)
-	assert.True(t, shouldDisable)
+	assert.Equal(t, "[alert rule: pool-claude] pool exhausted", disableReason)
 	select {
 	case payload := <-received:
 		assert.Contains(t, payload.Content, "[渠道禁用]")
@@ -429,9 +429,9 @@ func TestEvaluateChannelErrorAlertRulesFallsBackToAlertWithoutDisableSwitch(t *t
 	}
 	err := types.NewOpenAIError(errors.New("pool exhausted"), types.ErrorCodeBadResponseStatusCode, 503)
 
-	matched, shouldDisable := EvaluateChannelErrorAlertRules(105, "kiro-pool", "claude", err, "pool exhausted", true)
+	matched, disableReason := EvaluateChannelErrorAlertRules(105, "kiro-pool", "claude", err, "pool exhausted", true)
 	require.True(t, matched)
-	assert.False(t, shouldDisable)
+	assert.Empty(t, disableReason)
 	select {
 	case payload := <-received:
 		assert.Contains(t, payload.Content, "[渠道告警]")

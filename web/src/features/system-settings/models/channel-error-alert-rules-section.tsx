@@ -30,8 +30,11 @@ import {
   FormControl,
   FormDescription,
   FormField,
+  FormItem,
   FormLabel,
+  FormMessage,
 } from '@/components/ui/form'
+import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -46,6 +49,7 @@ import { WeComBotFields } from '../components/wecom-bot-fields'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import type { UpdateOptionRequest } from '../types'
+import { safeNumberFieldProps } from '../utils/numeric-field'
 import { ChannelErrorAlertRuleRow } from './channel-error-alert-rule-row'
 import {
   DEFAULT_CHANNEL_ERROR_ALERT_RULE_COOLDOWN_MINUTES,
@@ -61,6 +65,17 @@ const ENABLED_KEY = 'monitor_setting.channel_error_alert_rules_enabled'
 const ALLOW_DISABLE_KEY =
   'monitor_setting.channel_error_alert_rules_allow_disable'
 const RULES_KEY = 'monitor_setting.channel_error_alert_rules'
+const RECOVERY_ENABLED_KEY =
+  'monitor_setting.channel_error_alert_recovery_enabled'
+const RECOVERY_SUCCESS_THRESHOLD_KEY =
+  'monitor_setting.channel_error_alert_recovery_success_threshold'
+const RECOVERY_DELAY_KEY =
+  'monitor_setting.channel_error_alert_recovery_delay_minutes'
+const RECOVERY_INTERVAL_KEY =
+  'monitor_setting.channel_error_alert_recovery_interval_minutes'
+const MAX_RECOVERY_SUCCESS_THRESHOLD = 100
+const MAX_RECOVERY_DELAY_MINUTES = 43200
+const MAX_RECOVERY_INTERVAL_MINUTES = 10080
 const BOT_ENABLED_KEY = 'monitor_setting.channel_error_alert_wecom_bot_enabled'
 const BOT_URL_KEY = 'monitor_setting.channel_error_alert_wecom_bot_url'
 const BOT_CONTACT_KEY = 'monitor_setting.channel_error_alert_wecom_bot_contact'
@@ -73,6 +88,10 @@ export type ChannelErrorAlertRulesDefaults = {
   [ENABLED_KEY]: boolean
   [ALLOW_DISABLE_KEY]: boolean
   [RULES_KEY]: string
+  [RECOVERY_ENABLED_KEY]: boolean
+  [RECOVERY_SUCCESS_THRESHOLD_KEY]: number
+  [RECOVERY_DELAY_KEY]: number
+  [RECOVERY_INTERVAL_KEY]: number
   [BOT_ENABLED_KEY]: boolean
   [BOT_URL_KEY]: string
   [BOT_CONTACT_KEY]: string
@@ -99,6 +118,22 @@ const createSchema = (
       enabled: z.boolean(),
       allow_disable: z.boolean(),
       rules: z.array(ruleSchema),
+      recovery_enabled: z.boolean(),
+      recovery_success_threshold: z.coerce
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_RECOVERY_SUCCESS_THRESHOLD),
+      recovery_delay_minutes: z.coerce
+        .number()
+        .int()
+        .min(0)
+        .max(MAX_RECOVERY_DELAY_MINUTES),
+      recovery_interval_minutes: z.coerce
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_RECOVERY_INTERVAL_MINUTES),
       bot_enabled: z.boolean(),
       bot_url: z.url(),
       bot_webhook_key: z.string().max(1024),
@@ -152,6 +187,10 @@ function buildDefaults(
     enabled: defaults[ENABLED_KEY],
     allow_disable: defaults[ALLOW_DISABLE_KEY],
     rules: parsed.ok ? parsed.rules : [],
+    recovery_enabled: defaults[RECOVERY_ENABLED_KEY],
+    recovery_success_threshold: defaults[RECOVERY_SUCCESS_THRESHOLD_KEY],
+    recovery_delay_minutes: defaults[RECOVERY_DELAY_KEY],
+    recovery_interval_minutes: defaults[RECOVERY_INTERVAL_KEY],
     bot_enabled: defaults[BOT_ENABLED_KEY],
     bot_url: defaults[BOT_URL_KEY],
     bot_webhook_key: '',
@@ -166,6 +205,10 @@ function normalize(values: AlertRulesFormValues) {
     [ENABLED_KEY]: values.enabled,
     [ALLOW_DISABLE_KEY]: values.allow_disable,
     [RULES_KEY]: parsed.ok ? parsed.normalized : '',
+    [RECOVERY_SUCCESS_THRESHOLD_KEY]: values.recovery_success_threshold,
+    [RECOVERY_DELAY_KEY]: values.recovery_delay_minutes,
+    [RECOVERY_INTERVAL_KEY]: values.recovery_interval_minutes,
+    [RECOVERY_ENABLED_KEY]: values.recovery_enabled,
     [BOT_URL_KEY]: values.bot_url.trim(),
     [BOT_CONTACT_KEY]: values.bot_contact.trim(),
     [BOT_ENABLED_KEY]: values.bot_enabled,
@@ -178,6 +221,10 @@ function normalize(values: AlertRulesFormValues) {
 // without one.
 const SAVE_ORDER = [
   RULES_KEY,
+  RECOVERY_SUCCESS_THRESHOLD_KEY,
+  RECOVERY_DELAY_KEY,
+  RECOVERY_INTERVAL_KEY,
+  RECOVERY_ENABLED_KEY,
   BOT_URL_KEY,
   BOT_CONTACT_KEY,
   BOT_WEBHOOK_KEY,
@@ -213,6 +260,8 @@ export function ChannelErrorAlertRulesSection(
   useResetForm(form, formDefaults)
   const rules = useFieldArray({ control: form.control, name: 'rules' })
   const enabled = form.watch('enabled')
+  const recoveryEnabled = form.watch('recovery_enabled')
+  const recoveryFieldsEnabled = enabled && recoveryEnabled
   const botEnabled = form.watch('bot_enabled')
   const botWebhookKeyConfigured = form.watch('bot_webhook_key_configured')
 
@@ -373,6 +422,112 @@ export function ChannelErrorAlertRulesSection(
                   {rulesError}
                 </p>
               )}
+            </div>
+
+            <Separator />
+
+            <div className='space-y-4'>
+              <div>
+                <h3 className='text-sm font-semibold'>
+                  {t('Automatic recovery')}
+                </h3>
+                <p className='text-muted-foreground mt-1 text-xs'>
+                  {t(
+                    'Probe channels disabled by alert rules and re-enable them after enough consecutive successes. Channels disabled for other reasons are not touched.'
+                  )}
+                </p>
+              </div>
+              <div className='grid gap-6 lg:grid-cols-3'>
+                <FormField
+                  control={form.control}
+                  name='recovery_enabled'
+                  render={({ field }) => (
+                    <SettingsSwitchItem className='lg:col-span-3'>
+                      <SettingsSwitchContent>
+                        <FormLabel>{t('Enable automatic recovery')}</FormLabel>
+                        <FormDescription>
+                          {t(
+                            'Recovered channels are re-enabled and their rule counters are cleared.'
+                          )}
+                        </FormDescription>
+                      </SettingsSwitchContent>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                          disabled={!enabled}
+                        />
+                      </FormControl>
+                    </SettingsSwitchItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='recovery_success_threshold'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Recovery success threshold')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1}
+                          max={MAX_RECOVERY_SUCCESS_THRESHOLD}
+                          {...safeNumberFieldProps(field)}
+                          disabled={!recoveryFieldsEnabled}
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        {t('Default: {{value}}', { value: 2 })}
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='recovery_delay_minutes'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Recovery delay (minutes)')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={0}
+                          max={MAX_RECOVERY_DELAY_MINUTES}
+                          {...safeNumberFieldProps(field)}
+                          disabled={!recoveryFieldsEnabled}
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        {t('Default: {{value}}', { value: 5 })}
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='recovery_interval_minutes'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Probe interval (minutes)')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1}
+                          max={MAX_RECOVERY_INTERVAL_MINUTES}
+                          {...safeNumberFieldProps(field)}
+                          disabled={!recoveryFieldsEnabled}
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        {t('Default: {{value}}', { value: 1 })}
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              </div>
             </div>
 
             <Separator />
