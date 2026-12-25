@@ -682,3 +682,110 @@ func TestUpdateOptionNormalizesChannelErrorAlertRules(t *testing.T) {
 	assert.Equal(t, expected, operation_setting.GetMonitorSetting().ChannelErrorAlertRules)
 	assert.Equal(t, expected, common.OptionMap["monitor_setting.channel_error_alert_rules"])
 }
+
+func TestChannelErrorAlertRecoveryReenablesOnlyRuleDisabledChannels(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	previousSetting := *operation_setting.GetMonitorSetting()
+	previousCache := common.MemoryCacheEnabled
+	t.Cleanup(func() {
+		*operation_setting.GetMonitorSetting() = previousSetting
+		common.MemoryCacheEnabled = previousCache
+	})
+	common.MemoryCacheEnabled = false
+	setting := operation_setting.GetMonitorSetting()
+	setting.ChannelErrorAlertRulesEnabled = true
+	setting.ChannelErrorAlertRecoveryEnabled = true
+	setting.ChannelErrorAlertRecoverySuccessThreshold = 2
+	setting.ChannelErrorAlertRecoveryDelayMinutes = 0
+	setting.ChannelErrorAlertRecoveryIntervalMinutes = 1
+	setting.ChannelErrorAlertWeComBotEnabled = false
+
+	disabledAt := common.GetTimestamp() - 600
+	ruleDisabled := &model.Channel{Name: "kiro-us", Key: "k1", Type: 14, Status: common.ChannelStatusAutoDisabled, Group: "default", Models: "claude",
+		OtherInfo: fmt.Sprintf(`{"status_reason":"[alert rule: kiro-429] status_code=429","status_time":%d}`, disabledAt)}
+	otherDisabled := &model.Channel{Name: "openai-main", Key: "k2", Type: 1, Status: common.ChannelStatusAutoDisabled, Group: "default", Models: "gpt",
+		OtherInfo: fmt.Sprintf(`{"status_reason":"channel failure rate 90%%","status_time":%d}`, disabledAt)}
+	require.NoError(t, db.Create(ruleDisabled).Error)
+	require.NoError(t, db.Create(otherDisabled).Error)
+
+	var probed []int
+	probe := func(_ context.Context, channel *model.Channel) (bool, string) {
+		probed = append(probed, channel.Id)
+		return true, ""
+	}
+
+	summary, err := runChannelErrorAlertRecoveryTask(context.Background(), probe, nil)
+	require.NoError(t, err)
+	assert.Equal(t, channelErrorAlertRecoverySummary{Tested: 1, Succeeded: 1}, summary)
+	assert.Equal(t, []int{ruleDisabled.Id}, probed)
+
+	// The next probe waits for the interval.
+	summary, err = runChannelErrorAlertRecoveryTask(context.Background(), probe, nil)
+	require.NoError(t, err)
+	assert.Zero(t, summary.Tested)
+
+	require.NoError(t, db.Model(&model.ChannelModelEvent{}).Where("channel_id = ?", ruleDisabled.Id).
+		Update("created_at", common.GetTimestamp()-120).Error)
+	summary, err = runChannelErrorAlertRecoveryTask(context.Background(), probe, nil)
+	require.NoError(t, err)
+	assert.Equal(t, channelErrorAlertRecoverySummary{Tested: 1, Succeeded: 1, Recovered: 1}, summary)
+
+	recovered, err := model.GetChannelById(ruleDisabled.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, recovered.Status)
+	untouched, err := model.GetChannelById(otherDisabled.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, untouched.Status)
+	events, _, err := model.GetChannelModelEvents(model.ChannelModelEventQuery{ChannelId: ruleDisabled.Id, RuleEvents: true, Limit: 20})
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	assert.Equal(t, model.ChannelModelEventRuleChannelRecovered, events[0].Event)
+	assert.Equal(t, 2, events[1].SuccessCount)
+}
+
+func TestChannelErrorAlertRecoveryRestartsCountAfterFailedProbe(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	previousSetting := *operation_setting.GetMonitorSetting()
+	t.Cleanup(func() { *operation_setting.GetMonitorSetting() = previousSetting })
+	setting := operation_setting.GetMonitorSetting()
+	setting.ChannelErrorAlertRulesEnabled = true
+	setting.ChannelErrorAlertRecoveryEnabled = true
+	setting.ChannelErrorAlertRecoverySuccessThreshold = 2
+	setting.ChannelErrorAlertRecoveryDelayMinutes = 0
+	setting.ChannelErrorAlertRecoveryIntervalMinutes = 1
+
+	disabledAt := common.GetTimestamp() - 600
+	channel := &model.Channel{Name: "kiro-us", Key: "k1", Type: 14, Status: common.ChannelStatusAutoDisabled, Group: "default", Models: "claude",
+		OtherInfo: fmt.Sprintf(`{"status_reason":"[alert rule: kiro-429] status_code=429","status_time":%d}`, disabledAt)}
+	require.NoError(t, db.Create(channel).Error)
+	results := []bool{true, false, true}
+	probe := func(_ context.Context, _ *model.Channel) (bool, string) {
+		result := results[0]
+		results = results[1:]
+		if result {
+			return true, ""
+		}
+		return false, "status_code=429"
+	}
+
+	for range 3 {
+		_, err := runChannelErrorAlertRecoveryTask(context.Background(), probe, nil)
+		require.NoError(t, err)
+		require.NoError(t, db.Model(&model.ChannelModelEvent{}).Where("channel_id = ?", channel.Id).
+			Update("created_at", common.GetTimestamp()-120).Error)
+	}
+
+	loaded, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, loaded.Status, "a failed probe restarts the success count")
+	latest, err := model.GetLatestChannelRuleEvent(channel.Id)
+	require.NoError(t, err)
+	require.NotNil(t, latest)
+	assert.Equal(t, model.ChannelModelEventRuleProbeSuccess, latest.Event)
+	assert.Equal(t, 1, latest.SuccessCount)
+
+	setting.ChannelErrorAlertRulesEnabled = false
+	summary, err := runChannelErrorAlertRecoveryTask(context.Background(), probe, nil)
+	require.NoError(t, err)
+	assert.Zero(t, summary.Tested, "nothing is probed while alert rules are off")
+}

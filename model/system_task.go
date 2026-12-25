@@ -22,6 +22,7 @@ const (
 	SystemTaskTypeLogCleanup           = "log_cleanup"
 	SystemTaskTypeChannelTest          = "channel_test"
 	SystemTaskTypeChannelModelRecovery = "channel_model_recovery"
+	SystemTaskTypeChannelAlertRecovery = "channel_error_alert_recovery"
 	SystemTaskTypeCapabilityGateClean  = "capability_gate_event_cleanup"
 	SystemTaskTypeAutoRouteLogClean    = "auto_route_log_cleanup"
 	SystemTaskTypeModelUpdate          = "model_update"

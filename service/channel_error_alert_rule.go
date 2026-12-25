@@ -17,6 +17,18 @@ import (
 
 const channelErrorAlertRuleKeyPrefix = "channel_error_alert_rule:v1"
 
+// ChannelErrorAlertRuleDisableReasonPrefix starts the status reason of every
+// channel an alert rule disables. Alert rule recovery only re-enables channels
+// whose current reason carries it, so channels disabled for other causes stay
+// with the recovery that owns them.
+const ChannelErrorAlertRuleDisableReasonPrefix = "[alert rule: "
+
+// ChannelErrorAlertRuleDisableReason builds the status reason recorded when a
+// rule disables a channel.
+func ChannelErrorAlertRuleDisableReason(ruleName string, reason string) string {
+	return ChannelErrorAlertRuleDisableReasonPrefix + ruleName + "] " + reason
+}
+
 type channelErrorAlertRuleStateKey struct {
 	ruleName  string
 	channelID int
@@ -148,11 +160,11 @@ return 0`,
 // deduplicated alerts, and reports:
 //   - matched: whether at least one alert rule matched this error (callers use
 //     this to suppress whole-channel auto-disable);
-//   - shouldDisableChannel: whether an alert_and_disable rule reached its
-//     threshold and the caller may disable the whole channel.
-func EvaluateChannelErrorAlertRules(channelID int, channelName string, modelName string, err *types.NewAPIError, reason string, canDisableChannel bool) (bool, bool) {
+//   - disableReason: non-empty when an alert_and_disable rule reached its
+//     threshold and the caller should disable the whole channel with it.
+func EvaluateChannelErrorAlertRules(channelID int, channelName string, modelName string, err *types.NewAPIError, reason string, canDisableChannel bool) (bool, string) {
 	if err == nil || !operation_setting.GetMonitorSetting().ChannelErrorAlertRulesEnabled {
-		return false, false
+		return false, ""
 	}
 	matchedRules := operation_setting.MatchChannelErrorAlertRules(channelID, err)
 	allRules := operation_setting.GetChannelErrorAlertRules()
@@ -166,18 +178,18 @@ func EvaluateChannelErrorAlertRules(channelID int, channelName string, modelName
 		}
 	}
 	if len(matchedRules) == 0 {
-		return false, false
+		return false, ""
 	}
 
 	allowDisable := operation_setting.GetMonitorSetting().ChannelErrorAlertRulesAllowDisable
-	shouldDisableChannel := false
+	disableReason := ""
 	for _, rule := range matchedRules {
 		if !RecordChannelErrorAlertRuleFailure(rule, channelID, modelName) {
 			continue
 		}
 		disablesChannel := allowDisable && rule.DisablesChannel() && canDisableChannel
-		if disablesChannel {
-			shouldDisableChannel = true
+		if disablesChannel && disableReason == "" {
+			disableReason = ChannelErrorAlertRuleDisableReason(rule.Name, reason)
 		}
 		// Disabling is logged every time; plain alerts follow the cooldown so a
 		// failing channel does not flood the event log or the bot.
@@ -194,7 +206,7 @@ func EvaluateChannelErrorAlertRules(channelID int, channelName string, modelName
 			}
 		})
 	}
-	return true, shouldDisableChannel
+	return true, disableReason
 }
 
 func recordChannelErrorAlertRuleEvent(rule operation_setting.ChannelErrorAlertRule, channelID int, channelName string, modelName string, statusCode int, reason string, disablesChannel bool) {

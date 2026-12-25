@@ -77,6 +77,9 @@ const eventVariants: Record<
   recovered: 'success',
   rule_alert: 'warning',
   rule_channel_disabled: 'danger',
+  rule_probe_success: 'info',
+  rule_probe_failed: 'danger',
+  rule_channel_recovered: 'success',
 }
 
 const eventLabels: Record<ChannelModelEventType, string> = {
@@ -86,6 +89,9 @@ const eventLabels: Record<ChannelModelEventType, string> = {
   recovered: 'Route recovered',
   rule_alert: 'Rule alert',
   rule_channel_disabled: 'Channel disabled by rule',
+  rule_probe_success: 'Recovery probe succeeded',
+  rule_probe_failed: 'Recovery probe failed',
+  rule_channel_recovered: 'Channel recovered',
 }
 
 const circuitBreakerEvents: ChannelModelEventType[] = [
@@ -97,6 +103,9 @@ const circuitBreakerEvents: ChannelModelEventType[] = [
 const alertRuleEvents: ChannelModelEventType[] = [
   'rule_alert',
   'rule_channel_disabled',
+  'rule_probe_success',
+  'rule_probe_failed',
+  'rule_channel_recovered',
 ]
 
 type ChannelModelEventLogsProps = {
@@ -192,9 +201,7 @@ export function ChannelModelEventLogs(props: ChannelModelEventLogsProps) {
               <TableHead>{t('Model')}</TableHead>
               <TableHead>{t('Event')}</TableHead>
               <TableHead>{t('Status code')}</TableHead>
-              {!isAlertRule && (
-                <TableHead>{t('Consecutive successes')}</TableHead>
-              )}
+              <TableHead>{t('Consecutive successes')}</TableHead>
               <TableHead className='min-w-[260px]'>{t('Reason')}</TableHead>
             </TableRow>
           </TableHeader>
@@ -217,9 +224,7 @@ export function ChannelModelEventLogs(props: ChannelModelEventLogsProps) {
                   />
                 </TableCell>
                 <TableCell>{event.status_code || '-'}</TableCell>
-                {!isAlertRule && (
-                  <TableCell>{event.success_count}</TableCell>
-                )}
+                <TableCell>{event.success_count}</TableCell>
                 <TableCell
                   className='max-w-[360px] truncate'
                   title={event.reason || undefined}
@@ -245,7 +250,9 @@ export function ChannelModelEventLogs(props: ChannelModelEventLogsProps) {
           </h3>
           <p className='text-muted-foreground mt-0.5 text-xs'>
             {isAlertRule
-              ? t('Search alerts sent and channels disabled by alert rules.')
+              ? t(
+                  'Search rule alerts, channels disabled by rules, recovery probes, and recoveries.'
+                )
               : t(
                   'Search route disablement, recovery probes, and successful recovery events.'
                 )}
@@ -268,7 +275,12 @@ export function ChannelModelEventLogs(props: ChannelModelEventLogsProps) {
       </div>
 
       <div className='space-y-4 p-4 sm:p-5'>
-        <div className='grid gap-3 md:grid-cols-2 xl:grid-cols-5'>
+        <div
+          className={cn(
+            'grid gap-3 md:grid-cols-2',
+            isAlertRule ? 'xl:grid-cols-4' : 'xl:grid-cols-5'
+          )}
+        >
           <div className='space-y-1.5'>
             <Label htmlFor='event-channel-id'>{t('Channel ID')}</Label>
             <Input
@@ -284,19 +296,21 @@ export function ChannelModelEventLogs(props: ChannelModelEventLogsProps) {
               }
             />
           </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='event-model'>{t('Model')}</Label>
-            <Input
-              id='event-model'
-              value={draft.model}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  model: event.target.value,
-                }))
-              }
-            />
-          </div>
+          {!isAlertRule && (
+            <div className='space-y-1.5'>
+              <Label htmlFor='event-model'>{t('Model')}</Label>
+              <Input
+                id='event-model'
+                value={draft.model}
+                onChange={(event) =>
+                  setDraft((current) => ({
+                    ...current,
+                    model: event.target.value,
+                  }))
+                }
+              />
+            </div>
+          )}
           <div className='space-y-1.5'>
             <Label htmlFor='event-type'>{t('Event')}</Label>
             <Select

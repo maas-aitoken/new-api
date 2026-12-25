@@ -178,6 +178,9 @@ func TestProcessChannelErrorAlertAndDisableRuleDisablesWholeChannel(t *testing.T
 		loaded, err := model.GetChannelById(channel.Id, true)
 		return err == nil && loaded.Status == common.ChannelStatusAutoDisabled
 	}, 2*time.Second, 10*time.Millisecond)
+	loaded, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(loaded.GetOtherInfo()["status_reason"].(string), "[alert rule: pool-claude] "))
 	var modelStatusCount int64
 	require.NoError(t, model.DB.Model(&model.ChannelModelStatus{}).Where("channel_id = ?", channel.Id).Count(&modelStatusCount).Error)
 	assert.Zero(t, modelStatusCount)

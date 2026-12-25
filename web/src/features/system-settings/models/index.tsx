@@ -91,6 +91,10 @@ const defaultModelSettings: ModelSettings = {
   'monitor_setting.channel_error_alert_rules': '',
   'monitor_setting.channel_error_alert_rules_enabled': false,
   'monitor_setting.channel_error_alert_rules_allow_disable': false,
+  'monitor_setting.channel_error_alert_recovery_enabled': false,
+  'monitor_setting.channel_error_alert_recovery_success_threshold': 2,
+  'monitor_setting.channel_error_alert_recovery_delay_minutes': 5,
+  'monitor_setting.channel_error_alert_recovery_interval_minutes': 1,
   'monitor_setting.channel_error_alert_wecom_bot_enabled': false,
   'monitor_setting.channel_error_alert_wecom_bot_url':
     'https://alertplus.intsig.net/api/alarm/receive/',

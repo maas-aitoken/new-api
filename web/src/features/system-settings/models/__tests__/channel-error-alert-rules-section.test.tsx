@@ -65,6 +65,10 @@ function renderSection(enabled: boolean, rules = '') {
           'monitor_setting.channel_error_alert_rules_enabled': enabled,
           'monitor_setting.channel_error_alert_rules_allow_disable': false,
           'monitor_setting.channel_error_alert_rules': rules,
+          'monitor_setting.channel_error_alert_recovery_enabled': false,
+          'monitor_setting.channel_error_alert_recovery_success_threshold': 2,
+          'monitor_setting.channel_error_alert_recovery_delay_minutes': 5,
+          'monitor_setting.channel_error_alert_recovery_interval_minutes': 1,
           'monitor_setting.channel_error_alert_wecom_bot_enabled': false,
           'monitor_setting.channel_error_alert_wecom_bot_url':
             'https://alertplus.intsig.net/api/alarm/receive/',
@@ -225,6 +229,49 @@ describe('ChannelErrorAlertRulesSection', () => {
       )
     ).toBeInTheDocument()
     expect(updateSystemOption).not.toHaveBeenCalled()
+
+    queryClient.clear()
+  })
+
+  it('saves recovery settings before turning recovery on', async () => {
+    const user = userEvent.setup()
+    const queryClient = renderSection(true)
+
+    await user.click(
+      screen.getByRole('switch', { name: 'Enable automatic recovery' })
+    )
+    fireEvent.change(screen.getByLabelText('Recovery success threshold'), {
+      target: { value: '3' },
+    })
+    submitForm()
+
+    await waitFor(() => {
+      expect(updateSystemOption).toHaveBeenCalledTimes(2)
+    })
+    expect(
+      vi.mocked(updateSystemOption).mock.calls.map(([call]) => call)
+    ).toEqual([
+      {
+        key: 'monitor_setting.channel_error_alert_recovery_success_threshold',
+        value: 3,
+      },
+      {
+        key: 'monitor_setting.channel_error_alert_recovery_enabled',
+        value: true,
+      },
+    ])
+
+    queryClient.clear()
+  })
+
+  it('hides the model filter on the alert rule log', async () => {
+    const user = userEvent.setup()
+    const queryClient = renderSection(true)
+
+    await user.click(screen.getByRole('tab', { name: 'Log Query' }))
+
+    expect(await screen.findByLabelText('Channel ID')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Model')).not.toBeInTheDocument()
 
     queryClient.clear()
   })

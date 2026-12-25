@@ -117,6 +117,14 @@ const MODELS_SECTIONS = [
             settings['monitor_setting.channel_error_alert_rules_allow_disable'],
           'monitor_setting.channel_error_alert_rules':
             settings['monitor_setting.channel_error_alert_rules'],
+          'monitor_setting.channel_error_alert_recovery_enabled':
+            settings['monitor_setting.channel_error_alert_recovery_enabled'],
+          'monitor_setting.channel_error_alert_recovery_success_threshold':
+            settings['monitor_setting.channel_error_alert_recovery_success_threshold'],
+          'monitor_setting.channel_error_alert_recovery_delay_minutes':
+            settings['monitor_setting.channel_error_alert_recovery_delay_minutes'],
+          'monitor_setting.channel_error_alert_recovery_interval_minutes':
+            settings['monitor_setting.channel_error_alert_recovery_interval_minutes'],
           'monitor_setting.channel_error_alert_wecom_bot_enabled':
             settings['monitor_setting.channel_error_alert_wecom_bot_enabled'],
           'monitor_setting.channel_error_alert_wecom_bot_url':

@@ -85,6 +85,9 @@ export type ChannelModelEventType =
   | 'recovered'
   | 'rule_alert'
   | 'rule_channel_disabled'
+  | 'rule_probe_success'
+  | 'rule_probe_failed'
+  | 'rule_channel_recovered'
 
 export type ChannelModelEvent = {
   id: number
@@ -402,6 +405,10 @@ export type ModelSettings = {
   'monitor_setting.channel_error_alert_rules': string
   'monitor_setting.channel_error_alert_rules_enabled': boolean
   'monitor_setting.channel_error_alert_rules_allow_disable': boolean
+  'monitor_setting.channel_error_alert_recovery_enabled': boolean
+  'monitor_setting.channel_error_alert_recovery_success_threshold': number
+  'monitor_setting.channel_error_alert_recovery_delay_minutes': number
+  'monitor_setting.channel_error_alert_recovery_interval_minutes': number
   'monitor_setting.channel_error_alert_wecom_bot_enabled': boolean
   'monitor_setting.channel_error_alert_wecom_bot_url': string
   'monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured': boolean

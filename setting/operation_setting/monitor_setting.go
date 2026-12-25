@@ -12,37 +12,43 @@ import (
 )
 
 type MonitorSetting struct {
-	AutoTestChannelEnabled               bool    `json:"auto_test_channel_enabled"`
-	AutoTestChannelMinutes               float64 `json:"auto_test_channel_minutes"`
-	ChannelTestMode                      string  `json:"channel_test_mode"`
-	ChannelTestConcurrency               int     `json:"channel_test_concurrency"`
-	ChannelModelCircuitBreakerEnabled    bool    `json:"channel_model_circuit_breaker_enabled"`
-	ChannelModelExcludedChannelIDs       string  `json:"channel_model_excluded_channel_ids"`
-	ChannelErrorWindowMinutes            int     `json:"channel_error_window_minutes"`
-	ChannelErrorThreshold                int     `json:"channel_error_threshold"`
-	ChannelErrorConsecutiveThreshold     int     `json:"channel_error_consecutive_threshold"`
-	ChannelErrorStatusCodes              string  `json:"channel_error_status_codes"`
-	ChannelErrorAlertRules               string  `json:"channel_error_alert_rules"`
-	ChannelErrorAlertRulesEnabled        bool    `json:"channel_error_alert_rules_enabled"`
-	ChannelErrorAlertRulesAllowDisable   bool    `json:"channel_error_alert_rules_allow_disable"`
-	ChannelModelRecoveryEnabled          bool    `json:"channel_model_recovery_enabled"`
-	ChannelModelRecoverySuccessThreshold int     `json:"channel_model_recovery_success_threshold"`
-	ChannelModelRecoveryDelayMinutes     int     `json:"channel_model_recovery_delay_minutes"`
-	ChannelModelRecoveryIntervalMinutes  int     `json:"channel_model_recovery_interval_minutes"`
-	ChannelModelRecoveryConcurrency      int     `json:"channel_model_recovery_concurrency"`
-	ChannelModelEventRetentionDays       int     `json:"channel_model_event_retention_days"`
-	ChannelModelWeComBotEnabled          bool    `json:"channel_model_wecom_bot_enabled"`
-	ChannelModelWeComBotURL              string  `json:"channel_model_wecom_bot_url"`
-	ChannelModelWeComBotWebhookKey       string  `json:"channel_model_wecom_bot_webhook_key"`
-	ChannelModelWeComBotContact          string  `json:"channel_model_wecom_bot_contact"`
-	ChannelWeComBotEnabled               bool    `json:"channel_wecom_bot_enabled"`
-	ChannelWeComBotURL                   string  `json:"channel_wecom_bot_url"`
-	ChannelWeComBotWebhookKey            string  `json:"channel_wecom_bot_webhook_key"`
-	ChannelWeComBotContact               string  `json:"channel_wecom_bot_contact"`
-	ChannelErrorAlertWeComBotEnabled     bool    `json:"channel_error_alert_wecom_bot_enabled"`
-	ChannelErrorAlertWeComBotURL         string  `json:"channel_error_alert_wecom_bot_url"`
-	ChannelErrorAlertWeComBotWebhookKey  string  `json:"channel_error_alert_wecom_bot_webhook_key"`
-	ChannelErrorAlertWeComBotContact     string  `json:"channel_error_alert_wecom_bot_contact"`
+	AutoTestChannelEnabled             bool    `json:"auto_test_channel_enabled"`
+	AutoTestChannelMinutes             float64 `json:"auto_test_channel_minutes"`
+	ChannelTestMode                    string  `json:"channel_test_mode"`
+	ChannelTestConcurrency             int     `json:"channel_test_concurrency"`
+	ChannelModelCircuitBreakerEnabled  bool    `json:"channel_model_circuit_breaker_enabled"`
+	ChannelModelExcludedChannelIDs     string  `json:"channel_model_excluded_channel_ids"`
+	ChannelErrorWindowMinutes          int     `json:"channel_error_window_minutes"`
+	ChannelErrorThreshold              int     `json:"channel_error_threshold"`
+	ChannelErrorConsecutiveThreshold   int     `json:"channel_error_consecutive_threshold"`
+	ChannelErrorStatusCodes            string  `json:"channel_error_status_codes"`
+	ChannelErrorAlertRules             string  `json:"channel_error_alert_rules"`
+	ChannelErrorAlertRulesEnabled      bool    `json:"channel_error_alert_rules_enabled"`
+	ChannelErrorAlertRulesAllowDisable bool    `json:"channel_error_alert_rules_allow_disable"`
+	// Recovery probes channels disabled by alert rules and re-enables them
+	// after enough consecutive successful probes.
+	ChannelErrorAlertRecoveryEnabled          bool   `json:"channel_error_alert_recovery_enabled"`
+	ChannelErrorAlertRecoverySuccessThreshold int    `json:"channel_error_alert_recovery_success_threshold"`
+	ChannelErrorAlertRecoveryDelayMinutes     int    `json:"channel_error_alert_recovery_delay_minutes"`
+	ChannelErrorAlertRecoveryIntervalMinutes  int    `json:"channel_error_alert_recovery_interval_minutes"`
+	ChannelModelRecoveryEnabled               bool   `json:"channel_model_recovery_enabled"`
+	ChannelModelRecoverySuccessThreshold      int    `json:"channel_model_recovery_success_threshold"`
+	ChannelModelRecoveryDelayMinutes          int    `json:"channel_model_recovery_delay_minutes"`
+	ChannelModelRecoveryIntervalMinutes       int    `json:"channel_model_recovery_interval_minutes"`
+	ChannelModelRecoveryConcurrency           int    `json:"channel_model_recovery_concurrency"`
+	ChannelModelEventRetentionDays            int    `json:"channel_model_event_retention_days"`
+	ChannelModelWeComBotEnabled               bool   `json:"channel_model_wecom_bot_enabled"`
+	ChannelModelWeComBotURL                   string `json:"channel_model_wecom_bot_url"`
+	ChannelModelWeComBotWebhookKey            string `json:"channel_model_wecom_bot_webhook_key"`
+	ChannelModelWeComBotContact               string `json:"channel_model_wecom_bot_contact"`
+	ChannelWeComBotEnabled                    bool   `json:"channel_wecom_bot_enabled"`
+	ChannelWeComBotURL                        string `json:"channel_wecom_bot_url"`
+	ChannelWeComBotWebhookKey                 string `json:"channel_wecom_bot_webhook_key"`
+	ChannelWeComBotContact                    string `json:"channel_wecom_bot_contact"`
+	ChannelErrorAlertWeComBotEnabled          bool   `json:"channel_error_alert_wecom_bot_enabled"`
+	ChannelErrorAlertWeComBotURL              string `json:"channel_error_alert_wecom_bot_url"`
+	ChannelErrorAlertWeComBotWebhookKey       string `json:"channel_error_alert_wecom_bot_webhook_key"`
+	ChannelErrorAlertWeComBotContact          string `json:"channel_error_alert_wecom_bot_contact"`
 }
 
 const (
@@ -75,37 +81,41 @@ const (
 
 // 默认配置
 var monitorSetting = MonitorSetting{
-	AutoTestChannelEnabled:               false,
-	AutoTestChannelMinutes:               10,
-	ChannelTestMode:                      ChannelTestModeScheduledAll,
-	ChannelTestConcurrency:               DefaultChannelTestConcurrency,
-	ChannelModelCircuitBreakerEnabled:    DefaultChannelModelCircuitBreakerEnabled,
-	ChannelModelExcludedChannelIDs:       "",
-	ChannelErrorWindowMinutes:            DefaultChannelErrorWindowMinutes,
-	ChannelErrorThreshold:                DefaultChannelErrorThreshold,
-	ChannelErrorConsecutiveThreshold:     DefaultChannelErrorConsecutiveThreshold,
-	ChannelErrorStatusCodes:              DefaultChannelErrorStatusCodes,
-	ChannelErrorAlertRules:               "",
-	ChannelErrorAlertRulesEnabled:        false,
-	ChannelErrorAlertRulesAllowDisable:   false,
-	ChannelModelRecoveryEnabled:          DefaultChannelModelRecoveryEnabled,
-	ChannelModelRecoverySuccessThreshold: DefaultChannelModelRecoverySuccessThreshold,
-	ChannelModelRecoveryDelayMinutes:     DefaultChannelModelRecoveryDelayMinutes,
-	ChannelModelRecoveryIntervalMinutes:  DefaultChannelModelRecoveryIntervalMinutes,
-	ChannelModelRecoveryConcurrency:      DefaultChannelModelRecoveryConcurrency,
-	ChannelModelEventRetentionDays:       DefaultChannelModelEventRetentionDays,
-	ChannelModelWeComBotEnabled:          false,
-	ChannelModelWeComBotURL:              DefaultChannelModelWeComBotURL,
-	ChannelModelWeComBotWebhookKey:       "",
-	ChannelModelWeComBotContact:          "",
-	ChannelWeComBotEnabled:               false,
-	ChannelWeComBotURL:                   DefaultChannelModelWeComBotURL,
-	ChannelWeComBotWebhookKey:            "",
-	ChannelWeComBotContact:               "",
-	ChannelErrorAlertWeComBotEnabled:     false,
-	ChannelErrorAlertWeComBotURL:         DefaultChannelModelWeComBotURL,
-	ChannelErrorAlertWeComBotWebhookKey:  "",
-	ChannelErrorAlertWeComBotContact:     "",
+	AutoTestChannelEnabled:                    false,
+	AutoTestChannelMinutes:                    10,
+	ChannelTestMode:                           ChannelTestModeScheduledAll,
+	ChannelTestConcurrency:                    DefaultChannelTestConcurrency,
+	ChannelModelCircuitBreakerEnabled:         DefaultChannelModelCircuitBreakerEnabled,
+	ChannelModelExcludedChannelIDs:            "",
+	ChannelErrorWindowMinutes:                 DefaultChannelErrorWindowMinutes,
+	ChannelErrorThreshold:                     DefaultChannelErrorThreshold,
+	ChannelErrorConsecutiveThreshold:          DefaultChannelErrorConsecutiveThreshold,
+	ChannelErrorStatusCodes:                   DefaultChannelErrorStatusCodes,
+	ChannelErrorAlertRules:                    "",
+	ChannelErrorAlertRulesEnabled:             false,
+	ChannelErrorAlertRulesAllowDisable:        false,
+	ChannelErrorAlertRecoveryEnabled:          false,
+	ChannelErrorAlertRecoverySuccessThreshold: DefaultChannelModelRecoverySuccessThreshold,
+	ChannelErrorAlertRecoveryDelayMinutes:     DefaultChannelModelRecoveryDelayMinutes,
+	ChannelErrorAlertRecoveryIntervalMinutes:  DefaultChannelModelRecoveryIntervalMinutes,
+	ChannelModelRecoveryEnabled:               DefaultChannelModelRecoveryEnabled,
+	ChannelModelRecoverySuccessThreshold:      DefaultChannelModelRecoverySuccessThreshold,
+	ChannelModelRecoveryDelayMinutes:          DefaultChannelModelRecoveryDelayMinutes,
+	ChannelModelRecoveryIntervalMinutes:       DefaultChannelModelRecoveryIntervalMinutes,
+	ChannelModelRecoveryConcurrency:           DefaultChannelModelRecoveryConcurrency,
+	ChannelModelEventRetentionDays:            DefaultChannelModelEventRetentionDays,
+	ChannelModelWeComBotEnabled:               false,
+	ChannelModelWeComBotURL:                   DefaultChannelModelWeComBotURL,
+	ChannelModelWeComBotWebhookKey:            "",
+	ChannelModelWeComBotContact:               "",
+	ChannelWeComBotEnabled:                    false,
+	ChannelWeComBotURL:                        DefaultChannelModelWeComBotURL,
+	ChannelWeComBotWebhookKey:                 "",
+	ChannelWeComBotContact:                    "",
+	ChannelErrorAlertWeComBotEnabled:          false,
+	ChannelErrorAlertWeComBotURL:              DefaultChannelModelWeComBotURL,
+	ChannelErrorAlertWeComBotWebhookKey:       "",
+	ChannelErrorAlertWeComBotContact:          "",
 }
 
 var excludedChannelIDCache = struct {

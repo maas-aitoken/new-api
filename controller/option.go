@@ -227,7 +227,7 @@ func UpdateOption(c *gin.Context) {
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
 	switch option.Key {
-	case "monitor_setting.channel_model_circuit_breaker_enabled", "monitor_setting.channel_model_recovery_enabled", "monitor_setting.channel_error_alert_rules_enabled", "monitor_setting.channel_error_alert_rules_allow_disable":
+	case "monitor_setting.channel_model_circuit_breaker_enabled", "monitor_setting.channel_model_recovery_enabled", "monitor_setting.channel_error_alert_rules_enabled", "monitor_setting.channel_error_alert_rules_allow_disable", "monitor_setting.channel_error_alert_recovery_enabled":
 		if _, parseErr := strconv.ParseBool(option.Value.(string)); parseErr != nil {
 			common.ApiErrorMsg(c, "渠道模型熔断开关必须是布尔值")
 			return
@@ -291,13 +291,13 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 		option.Value = value
-	case "monitor_setting.channel_error_window_minutes", "monitor_setting.channel_model_recovery_success_threshold", "monitor_setting.channel_model_recovery_interval_minutes", "monitor_setting.channel_model_recovery_concurrency", "monitor_setting.channel_model_event_retention_days":
+	case "monitor_setting.channel_error_window_minutes", "monitor_setting.channel_model_recovery_success_threshold", "monitor_setting.channel_model_recovery_interval_minutes", "monitor_setting.channel_model_recovery_concurrency", "monitor_setting.channel_model_event_retention_days", "monitor_setting.channel_error_alert_recovery_success_threshold", "monitor_setting.channel_error_alert_recovery_interval_minutes":
 		value, parseErr := strconv.Atoi(option.Value.(string))
 		if parseErr != nil || value < 1 {
 			common.ApiErrorMsg(c, "该配置必须是正整数")
 			return
 		}
-	case "monitor_setting.channel_error_threshold", "monitor_setting.channel_error_consecutive_threshold", "monitor_setting.channel_model_recovery_delay_minutes":
+	case "monitor_setting.channel_error_threshold", "monitor_setting.channel_error_consecutive_threshold", "monitor_setting.channel_model_recovery_delay_minutes", "monitor_setting.channel_error_alert_recovery_delay_minutes":
 		value, parseErr := strconv.Atoi(option.Value.(string))
 		if parseErr != nil || value < 0 {
 			common.ApiErrorMsg(c, "该配置必须是非负整数")
