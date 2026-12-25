@@ -42,8 +42,10 @@ import {
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
+import { WeComBotFields } from '../components/wecom-bot-fields'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import type { UpdateOptionRequest } from '../types'
 import { ChannelErrorAlertRuleRow } from './channel-error-alert-rule-row'
 import {
   DEFAULT_CHANNEL_ERROR_ALERT_RULE_COOLDOWN_MINUTES,
@@ -59,11 +61,22 @@ const ENABLED_KEY = 'monitor_setting.channel_error_alert_rules_enabled'
 const ALLOW_DISABLE_KEY =
   'monitor_setting.channel_error_alert_rules_allow_disable'
 const RULES_KEY = 'monitor_setting.channel_error_alert_rules'
+const BOT_ENABLED_KEY = 'monitor_setting.channel_error_alert_wecom_bot_enabled'
+const BOT_URL_KEY = 'monitor_setting.channel_error_alert_wecom_bot_url'
+const BOT_CONTACT_KEY = 'monitor_setting.channel_error_alert_wecom_bot_contact'
+const BOT_WEBHOOK_KEY =
+  'monitor_setting.channel_error_alert_wecom_bot_webhook_key'
+const BOT_WEBHOOK_KEY_CONFIGURED =
+  'monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured'
 
 export type ChannelErrorAlertRulesDefaults = {
   [ENABLED_KEY]: boolean
   [ALLOW_DISABLE_KEY]: boolean
   [RULES_KEY]: string
+  [BOT_ENABLED_KEY]: boolean
+  [BOT_URL_KEY]: string
+  [BOT_CONTACT_KEY]: string
+  [BOT_WEBHOOK_KEY_CONFIGURED]: boolean
 }
 
 const ruleSchema = z.object({
@@ -86,8 +99,24 @@ const createSchema = (
       enabled: z.boolean(),
       allow_disable: z.boolean(),
       rules: z.array(ruleSchema),
+      bot_enabled: z.boolean(),
+      bot_url: z.url(),
+      bot_webhook_key: z.string().max(1024),
+      bot_webhook_key_configured: z.boolean(),
+      bot_contact: z.string().max(2048),
     })
     .superRefine((values, ctx) => {
+      if (
+        values.bot_enabled &&
+        !values.bot_webhook_key.trim() &&
+        !values.bot_webhook_key_configured
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['bot_webhook_key'],
+          message: t('Webhook Key is required before enabling notifications'),
+        })
+      }
       const parsed = parseChannelErrorAlertRules(JSON.stringify(values.rules))
       if (parsed.ok) return
       const index = parsed.error.index
@@ -123,6 +152,11 @@ function buildDefaults(
     enabled: defaults[ENABLED_KEY],
     allow_disable: defaults[ALLOW_DISABLE_KEY],
     rules: parsed.ok ? parsed.rules : [],
+    bot_enabled: defaults[BOT_ENABLED_KEY],
+    bot_url: defaults[BOT_URL_KEY],
+    bot_webhook_key: '',
+    bot_webhook_key_configured: defaults[BOT_WEBHOOK_KEY_CONFIGURED],
+    bot_contact: defaults[BOT_CONTACT_KEY],
   }
 }
 
@@ -132,8 +166,25 @@ function normalize(values: AlertRulesFormValues) {
     [ENABLED_KEY]: values.enabled,
     [ALLOW_DISABLE_KEY]: values.allow_disable,
     [RULES_KEY]: parsed.ok ? parsed.normalized : '',
+    [BOT_URL_KEY]: values.bot_url.trim(),
+    [BOT_CONTACT_KEY]: values.bot_contact.trim(),
+    [BOT_ENABLED_KEY]: values.bot_enabled,
   }
 }
+
+// Saved first to last: rules and bot settings before the switches that put
+// them to use, so a switch never turns on against stale settings, and the bot
+// key before the bot switch because the server refuses to enable a bot
+// without one.
+const SAVE_ORDER = [
+  RULES_KEY,
+  BOT_URL_KEY,
+  BOT_CONTACT_KEY,
+  BOT_WEBHOOK_KEY,
+  BOT_ENABLED_KEY,
+  ALLOW_DISABLE_KEY,
+  ENABLED_KEY,
+] as const
 
 type NormalizedValues = ReturnType<typeof normalize>
 
@@ -162,26 +213,32 @@ export function ChannelErrorAlertRulesSection(
   useResetForm(form, formDefaults)
   const rules = useFieldArray({ control: form.control, name: 'rules' })
   const enabled = form.watch('enabled')
+  const botEnabled = form.watch('bot_enabled')
+  const botWebhookKeyConfigured = form.watch('bot_webhook_key_configured')
 
   const onSubmit = async (values: AlertRulesFormValues) => {
     const normalized = normalize(values)
-    const changedKeys = (
-      Object.keys(normalized) as Array<keyof NormalizedValues>
-    ).filter((key) => normalized[key] !== baselineRef.current[key])
-    if (changedKeys.length === 0) {
+    const webhookKey = values.bot_webhook_key.trim()
+    const updates = SAVE_ORDER.flatMap((key): UpdateOptionRequest[] => {
+      if (key === BOT_WEBHOOK_KEY) {
+        return webhookKey ? [{ key, value: webhookKey }] : []
+      }
+      return normalized[key] === baselineRef.current[key]
+        ? []
+        : [{ key, value: normalized[key] }]
+    })
+    if (updates.length === 0) {
       toast.info(t('No changes to save'))
       return
     }
-    // Save the rules before turning the feature on, so enabling never runs
-    // against the previous rule set.
-    const ordered = [
-      ...changedKeys.filter((key) => key === RULES_KEY),
-      ...changedKeys.filter((key) => key !== RULES_KEY),
-    ]
-    for (const key of ordered) {
-      await updateOption.mutateAsync({ key, value: normalized[key] })
+    for (const update of updates) {
+      await updateOption.mutateAsync(update)
     }
     baselineRef.current = normalized
+    if (webhookKey) {
+      form.setValue('bot_webhook_key', '')
+      form.setValue('bot_webhook_key_configured', true)
+    }
   }
 
   const rulesError =
@@ -316,6 +373,32 @@ export function ChannelErrorAlertRulesSection(
                   {rulesError}
                 </p>
               )}
+            </div>
+
+            <Separator />
+
+            <div className='space-y-4'>
+              <div>
+                <h3 className='text-sm font-semibold'>
+                  {t('WeCom bot notifications')}
+                </h3>
+                <p className='text-muted-foreground mt-1 text-xs'>
+                  {t(
+                    'Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.'
+                  )}
+                </p>
+              </div>
+              <WeComBotFields
+                control={form.control}
+                names={{
+                  enabled: 'bot_enabled',
+                  url: 'bot_url',
+                  webhookKey: 'bot_webhook_key',
+                  contact: 'bot_contact',
+                }}
+                enabled={botEnabled}
+                webhookKeyConfigured={botWebhookKeyConfigured}
+              />
             </div>
           </SettingsForm>
         </Form>

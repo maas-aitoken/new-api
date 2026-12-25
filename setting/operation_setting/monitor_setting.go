@@ -39,6 +39,10 @@ type MonitorSetting struct {
 	ChannelWeComBotURL                   string  `json:"channel_wecom_bot_url"`
 	ChannelWeComBotWebhookKey            string  `json:"channel_wecom_bot_webhook_key"`
 	ChannelWeComBotContact               string  `json:"channel_wecom_bot_contact"`
+	ChannelErrorAlertWeComBotEnabled     bool    `json:"channel_error_alert_wecom_bot_enabled"`
+	ChannelErrorAlertWeComBotURL         string  `json:"channel_error_alert_wecom_bot_url"`
+	ChannelErrorAlertWeComBotWebhookKey  string  `json:"channel_error_alert_wecom_bot_webhook_key"`
+	ChannelErrorAlertWeComBotContact     string  `json:"channel_error_alert_wecom_bot_contact"`
 }
 
 const (
@@ -98,6 +102,10 @@ var monitorSetting = MonitorSetting{
 	ChannelWeComBotURL:                   DefaultChannelModelWeComBotURL,
 	ChannelWeComBotWebhookKey:            "",
 	ChannelWeComBotContact:               "",
+	ChannelErrorAlertWeComBotEnabled:     false,
+	ChannelErrorAlertWeComBotURL:         DefaultChannelModelWeComBotURL,
+	ChannelErrorAlertWeComBotWebhookKey:  "",
+	ChannelErrorAlertWeComBotContact:     "",
 }
 
 var excludedChannelIDCache = struct {

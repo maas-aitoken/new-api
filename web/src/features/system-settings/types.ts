@@ -402,6 +402,10 @@ export type ModelSettings = {
   'monitor_setting.channel_error_alert_rules': string
   'monitor_setting.channel_error_alert_rules_enabled': boolean
   'monitor_setting.channel_error_alert_rules_allow_disable': boolean
+  'monitor_setting.channel_error_alert_wecom_bot_enabled': boolean
+  'monitor_setting.channel_error_alert_wecom_bot_url': string
+  'monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured': boolean
+  'monitor_setting.channel_error_alert_wecom_bot_contact': string
   'monitor_setting.channel_model_recovery_enabled': boolean
   'monitor_setting.channel_model_recovery_success_threshold': number
   'monitor_setting.channel_model_recovery_delay_minutes': number

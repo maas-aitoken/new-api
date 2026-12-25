@@ -31,6 +31,7 @@
     "{{count}} channels selected": "Đã chọn {{count}} kênh",
     "Rule alert": "Cảnh báo theo quy tắc",
     "Channel disabled by rule": "Kênh bị quy tắc vô hiệu hóa",
+    "Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.": "Gửi cảnh báo theo quy tắc và thông báo kênh bị quy tắc vô hiệu hóa. Bot này được cấu hình riêng với bot sức khỏe kênh và bot ngắt mạch kênh-mô hình.",
     "Channel error alert rules": "Quy tắc cảnh báo lỗi kênh",
     "Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.": "Khớp mã trạng thái và từ khóa phản hồi từ thượng nguồn theo kênh. Quy tắc alert chỉ gửi thông báo; quy tắc alert_and_disable cũng vô hiệu hóa toàn bộ kênh khi cho phép tự động vô hiệu hóa.",
     "Channel error alert rule #{{index}}": "Quy tắc cảnh báo lỗi kênh #{{index}}",

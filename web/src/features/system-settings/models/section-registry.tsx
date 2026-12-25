@@ -117,6 +117,14 @@ const MODELS_SECTIONS = [
             settings['monitor_setting.channel_error_alert_rules_allow_disable'],
           'monitor_setting.channel_error_alert_rules':
             settings['monitor_setting.channel_error_alert_rules'],
+          'monitor_setting.channel_error_alert_wecom_bot_enabled':
+            settings['monitor_setting.channel_error_alert_wecom_bot_enabled'],
+          'monitor_setting.channel_error_alert_wecom_bot_url':
+            settings['monitor_setting.channel_error_alert_wecom_bot_url'],
+          'monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured':
+            settings['monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured'],
+          'monitor_setting.channel_error_alert_wecom_bot_contact':
+            settings['monitor_setting.channel_error_alert_wecom_bot_contact'],
         }}
       />
     ),

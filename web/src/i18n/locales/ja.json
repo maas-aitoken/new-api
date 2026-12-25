@@ -31,6 +31,7 @@
     "{{count}} channels selected": "{{count}} 件のチャネルを選択中",
     "Rule alert": "ルールアラート",
     "Channel disabled by rule": "ルールによりチャネル無効化",
+    "Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.": "ルールのアラートとルールによるチャネル無効化を通知します。このボットはチャネルヘルスおよびチャネル・モデルのサーキットブレーカーのボットとは別に設定します。",
     "Channel error alert rules": "チャネルエラーアラートルール",
     "Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.": "チャネルごとに上流のステータスコードと応答キーワードを照合します。alert ルールは通知のみを送信し、alert_and_disable ルールは自動無効化が許可されている場合にチャネル全体を無効化します。",
     "Channel error alert rule #{{index}}": "チャネルエラーアラートルール #{{index}}",

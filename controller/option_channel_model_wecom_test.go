@@ -17,9 +17,10 @@ import (
 func TestGetOptionsHidesChannelModelWeComWebhookKey(t *testing.T) {
 	previousMap := common.OptionMap
 	common.OptionMap = map[string]string{
-		"monitor_setting.channel_model_wecom_bot_webhook_key": "top-secret",
-		"monitor_setting.channel_model_wecom_bot_url":         operation_setting.DefaultChannelModelWeComBotURL,
-		"monitor_setting.channel_wecom_bot_webhook_key":       "health-secret",
+		"monitor_setting.channel_model_wecom_bot_webhook_key":       "top-secret",
+		"monitor_setting.channel_model_wecom_bot_url":               operation_setting.DefaultChannelModelWeComBotURL,
+		"monitor_setting.channel_wecom_bot_webhook_key":             "health-secret",
+		"monitor_setting.channel_error_alert_wecom_bot_webhook_key": "rule-secret",
 	}
 	t.Cleanup(func() { common.OptionMap = previousMap })
 
@@ -30,6 +31,7 @@ func TestGetOptionsHidesChannelModelWeComWebhookKey(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.Code)
 	assert.NotContains(t, response.Body.String(), "top-secret")
 	assert.NotContains(t, response.Body.String(), "health-secret")
+	assert.NotContains(t, response.Body.String(), "rule-secret")
 	var payload struct {
 		Data []model.Option `json:"data"`
 	}
@@ -39,9 +41,11 @@ func TestGetOptionsHidesChannelModelWeComWebhookKey(t *testing.T) {
 		configured[option.Key] = option.Value
 		assert.NotEqual(t, "monitor_setting.channel_model_wecom_bot_webhook_key", option.Key)
 		assert.NotEqual(t, "monitor_setting.channel_wecom_bot_webhook_key", option.Key)
+		assert.NotEqual(t, "monitor_setting.channel_error_alert_wecom_bot_webhook_key", option.Key)
 	}
 	assert.Equal(t, "true", configured["monitor_setting.channel_model_wecom_bot_webhook_key_configured"])
 	assert.Equal(t, "true", configured["monitor_setting.channel_wecom_bot_webhook_key_configured"])
+	assert.Equal(t, "true", configured["monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured"])
 }
 
 func TestUpdateOptionRejectsEnablingWeComWithoutWebhookKey(t *testing.T) {
@@ -60,6 +64,16 @@ func TestUpdateOptionRejectsEnablingWeComWithoutWebhookKey(t *testing.T) {
 			set: func() {
 				setting.ChannelModelWeComBotURL = operation_setting.DefaultChannelModelWeComBotURL
 				setting.ChannelModelWeComBotWebhookKey = ""
+				setting.ChannelWeComBotWebhookKey = "health-secret"
+			},
+		},
+		{
+			name: "alert rule bot without key",
+			key:  "monitor_setting.channel_error_alert_wecom_bot_enabled",
+			set: func() {
+				setting.ChannelErrorAlertWeComBotURL = operation_setting.DefaultChannelModelWeComBotURL
+				setting.ChannelErrorAlertWeComBotWebhookKey = ""
+				setting.ChannelModelWeComBotWebhookKey = "model-secret"
 				setting.ChannelWeComBotWebhookKey = "health-secret"
 			},
 		},

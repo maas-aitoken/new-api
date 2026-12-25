@@ -31,6 +31,7 @@
     "{{count}} channels selected": "{{count}} canaux sélectionnés",
     "Rule alert": "Alerte de règle",
     "Channel disabled by rule": "Canal désactivé par une règle",
+    "Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.": "Envoie les alertes des règles et les désactivations de canaux déclenchées par les règles. Ce bot se configure séparément de ceux de la santé des canaux et du disjoncteur canal-modèle.",
     "Channel error alert rules": "Règles d'alerte sur les erreurs de canal",
     "Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.": "Correspond aux codes de statut et aux mots-clés de réponse en amont par canal. Les règles alert envoient uniquement des notifications ; les règles alert_and_disable désactivent aussi tout le canal lorsque la désactivation automatique est autorisée.",
     "Channel error alert rule #{{index}}": "Règle d'alerte sur les erreurs de canal n°{{index}}",

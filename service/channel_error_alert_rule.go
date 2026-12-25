@@ -226,7 +226,7 @@ func notifyChannelErrorAlertWeCom(rule operation_setting.ChannelErrorAlertRule, 
 		"%s\n站点：%s\n渠道：%s (#%d)\n模型：%s\n规则：%s\n状态码：%d\n原因：%s\n时间：%s",
 		title, common.SystemName, channelName, channelID, modelName, rule.Name, statusCode, common.LocalLogPreview(reason), time.Now().Format(time.DateTime),
 	)
-	if err := NotifyChannelModelWeComBot(content); err != nil {
+	if err := NotifyChannelErrorAlertWeComBot(content); err != nil {
 		common.SysError("failed to send channel error alert WeCom notification: " + err.Error())
 	}
 }

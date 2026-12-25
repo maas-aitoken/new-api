@@ -65,6 +65,11 @@ function renderSection(enabled: boolean, rules = '') {
           'monitor_setting.channel_error_alert_rules_enabled': enabled,
           'monitor_setting.channel_error_alert_rules_allow_disable': false,
           'monitor_setting.channel_error_alert_rules': rules,
+          'monitor_setting.channel_error_alert_wecom_bot_enabled': false,
+          'monitor_setting.channel_error_alert_wecom_bot_url':
+            'https://alertplus.intsig.net/api/alarm/receive/',
+          'monitor_setting.channel_error_alert_wecom_bot_webhook_key_configured': false,
+          'monitor_setting.channel_error_alert_wecom_bot_contact': '',
         }}
       />
     </QueryClientProvider>
@@ -172,6 +177,54 @@ describe('ChannelErrorAlertRulesSection', () => {
     expect(
       await screen.findByText('No alert rule events found')
     ).toBeInTheDocument()
+
+    queryClient.clear()
+  })
+
+  it('saves a new bot key before turning the alert rule bot on', async () => {
+    const user = userEvent.setup()
+    const queryClient = renderSection(true)
+
+    await user.click(
+      screen.getByRole('switch', { name: 'Enable WeCom bot notifications' })
+    )
+    await user.type(screen.getByLabelText('Webhook Key'), 'rule-secret')
+    submitForm()
+
+    await waitFor(() => {
+      expect(updateSystemOption).toHaveBeenCalledTimes(2)
+    })
+    expect(
+      vi.mocked(updateSystemOption).mock.calls.map(([call]) => call)
+    ).toEqual([
+      {
+        key: 'monitor_setting.channel_error_alert_wecom_bot_webhook_key',
+        value: 'rule-secret',
+      },
+      {
+        key: 'monitor_setting.channel_error_alert_wecom_bot_enabled',
+        value: true,
+      },
+    ])
+
+    queryClient.clear()
+  })
+
+  it('refuses to turn the bot on without a webhook key', async () => {
+    const user = userEvent.setup()
+    const queryClient = renderSection(true)
+
+    await user.click(
+      screen.getByRole('switch', { name: 'Enable WeCom bot notifications' })
+    )
+    submitForm()
+
+    expect(
+      await screen.findByText(
+        'Webhook Key is required before enabling notifications'
+      )
+    ).toBeInTheDocument()
+    expect(updateSystemOption).not.toHaveBeenCalled()
 
     queryClient.clear()
   })

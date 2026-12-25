@@ -36,6 +36,7 @@
     "{{count}} channels selected": "已选 {{count}} 个渠道",
     "Rule alert": "规则告警",
     "Channel disabled by rule": "规则禁用渠道",
+    "Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.": "发送规则告警和规则触发的渠道禁用通知。该机器人与渠道健康、渠道模型熔断的机器人分开配置。",
     "Channel error alert rules": "渠道错误告警规则",
     "Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.": "按渠道匹配上游状态码和响应关键词。alert 规则仅发送通知；alert_and_disable 规则在允许自动禁用时还会禁用整个渠道。",
     "Channel error alert rule #{{index}}": "渠道错误告警规则 #{{index}}",

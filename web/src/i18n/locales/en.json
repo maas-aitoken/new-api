@@ -36,6 +36,7 @@
     "{{count}} channels selected": "{{count}} channels selected",
     "Rule alert": "Rule alert",
     "Channel disabled by rule": "Channel disabled by rule",
+    "Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.": "Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.",
     "Channel error alert rules": "Channel error alert rules",
     "Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.": "Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.",
     "Channel error alert rule #{{index}}": "Channel error alert rule #{{index}}",

@@ -31,6 +31,7 @@
     "{{count}} channels selected": "Выбрано каналов: {{count}}",
     "Rule alert": "Оповещение правила",
     "Channel disabled by rule": "Канал отключён правилом",
+    "Send rule alerts and rule-triggered channel disables. This bot is configured separately from the channel health and channel-model circuit breaker bots.": "Отправляет оповещения правил и уведомления об отключении каналов правилами. Этот бот настраивается отдельно от ботов здоровья каналов и автоотключения канала-модели.",
     "Channel error alert rules": "Правила оповещений об ошибках канала",
     "Match upstream status codes and response keywords per channel. Alert rules only send notifications; alert_and_disable rules also disable the whole channel when automatic disabling is allowed.": "Сопоставляет коды состояния и ключевые слова ответа вышестоящего сервиса по каналам. Правила alert только отправляют уведомления; правила alert_and_disable также отключают весь канал, если автоматическое отключение разрешено.",
     "Channel error alert rule #{{index}}": "Правило оповещения об ошибках канала #{{index}}",
