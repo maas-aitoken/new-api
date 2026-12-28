@@ -195,6 +195,9 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			ClearChannelFailureRateCounters(channelError.ChannelId)
 			reason := fmt.Sprintf("channel failure rate %d%% (%d/%d attempts within %d minutes) reached the %d%% gate",
 				failures*100/total, failures, total, common.AutomaticDisableFailureRateWindowMinutes, channelFailureRateThreshold())
+			if common.AutomaticDisableFailureRateMinAttempts > 0 {
+				reason += fmt.Sprintf(" with at least %d attempts", common.AutomaticDisableFailureRateMinAttempts)
+			}
 			gopool.Go(func() {
 				DisableChannel(channelError, reason)
 			})

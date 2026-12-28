@@ -16,6 +16,7 @@ func setupChannelFailureRateTest(t *testing.T) time.Time {
 	previousEnabled := common.AutomaticDisableFailureRateEnabled
 	previousWindow := common.AutomaticDisableFailureRateWindowMinutes
 	previousThreshold := common.AutomaticDisableFailureRateThreshold
+	previousMinAttempts := common.AutomaticDisableFailureRateMinAttempts
 	previousRedisEnabled := common.RedisEnabled
 	previousStates := channelFailureRateStates.values
 	previousNow := channelFailureRateNow
@@ -24,6 +25,7 @@ func setupChannelFailureRateTest(t *testing.T) time.Time {
 	common.AutomaticDisableFailureRateEnabled = true
 	common.AutomaticDisableFailureRateWindowMinutes = 10
 	common.AutomaticDisableFailureRateThreshold = 60
+	common.AutomaticDisableFailureRateMinAttempts = 0
 	common.RedisEnabled = false
 	channelFailureRateStates.values = make(map[int][]channelFailureRateEvent)
 	channelFailureRateNow = func() time.Time { return base }
@@ -32,6 +34,7 @@ func setupChannelFailureRateTest(t *testing.T) time.Time {
 		common.AutomaticDisableFailureRateEnabled = previousEnabled
 		common.AutomaticDisableFailureRateWindowMinutes = previousWindow
 		common.AutomaticDisableFailureRateThreshold = previousThreshold
+		common.AutomaticDisableFailureRateMinAttempts = previousMinAttempts
 		common.RedisEnabled = previousRedisEnabled
 		channelFailureRateStates.values = previousStates
 		channelFailureRateNow = previousNow
@@ -109,4 +112,29 @@ func TestIsChannelFailureForHealth(t *testing.T) {
 		})
 	}
 	assert.False(t, IsChannelFailureForHealth(nil))
+}
+
+func TestChannelFailureRateGateRequiresMinimumAttempts(t *testing.T) {
+	setupChannelFailureRateTest(t)
+	common.AutomaticDisableFailureRateMinAttempts = 3
+
+	_, _, reached := RecordChannelFailureRateResult(2004, true)
+	assert.False(t, reached, "1 failing attempt is below the minimum attempts")
+	_, _, reached = RecordChannelFailureRateResult(2004, true)
+	assert.False(t, reached, "2 failing attempts are below the minimum attempts")
+	_, _, reached = RecordChannelFailureRateResult(2004, true)
+	assert.True(t, reached, "3 failing attempts reach both conditions")
+
+	common.AutomaticDisableFailureRateMinAttempts = 4
+	_, _, reached = RecordChannelFailureRateResult(2005, true)
+	assert.False(t, reached)
+	_, _, reached = RecordChannelFailureRateResult(2005, true)
+	_, _, reached = RecordChannelFailureRateResult(2005, true)
+	assert.False(t, reached)
+	_, _, reached = RecordChannelFailureRateResult(2005, true)
+	assert.True(t, reached)
+
+	common.AutomaticDisableFailureRateMinAttempts = 0
+	_, _, reached = RecordChannelFailureRateResult(2006, true)
+	assert.True(t, reached, "0 turns off the minimum attempts condition")
 }

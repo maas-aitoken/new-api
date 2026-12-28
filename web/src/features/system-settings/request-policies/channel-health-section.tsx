@@ -61,7 +61,7 @@ import { WeComBotFields } from '../components/wecom-bot-fields'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import { safeNumberFieldProps } from '../utils/numeric-field'
-import type { HealthSettings } from './defaults'
+import { defaultRequestPolicySettings, type HealthSettings } from './defaults'
 import { useSavePolicy } from './use-save-policy'
 
 const numericString = z.string().refine((value) => {
@@ -95,6 +95,10 @@ const createChannelHealthSchema = (
         .int(t('Enter a positive integer'))
         .min(1, t('The gate must be between 1 and 100'))
         .max(100, t('The gate must be between 1 and 100')),
+      AutomaticDisableFailureRateMinAttempts: z.coerce
+        .number()
+        .int(t('Enter a non-negative integer'))
+        .min(0, t('The attempt threshold cannot be negative')),
       AutomaticEnableChannelEnabled: z.boolean(),
       AutomaticDisableKeywords: z.string(),
       AutomaticDisableStatusCodes: z.string(),
@@ -174,6 +178,7 @@ type NormalizedChannelHealthValues = {
   AutomaticDisableFailureRateEnabled: boolean
   AutomaticDisableFailureRateWindowMinutes: number
   AutomaticDisableFailureRateThreshold: number
+  AutomaticDisableFailureRateMinAttempts: number
   AutomaticEnableChannelEnabled: boolean
   AutomaticDisableKeywords: string
   AutomaticDisableStatusCodes: string
@@ -213,6 +218,8 @@ const buildFormDefaults = (
     defaults.AutomaticDisableFailureRateWindowMinutes,
   AutomaticDisableFailureRateThreshold:
     defaults.AutomaticDisableFailureRateThreshold,
+  AutomaticDisableFailureRateMinAttempts:
+    defaults.AutomaticDisableFailureRateMinAttempts,
   AutomaticEnableChannelEnabled: defaults.AutomaticEnableChannelEnabled,
   AutomaticDisableKeywords: normalizeLineEndings(
     defaults.AutomaticDisableKeywords ?? ''
@@ -250,6 +257,8 @@ const normalizeDefaults = (
     defaults.AutomaticDisableFailureRateWindowMinutes,
   AutomaticDisableFailureRateThreshold:
     defaults.AutomaticDisableFailureRateThreshold,
+  AutomaticDisableFailureRateMinAttempts:
+    defaults.AutomaticDisableFailureRateMinAttempts,
   AutomaticEnableChannelEnabled: defaults.AutomaticEnableChannelEnabled,
   AutomaticDisableKeywords: normalizeLineEndings(
     defaults.AutomaticDisableKeywords ?? ''
@@ -284,6 +293,8 @@ const normalizeFormValues = (
     values.AutomaticDisableFailureRateWindowMinutes,
   AutomaticDisableFailureRateThreshold:
     values.AutomaticDisableFailureRateThreshold,
+  AutomaticDisableFailureRateMinAttempts:
+    values.AutomaticDisableFailureRateMinAttempts,
   AutomaticEnableChannelEnabled: values.AutomaticEnableChannelEnabled,
   AutomaticDisableKeywords: normalizeLineEndings(
     values.AutomaticDisableKeywords
@@ -695,6 +706,34 @@ export function ChannelHealthSection({
                     <FormDescription>
                       {t(
                         'Disable the channel when the failure rate in the window reaches this percentage.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='AutomaticDisableFailureRateMinAttempts'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Minimum attempts in window')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        type='number'
+                        min={0}
+                        step={1}
+                        {...safeNumberFieldProps(field)}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'The channel is disabled only after this many attempts in the window. Default: {{value}}; 0 disables this minimum-attempts requirement.',
+                        {
+                          value:
+                            defaultRequestPolicySettings.AutomaticDisableFailureRateMinAttempts,
+                        }
                       )}
                     </FormDescription>
                     <FormMessage />
