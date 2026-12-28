@@ -73,6 +73,7 @@ const defaultModelSettings: ModelSettings = {
   AutomaticDisableFailureRateEnabled: false,
   AutomaticDisableFailureRateWindowMinutes: 30,
   AutomaticDisableFailureRateThreshold: 100,
+  AutomaticDisableFailureRateMinAttempts: 20,
   AutomaticEnableChannelEnabled: false,
   AutomaticDisableKeywords: '',
   AutomaticDisableStatusCodes: '401',

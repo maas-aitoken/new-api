@@ -385,6 +385,7 @@ export type ModelSettings = {
   AutomaticDisableFailureRateEnabled: boolean
   AutomaticDisableFailureRateWindowMinutes: number
   AutomaticDisableFailureRateThreshold: number
+  AutomaticDisableFailureRateMinAttempts: number
   AutomaticEnableChannelEnabled: boolean
   AutomaticDisableKeywords: string
   AutomaticDisableStatusCodes: string

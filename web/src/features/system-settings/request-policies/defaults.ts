@@ -31,6 +31,7 @@ export type HealthSettings = {
   AutomaticDisableFailureRateEnabled: boolean
   AutomaticDisableFailureRateWindowMinutes: number
   AutomaticDisableFailureRateThreshold: number
+  AutomaticDisableFailureRateMinAttempts: number
   AutomaticEnableChannelEnabled: boolean
   AutomaticDisableKeywords: string
   AutomaticDisableStatusCodes: string
@@ -63,6 +64,7 @@ export const defaultRequestPolicySettings: RequestPolicySettings = {
   AutomaticDisableFailureRateEnabled: false,
   AutomaticDisableFailureRateWindowMinutes: 30,
   AutomaticDisableFailureRateThreshold: 100,
+  AutomaticDisableFailureRateMinAttempts: 20,
   AutomaticEnableChannelEnabled: false,
   AutomaticDisableKeywords: '',
   AutomaticDisableStatusCodes: '401',
