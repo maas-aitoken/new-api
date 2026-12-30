@@ -272,10 +272,7 @@ export const channelFormSchema = z
       .string()
       .max(255, 'Remark must be less than 255 characters')
       .optional(),
-    setting: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+    setting: z.string().optional(),
     param_override: z
       .string()
       .optional()
@@ -284,10 +281,7 @@ export const channelFormSchema = z
       .string()
       .optional()
       .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    settings: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+    settings: z.string().optional(),
     advanced_custom: z.string().optional(),
     other: z.string().optional(),
     // Multi-key options (not sent to backend directly)
@@ -612,7 +606,7 @@ export function transformChannelToFormDefaults(
     quota_alert_daily_limit: undefined as number | undefined,
   }
 
-  if (channel.setting) {
+  if (channel.setting && isOptionalJsonObject(channel.setting)) {
     try {
       const parsed = JSON.parse(channel.setting)
       const protocol = normalizeHttpProtocol(parsed.http_protocol)
@@ -685,7 +679,7 @@ export function transformChannelToFormDefaults(
   let pluginConfig: Record<string, unknown> = {}
   let pluginRoutes: Record<string, boolean> = {}
 
-  if (channel.settings) {
+  if (channel.settings && isOptionalJsonObject(channel.settings)) {
     try {
       const parsed = JSON.parse(channel.settings)
       vertexKeyType = parsed.vertex_key_type || 'json'
@@ -750,10 +744,12 @@ export function transformChannelToFormDefaults(
     status_code_mapping: channel.status_code_mapping || '',
     tag: channel.tag || '',
     remark: channel.remark || '',
-    setting: channel.setting || '',
+    setting: isOptionalJsonObject(channel.setting) ? channel.setting || '' : '',
     param_override: channel.param_override || '',
     header_override: channel.header_override || '',
-    settings: channel.settings || '{}',
+    settings: isOptionalJsonObject(channel.settings)
+      ? channel.settings || '{}'
+      : '{}',
     other: channel.other || '',
     multi_key_mode: 'single',
     multi_key_type: channel.channel_info.multi_key_mode || 'random',
@@ -947,7 +943,8 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   // Try to parse existing settings first
   if (formData.settings && formData.settings !== '{}') {
     try {
-      settingsObj = JSON.parse(formData.settings)
+      const parsed = JSON.parse(formData.settings)
+      if (isJsonObjectValue(parsed)) settingsObj = parsed
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to parse existing settings:', error)
