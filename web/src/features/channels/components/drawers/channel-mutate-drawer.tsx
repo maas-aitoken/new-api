@@ -1926,13 +1926,25 @@ export function ChannelMutateDrawer({
       const panel = channelFormRef.current?.querySelector(
         '[role="tabpanel"]:not([hidden])'
       )
-      const invalid = panel?.querySelector<HTMLElement>('[aria-invalid="true"]')
-      const item = invalid?.closest<HTMLElement>('[data-slot="form-item"]')
+      const fieldItem = panel
+        ? [...panel.querySelectorAll<HTMLElement>('[data-field-name]')].find(
+            (candidate) => candidate.dataset.fieldName === pendingErrorFocus
+          )
+        : undefined
+      const invalid =
+        fieldItem?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
+        panel?.querySelector<HTMLElement>('[aria-invalid="true"]')
+      const item =
+        fieldItem ?? invalid?.closest<HTMLElement>('[data-slot="form-item"]')
       const controls =
-        'input:not([type="hidden"]), textarea, button, [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
+        'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="combobox"]'
+      const fallbackControls = `${controls}, button, [tabindex]:not([tabindex="-1"])`
       const focusTarget = invalid?.matches(controls)
         ? invalid
-        : item?.querySelector<HTMLElement>(controls)
+        : (item?.querySelector<HTMLElement>(controls) ??
+          (invalid?.matches(fallbackControls)
+            ? invalid
+            : item?.querySelector<HTMLElement>(fallbackControls)))
       item?.scrollIntoView({ block: 'center', behavior: 'smooth' })
       focusTarget?.focus({ preventScroll: true })
       setPendingErrorFocus(null)
