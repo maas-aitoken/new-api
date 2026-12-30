@@ -131,6 +131,46 @@ describe('ChannelErrorAlertRulesSection', () => {
     queryClient.clear()
   })
 
+  it('adding the same preset twice saves two rules with unique names', async () => {
+    const user = userEvent.setup()
+    const queryClient = renderSection(true)
+
+    for (let i = 0; i < 2; i++) {
+      await user.click(screen.getByRole('button', { name: 'Add from preset' }))
+      await user.click(
+        await screen.findByRole('menuitem', { name: /Account pool exhausted/ })
+      )
+    }
+    submitForm()
+
+    await waitFor(() => {
+      expect(updateSystemOption).toHaveBeenCalledWith(
+        expect.objectContaining({
+          key: 'monitor_setting.channel_error_alert_rules',
+        })
+      )
+    })
+    const saved = vi
+      .mocked(updateSystemOption)
+      .mock.calls.find(
+        ([request]) =>
+          request.key === 'monitor_setting.channel_error_alert_rules'
+      )?.[0]
+    const rules = JSON.parse(String(saved?.value))
+    expect(rules.map((rule: { name: string }) => rule.name)).toEqual([
+      'codex2api-pool-exhausted',
+      'codex2api-pool-exhausted-2',
+    ])
+    expect(rules[0]).toMatchObject({
+      channel_ids: [],
+      status_codes: '503',
+      action: 'alert_and_disable',
+    })
+    expect(rules[0].keywords).toContain('无可用账号，请稍后重试')
+
+    queryClient.clear()
+  })
+
   it('rejects a rule without status codes or keywords and does not save', async () => {
     const user = userEvent.setup()
     const queryClient = renderSection(true)
@@ -157,6 +197,9 @@ describe('ChannelErrorAlertRulesSection', () => {
     expect(screen.getByLabelText('Rule name')).toHaveValue('kiro-429')
     expect(screen.getByLabelText('Rule name')).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Add rule' })).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Add from preset' })
+    ).toBeDisabled()
     expect(
       screen.getByRole('switch', {
         name: 'Allow alert rules to disable channels',
