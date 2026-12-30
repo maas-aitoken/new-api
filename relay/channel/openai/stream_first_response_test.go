@@ -201,3 +201,166 @@ func TestOaiStreamHandler_ZeroOutputDoesNotSetFirstResponseTime(t *testing.T) {
 	assert.Equal(t, 0, usage.CompletionTokens)
 	assert.False(t, info.HasSendResponse())
 }
+
+func TestRenameReasoningToContent(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		holder string
+		body   string
+		want   string
+	}{
+		{
+			name:   "stream chunk with reasoning only",
+			holder: "delta",
+			body:   `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"GLM-5.4-FP8","choices":[{"index":0,"delta":{"reasoning":"The user is asking me to list fruits in Chinese: 苹果, 香蕉, "},"finish_reason":null}]}`,
+			want:   `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"GLM-5.4-FP8","choices":[{"index":0,"delta":{"reasoning_content":"The user is asking me to list fruits in Chinese: 苹果, 香蕉, "},"finish_reason":null}]}`,
+		},
+		{
+			name:   "non-stream response with reasoning only",
+			holder: "message",
+			body:   `{"id":"chatcmpl-1","object":"chat.completion","model":"GLM-5.4-FP8","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning":"苹果, 香蕉, "},"finish_reason":"stop","stop_reason":"橘子"}],"usage":{"prompt_tokens":38,"completion_tokens":22,"total_tokens":60}}`,
+			want:   `{"id":"chatcmpl-1","object":"chat.completion","model":"GLM-5.4-FP8","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"苹果, 香蕉, "},"finish_reason":"stop","stop_reason":"橘子"}],"usage":{"prompt_tokens":38,"completion_tokens":22,"total_tokens":60}}`,
+		},
+		{
+			name:   "empty reasoning_content string is filled",
+			holder: "delta",
+			body:   `{"choices":[{"index":0,"delta":{"reasoning_content":"","reasoning":"thinking"}}]}`,
+			want:   `{"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}`,
+		},
+		{
+			name:   "null reasoning_content is filled",
+			holder: "delta",
+			body:   `{"choices":[{"index":0,"delta":{"reasoning_content":null,"reasoning":"thinking"}}]}`,
+			want:   `{"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}`,
+		},
+		{
+			name:   "only the choice carrying reasoning is rewritten",
+			holder: "delta",
+			body:   `{"choices":[{"index":0,"delta":{"content":"answer"}},{"index":1,"delta":{"reasoning":"thinking"}}]}`,
+			want:   `{"choices":[{"index":0,"delta":{"content":"answer"}},{"index":1,"delta":{"reasoning_content":"thinking"}}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := renameReasoningToContent([]byte(tt.body), tt.holder)
+			assert.JSONEq(t, tt.want, string(got))
+			assert.NotContains(t, string(got), `"reasoning":`)
+		})
+	}
+
+	untouched := []struct {
+		name   string
+		holder string
+		body   string
+	}{
+		{name: "no reasoning field", holder: "delta", body: `{"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":"stop"}]}`},
+		{name: "both fields carry text", holder: "delta", body: `{"choices":[{"index":0,"delta":{"reasoning_content":"first","reasoning":"second"}}]}`},
+		{name: "empty reasoning string", holder: "delta", body: `{"choices":[{"index":0,"delta":{"reasoning":""}}]}`},
+		{name: "null reasoning", holder: "message", body: `{"choices":[{"index":0,"message":{"role":"assistant","reasoning":null}}]}`},
+		{name: "non-string reasoning", holder: "delta", body: `{"choices":[{"index":0,"delta":{"reasoning":{"text":"thinking"}}}]}`},
+		{name: "reasoning mentioned in content text", holder: "delta", body: `{"choices":[{"index":0,"delta":{"content":"the field \"reasoning\" is not set"}}]}`},
+		{name: "usage only chunk", holder: "delta", body: `{"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":38}}`},
+	}
+	for _, tt := range untouched {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.body, string(renameReasoningToContent([]byte(tt.body), tt.holder)))
+		})
+	}
+}
+
+func TestOaiStreamHandler_RenamesUpstreamReasoning(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"GLM-5.4-FP8","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"GLM-5.4-FP8","choices":[{"index":0,"delta":{"reasoning":"The user is asking me to list fruits in Chinese: 苹果, 香蕉, "},"finish_reason":null}]}`,
+		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"GLM-5.4-FP8","choices":[{"index":0,"delta":{},"finish_reason":"stop","stop_reason":"橘子"}]}`,
+		`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"GLM-5.4-FP8","choices":[],"usage":{"prompt_tokens":38,"completion_tokens":24,"total_tokens":62,"completion_tokens_details":{"reasoning_tokens":24}}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n")
+
+	for _, tt := range []struct {
+		name        string
+		forceFormat bool
+	}{
+		{name: "raw passthrough", forceFormat: false},
+		{name: "force format", forceFormat: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+			stream := true
+			request := &dto.GeneralOpenAIRequest{Model: "glm-5.4", Stream: &stream, StreamOptions: &dto.StreamOptions{IncludeUsage: true}}
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, request, nil)
+			require.NoError(t, err)
+			info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "glm-5.4"}
+			info.ChannelSetting.ForceFormat = tt.forceFormat
+			// 线上由 compatible_handler 按请求的 stream_options 置位，这里直接设置
+			info.ShouldIncludeUsage = true
+			info.DisablePing = true
+
+			usage, apiErr := OaiStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))})
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 38, usage.PromptTokens)
+			assert.Equal(t, 24, usage.CompletionTokens)
+
+			sent := recorder.Body.String()
+			assert.Contains(t, sent, `"reasoning_content":"The user is asking me to list fruits in Chinese: 苹果, 香蕉, "`)
+			assert.NotContains(t, sent, `"reasoning":`)
+			assert.Contains(t, sent, `"finish_reason":"stop"`)
+			// 强制格式化会丢掉 DTO 之外的字段，stop_reason 只有原样转发时才保留
+			if !tt.forceFormat {
+				assert.Contains(t, sent, `"stop_reason":"橘子"`)
+			}
+			assert.Contains(t, sent, `"reasoning_tokens":24`)
+		})
+	}
+}
+
+func TestOpenaiHandler_RenamesUpstreamReasoning(t *testing.T) {
+	upstream := `{"id":"chatcmpl-1","object":"chat.completion","model":"GLM-5.4-FP8","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning":"The user is asking me to list fruits in Chinese: 苹果, 香蕉, "},"finish_reason":"stop","stop_reason":"橘子"}],"usage":{"prompt_tokens":38,"completion_tokens":22,"total_tokens":60,"completion_tokens_details":{"reasoning_tokens":22}}}`
+
+	for _, tt := range []struct {
+		name        string
+		forceFormat bool
+	}{
+		{name: "raw passthrough", forceFormat: false},
+		{name: "force format", forceFormat: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "glm-5.4"}, nil)
+			require.NoError(t, err)
+			info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "glm-5.4"}
+			info.ChannelSetting.ForceFormat = tt.forceFormat
+			info.DisablePing = true
+
+			usage, apiErr := OpenaiHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(upstream)), Header: http.Header{}})
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 22, usage.CompletionTokens)
+
+			sent := recorder.Body.String()
+			assert.Contains(t, sent, `"reasoning_content":"The user is asking me to list fruits in Chinese: 苹果, 香蕉, "`)
+			assert.NotContains(t, sent, `"reasoning":`)
+			assert.Contains(t, sent, `"finish_reason":"stop"`)
+			if !tt.forceFormat {
+				assert.Contains(t, sent, `"stop_reason":"橘子"`)
+			}
+			assert.Contains(t, sent, `"reasoning_tokens":22`)
+		})
+	}
+}

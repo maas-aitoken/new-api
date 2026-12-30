@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,9 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	if data == "" {
 		return nil
 	}
+
+	// 原样转发、强制格式化、思考转正文三条路径都先改名，下游统一读 reasoning_content
+	data = string(renameReasoningToContent(common.StringToByteSlice(data), "delta"))
 
 	if !forceFormat && !thinkToContent {
 		return helper.StringData(c, data)
@@ -101,6 +105,41 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	}
 
 	return helper.ObjectData(c, lastStreamResponse)
+}
+
+// renameReasoningToContent 把 choices[].<holder>.reasoning 改名为 reasoning_content，其余字节不动。
+// vLLM 0.17 起的 OpenAI 兼容上游只在 reasoning 里返回思考内容，而 DeepSeek / GLM / Qwen 和
+// new-api 自己生成的 OpenAI 响应用的都是 reasoning_content，下游按这个字段统一读取。
+// 只在 reasoning 是非空字符串、且 reasoning_content 缺失或为空时改写；两者都有内容时保持原样，
+// 避免同一段思考被下游拼接两遍。holder 是 delta（流式分片）或 message（非流式响应）。
+func renameReasoningToContent(body []byte, holder string) []byte {
+	if !bytes.Contains(body, []byte(`"reasoning"`)) {
+		return body
+	}
+	choices := ojson.GetBytes(body, "choices")
+	if !choices.IsArray() {
+		return body
+	}
+	renamed := body
+	for i, choice := range choices.Array() {
+		reasoning := choice.Get(holder).Get("reasoning")
+		if reasoning.Type != ojson.String || reasoning.Str == "" {
+			continue
+		}
+		if content := choice.Get(holder).Get("reasoning_content"); content.Type == ojson.String && content.Str != "" {
+			continue
+		}
+		prefix := fmt.Sprintf("choices.%d.%s", i, holder)
+		next, err := ojson.SetRawBytes(renamed, prefix+".reasoning_content", common.StringToByteSlice(reasoning.Raw))
+		if err != nil {
+			return body
+		}
+		if next, err = ojson.DeleteBytes(next, prefix+".reasoning"); err != nil {
+			return body
+		}
+		renamed = next
+	}
+	return renamed
 }
 
 func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -274,6 +313,11 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			logger.LogError(c, common.LogText("openrouter enterprise response success=false, data: %s", enterpriseResponse.Data))
 			return nil, types.NewOpenAIError(fmt.Errorf("openrouter response success=false"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 		}
+	}
+
+	// 下游按 OpenAI 格式读取时，把上游的 reasoning 统一改名为 reasoning_content
+	if info.RelayFormat == types.RelayFormatOpenAI {
+		responseBody = renameReasoningToContent(responseBody, "message")
 	}
 
 	err = common.Unmarshal(responseBody, &simpleResponse)
