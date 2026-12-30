@@ -64,7 +64,14 @@ function readQuotaAlertPeriod(value: unknown): {
     typeof period.limit === 'number' && period.limit > 0
       ? quotaUnitsToEditableAmount(period.limit)
       : undefined
-  return { enabled: period.enabled === true && limit !== undefined, limit }
+  const finiteLimit =
+    typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+      ? limit
+      : undefined
+  return {
+    enabled: period.enabled === true && finiteLimit !== undefined,
+    limit: finiteLimit,
+  }
 }
 
 /** 表单的开关和展示金额写回 setting.quota_alert 的一个周期；关闭时保留填过的上限。 */
@@ -129,19 +136,15 @@ export function normalizeHttpProtocol(
   return HTTP_PROTOCOL_AUTO
 }
 
-export function normalizeHttp2ConnectionShards(
-  value: number | undefined | null
-): number {
-  if (value == null || Number.isNaN(value) || value === 0) {
+export function normalizeHttp2ConnectionShards(value: unknown): number {
+  const numeric = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(numeric) || numeric < 1) {
     return 1
   }
-  if (value < 1) {
-    return 1
-  }
-  if (value > MAX_HTTP2_CONNECTION_SHARDS) {
+  if (numeric > MAX_HTTP2_CONNECTION_SHARDS) {
     return MAX_HTTP2_CONNECTION_SHARDS
   }
-  return value
+  return Math.trunc(numeric)
 }
 
 function parseOptionalJson(value: string | undefined): unknown {
@@ -616,25 +619,29 @@ export function transformChannelToFormDefaults(
       const hourlyQuotaAlert = readQuotaAlertPeriod(parsed.quota_alert?.hourly)
       const dailyQuotaAlert = readQuotaAlertPeriod(parsed.quota_alert?.daily)
       extraSettings = {
-        task_plugin_key: parsed.task_plugin_key || '',
+        task_plugin_key:
+          typeof parsed.task_plugin_key === 'string'
+            ? parsed.task_plugin_key
+            : '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
         request_plugins: Array.isArray(parsed.request_plugins)
           ? parsed.request_plugins.filter(
               (id: unknown): id is string => typeof id === 'string'
             )
           : [],
-        force_format: parsed.force_format || false,
-        thinking_to_content: parsed.thinking_to_content || false,
-        proxy: parsed.proxy || '',
+        force_format: parsed.force_format === true,
+        thinking_to_content: parsed.thinking_to_content === true,
+        proxy: typeof parsed.proxy === 'string' ? parsed.proxy : '',
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
-        pass_through_body_enabled: parsed.pass_through_body_enabled || false,
-        send_maas_user_id: parsed.send_maas_user_id || false,
+        pass_through_body_enabled: parsed.pass_through_body_enabled === true,
+        send_maas_user_id: parsed.send_maas_user_id === true,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
-        system_prompt: parsed.system_prompt || '',
-        system_prompt_override: parsed.system_prompt_override || false,
+        system_prompt:
+          typeof parsed.system_prompt === 'string' ? parsed.system_prompt : '',
+        system_prompt_override: parsed.system_prompt_override === true,
         cost_multiplier: costMultiplierMapToJSON(parsed.cost_multiplier),
         model_limits:
           parsed.model_limits && typeof parsed.model_limits === 'object'
@@ -682,14 +689,20 @@ export function transformChannelToFormDefaults(
   if (channel.settings && isOptionalJsonObject(channel.settings)) {
     try {
       const parsed = JSON.parse(channel.settings)
-      vertexKeyType = parsed.vertex_key_type || 'json'
-      vertexProjectId = parsed.vertex_project_id || ''
+      vertexKeyType = parsed.vertex_key_type === 'api_key' ? 'api_key' : 'json'
+      vertexProjectId =
+        typeof parsed.vertex_project_id === 'string'
+          ? parsed.vertex_project_id
+          : ''
       vertexApiVersion =
         parsed.vertex_api_version === 'v1beta1' ? 'v1beta1' : 'v1'
-      azureResponsesVersion = parsed.azure_responses_version || ''
+      azureResponsesVersion =
+        typeof parsed.azure_responses_version === 'string'
+          ? parsed.azure_responses_version
+          : ''
       isEnterpriseAccount = parsed.openrouter_enterprise === true
-      awsKeyType = parsed.aws_key_type || 'ak_sk'
-      awsApiType = parsed.aws_api_type || 'invoke_model'
+      awsKeyType = parsed.aws_key_type === 'api_key' ? 'api_key' : 'ak_sk'
+      awsApiType = parsed.aws_api_type === 'mantle' ? 'mantle' : 'invoke_model'
       allowServiceTier = parsed.allow_service_tier === true
       disableStore = parsed.disable_store === true
       allowSafetyIdentifier = parsed.allow_safety_identifier === true
@@ -736,11 +749,23 @@ export function transformChannelToFormDefaults(
     models: channel.models || '',
     group: parseGroups(channel.group || 'default'),
     model_mapping: channel.model_mapping || '',
-    priority: channel.priority || 0,
-    weight: channel.weight || 0,
+    priority:
+      typeof channel.priority === 'number' && Number.isFinite(channel.priority)
+        ? channel.priority
+        : 0,
+    weight:
+      typeof channel.weight === 'number' && Number.isFinite(channel.weight)
+        ? channel.weight
+        : 0,
     test_model: channel.test_model || '',
-    auto_ban: channel.auto_ban ?? 1,
-    status: channel.status,
+    auto_ban:
+      typeof channel.auto_ban === 'number' && Number.isFinite(channel.auto_ban)
+        ? channel.auto_ban
+        : 1,
+    status:
+      typeof channel.status === 'number' && Number.isFinite(channel.status)
+        ? channel.status
+        : 1,
     status_code_mapping: channel.status_code_mapping || '',
     tag: channel.tag || '',
     remark: channel.remark || '',
@@ -752,7 +777,8 @@ export function transformChannelToFormDefaults(
       : '{}',
     other: channel.other || '',
     multi_key_mode: 'single',
-    multi_key_type: channel.channel_info.multi_key_mode || 'random',
+    multi_key_type:
+      channel.channel_info.multi_key_mode === 'polling' ? 'polling' : 'random',
     batch_add_set_key_prefix_2_name: false,
     key_mode: 'append', // Default to append mode for editing multi-key channels
     // Channel extra settings
