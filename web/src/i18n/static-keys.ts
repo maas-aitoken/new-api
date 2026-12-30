@@ -977,4 +977,17 @@ export const STATIC_I18N_KEYS = [
   'Set the webhook URL before enabling alerts',
   'Enable alerts for at least one provider',
   'Resource pool water level check',
+  // Channel error alert rule preset titles
+  'Account pool exhausted',
+  'Upstream accounts unauthorized or forbidden',
+  'All accounts rate limited',
+  'Account concurrency saturated',
+  'Upstream stream broken or timed out',
+  'Channel API key limit reached',
+  'Channel API key invalid',
+  'Upstream request failed',
+  'Upstream rate limited',
+  'Gateway account limits reached',
+  'No account available for the model',
+  'Upstream timed out or model unavailable',
 ] as const

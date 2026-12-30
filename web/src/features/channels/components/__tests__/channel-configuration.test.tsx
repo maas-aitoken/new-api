@@ -1044,6 +1044,26 @@ test('an invalid setting in another category is revealed and focused on submissi
   )
 })
 
+test('a validation error on a multi-select field is revealed and focused on submission', async () => {
+  const user = userEvent.setup()
+  editingChannel.models = ''
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  await waitFor(() =>
+    expect(
+      screen.getByRole('tab', { name: /Connection & Models/ })
+    ).toHaveAttribute('aria-selected', 'true')
+  )
+  const modelsInput = within(
+    screen.getByRole('group', { name: 'Models' })
+  ).getByRole('combobox')
+  await waitFor(() => expect(modelsInput).toHaveFocus())
+  expect(modelsInput).toHaveAttribute('aria-invalid', 'true')
+})
+
 test.each([
   ['batch', 'Batch Add (one key per line)'],
   ['multi_to_single', 'Multi-Key Mode (multiple keys, one channel)'],

@@ -50,6 +50,8 @@ import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import type { UpdateOptionRequest } from '../types'
 import { safeNumberFieldProps } from '../utils/numeric-field'
+import { ChannelErrorAlertRulePresetMenu } from './channel-error-alert-rule-preset-menu'
+import { channelErrorAlertRuleFromPreset } from './channel-error-alert-rule-presets'
 import { ChannelErrorAlertRuleRow } from './channel-error-alert-rule-row'
 import {
   DEFAULT_CHANNEL_ERROR_ALERT_RULE_COOLDOWN_MINUTES,
@@ -264,6 +266,8 @@ export function ChannelErrorAlertRulesSection(
   const recoveryFieldsEnabled = enabled && recoveryEnabled
   const botEnabled = form.watch('bot_enabled')
   const botWebhookKeyConfigured = form.watch('bot_webhook_key_configured')
+  const canAddRule =
+    enabled && rules.fields.length < MAX_CHANNEL_ERROR_ALERT_RULES
 
   const onSubmit = async (values: AlertRulesFormValues) => {
     const normalized = normalize(values)
@@ -384,24 +388,39 @@ export function ChannelErrorAlertRulesSection(
                       'A rule matches when every configured condition matches: the upstream status code, any keyword, and the selected channels.'
                     )}
                   </p>
+                  <p className='text-muted-foreground mt-1 text-xs'>
+                    {t(
+                      'Presets fill in the status codes and keywords returned by common upstream gateways. Select the channels that use that gateway after adding one.'
+                    )}
+                  </p>
                 </div>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  disabled={
-                    !enabled ||
-                    rules.fields.length >= MAX_CHANNEL_ERROR_ALERT_RULES
-                  }
-                  onClick={() =>
-                    rules.append(
-                      newChannelErrorAlertRule(rules.fields.length + 1)
-                    )
-                  }
-                >
-                  <Plus data-icon='inline-start' aria-hidden='true' />
-                  {t('Add rule')}
-                </Button>
+                <div className='flex shrink-0 flex-wrap justify-end gap-2'>
+                  <ChannelErrorAlertRulePresetMenu
+                    disabled={!canAddRule}
+                    onSelect={(preset) =>
+                      rules.append(
+                        channelErrorAlertRuleFromPreset(
+                          preset,
+                          form.getValues('rules').map((rule) => rule.name)
+                        )
+                      )
+                    }
+                  />
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    disabled={!canAddRule}
+                    onClick={() =>
+                      rules.append(
+                        newChannelErrorAlertRule(rules.fields.length + 1)
+                      )
+                    }
+                  >
+                    <Plus data-icon='inline-start' aria-hidden='true' />
+                    {t('Add rule')}
+                  </Button>
+                </div>
               </div>
               {rules.fields.length === 0 && (
                 <p className='text-muted-foreground rounded-md border border-dashed p-6 text-center text-sm'>
