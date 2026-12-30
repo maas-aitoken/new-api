@@ -350,6 +350,40 @@ func TestConvertRequestClaudeToResponsesPreservesMixedBlockOrder(t *testing.T) {
 	assert.Equal(t, "continue", inputContentText(t, input[5]))
 }
 
+func TestConvertRequestClaudeToResponsesReplaysThinking(t *testing.T) {
+	info := &convmeta.Values{ConversionChain: []types.RelayFormat{types.RelayFormatClaude}}
+	// Claude Code replays every prior assistant turn verbatim, signature
+	// included, so thinking arrives before the tool call it led to.
+	req := &dto.ClaudeRequest{
+		Model: "gpt-test",
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []dto.ClaudeMediaMessage{{Type: "text", Text: kitutil.GetPointer("look it up")}}},
+			{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+				{Type: "thinking", Thinking: kitutil.GetPointer("I should call lookup."), Signature: ""},
+				{Type: "tool_use", Id: "call_1", Name: "lookup", Input: map[string]any{}},
+			}},
+			{Role: "user", Content: []dto.ClaudeMediaMessage{{Type: "tool_result", ToolUseId: "call_1", Content: "42"}}},
+			// Blank thinking contributes nothing; a thinking-only turn survives.
+			{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+				{Type: "thinking", Thinking: kitutil.GetPointer("  ")},
+				{Type: "thinking", Thinking: kitutil.GetPointer("The answer is 42.")},
+			}},
+		},
+	}
+
+	result, err := ConvertRequest(context.Background(), info, types.RelayFormatOpenAIResponses, req)
+	require.NoError(t, err)
+	responsesReq := result.Value.(*dto.OpenAIResponsesRequest)
+
+	assert.JSONEq(t, `[
+		{"role":"user","content":[{"type":"input_text","text":"look it up"}]},
+		{"type":"reasoning","content":[{"type":"reasoning_text","text":"I should call lookup."}]},
+		{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"42"},
+		{"type":"reasoning","content":[{"type":"reasoning_text","text":"The answer is 42."}]}
+	]`, string(responsesReq.Input))
+}
+
 func TestConvertRequestClaudeToResponsesDefaultsImageDetail(t *testing.T) {
 	const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+Xoy8AAAAASUVORK5CYII="
 	req := &dto.ClaudeRequest{
