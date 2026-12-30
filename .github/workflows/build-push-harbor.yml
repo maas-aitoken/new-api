@@ -1,7 +1,8 @@
 name: Build & push image (Harbor)
 
 # Releases are cut on demand: merging to prod builds nothing; pushing a
-# release-* tag on a prod commit builds and pushes that version.
+# release-* tag on a prod commit builds and pushes that version, and a
+# public-* tag on a public commit does the same for the public branch.
 # Every push to dev builds dev-<sha12> and dev-latest for the test environment.
 # Runs on the self-hosted Tokyo runner. Never add pull_request triggers here:
 # the repository is public and fork PRs must not execute on this machine.
@@ -11,6 +12,7 @@ on:
       - dev
     tags:
       - 'release-*'
+      - 'public-*'
   workflow_dispatch:
 
 permissions:
@@ -38,8 +40,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Release tags must point at a commit on prod and become the image tag
-      # as-is. Branch pushes and manual runs build <branch>-<sha12>.
+      # Release tags must point at a commit on prod, public tags at a commit on
+      # public, and become the image tag as-is. Branch pushes and manual runs
+      # build <branch>-<sha12>.
       - name: Resolve tag & write VERSION
         id: version
         env:
@@ -47,17 +50,22 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
-            if ! printf '%s' "$REF_NAME" | grep -Eq '^release-[A-Za-z0-9_.-]{1,100}$'; then
+            case "$REF_NAME" in
+              release-*) SOURCE_BRANCH=prod ;;
+              public-*) SOURCE_BRANCH=public ;;
+              *) SOURCE_BRANCH= ;;
+            esac
+            if [ -z "$SOURCE_BRANCH" ] || ! printf '%s' "$REF_NAME" | grep -Eq '^(release|public)-[A-Za-z0-9_.-]{1,100}$'; then
               echo "::error::Tag '$REF_NAME' is not a valid image tag"
               exit 1
             fi
-            git fetch --no-tags origin prod
+            git fetch --no-tags origin "$SOURCE_BRANCH"
             if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
-              echo "::error::Tag '$REF_NAME' does not point at a commit on prod"
+              echo "::error::Tag '$REF_NAME' does not point at a commit on $SOURCE_BRANCH"
               exit 1
             fi
             TAG="$REF_NAME"
-            LATEST_TAG="prod-latest"
+            LATEST_TAG="${SOURCE_BRANCH}-latest"
           else
             BRANCH_TAG=$(printf '%s' "$REF_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g')
             TAG="${BRANCH_TAG}-$(git rev-parse --short=12 HEAD)"
