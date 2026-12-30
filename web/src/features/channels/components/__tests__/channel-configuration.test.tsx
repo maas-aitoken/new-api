@@ -1064,6 +1064,30 @@ test('a validation error on a multi-select field is revealed and focused on subm
   expect(modelsInput).toHaveAttribute('aria-invalid', 'true')
 })
 
+test('a channel with legacy non-object setting JSON can still be saved from the edit drawer', async () => {
+  editingChannel.setting = 'null'
+  editingChannel.settings = 'null'
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put.mock.calls[0]?.[1]).toMatchObject({
+    id: 42,
+    setting: expect.any(String),
+    settings: expect.any(String),
+  })
+  expect(JSON.parse(put.mock.calls[0]?.[1]?.setting as string)).toEqual(
+    expect.any(Object)
+  )
+  expect(JSON.parse(put.mock.calls[0]?.[1]?.settings as string)).toEqual(
+    expect.any(Object)
+  )
+})
+
 test.each([
   ['batch', 'Batch Add (one key per line)'],
   ['multi_to_single', 'Multi-Key Mode (multiple keys, one channel)'],

@@ -1915,7 +1915,16 @@ export function ChannelMutateDrawer({
         setConfigurationSection(getChannelConfigurationSection(field))
         setPendingErrorFocus(field)
       }
-      toast.error(t('Please fix the highlighted fields before saving'))
+      const fieldError = field
+        ? (errors as Record<string, { message?: string } | undefined>)[field]
+        : undefined
+      const message =
+        typeof fieldError?.message === 'string' && fieldError.message
+          ? t(fieldError.message)
+          : undefined
+      toast.error(t('Please fix the highlighted fields before saving'), {
+        description: message,
+      })
     },
     [t]
   )
