@@ -363,6 +363,7 @@ const SENSITIVE_FORM_FIELDS = [
   'allow_speed',
   'claude_beta_query',
   'ollama_openai_chat',
+  'alpha_search_enabled',
   'disable_task_polling_sleep',
   'upstream_model_update_check_enabled',
   'upstream_model_update_auto_sync_enabled',
@@ -2182,6 +2183,25 @@ export function ChannelMutateDrawer({
               )}
             </FormDescription>
           </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked}
+              checked={field.value === true}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
+  const alphaSearchFields = currentType === 1 && (
+    <FormField
+      control={form.control}
+      name='alpha_search_enabled'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between px-4 py-3'>
+          <FormLabel>{t('Relay /v1/alpha/search')}</FormLabel>
           <FormControl>
             <Switch
               disabled={sensitiveLocked}
@@ -5169,6 +5189,7 @@ export function ChannelMutateDrawer({
                 />
                 {formatFields}
                 {ollamaOpenAIChatFields}
+                {alphaSearchFields}
                 {thinkingFields}
                 {passthroughFields}
                 {systemPromptFields}

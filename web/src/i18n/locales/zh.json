@@ -8342,6 +8342,7 @@
     "Use one available reset credit for this channel. The reset request is sent only after confirmation.": "将为当前渠道使用 1 次可用重置次数。只有确认后才会发送重置请求。",
     "Use one available reset credit to refresh the current Codex usage windows.": "使用 1 次可用重置次数，刷新当前 Codex 用量窗口。",
     "Use OpenAI-compatible Ollama chat API": "使用 Ollama 的 OpenAI 兼容对话接口",
+    "Relay /v1/alpha/search": "转发 /v1/alpha/search",
     "Use our unified OpenAI-compatible endpoint in your applications": "在应用中使用我们兼容 OpenAI 的统一接口",
     "Use Passkey or 2FA to confirm your identity before revealing this channel key.": "请使用 Passkey 或双重身份验证确认身份后再查看此渠道密钥。",
     "Use Passkey to sign in without entering your password.": "使用通行密钥登录，无需输入密码。",
