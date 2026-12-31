@@ -8342,6 +8342,7 @@
     "Use one available reset credit for this channel. The reset request is sent only after confirmation.": "Use one available reset credit for this channel. The reset request is sent only after confirmation.",
     "Use one available reset credit to refresh the current Codex usage windows.": "Use one available reset credit to refresh the current Codex usage windows.",
     "Use OpenAI-compatible Ollama chat API": "Use OpenAI-compatible Ollama chat API",
+    "Relay /v1/alpha/search": "Relay /v1/alpha/search",
     "Use our unified OpenAI-compatible endpoint in your applications": "Use our unified OpenAI-compatible endpoint in your applications",
     "Use Passkey or 2FA to confirm your identity before revealing this channel key.": "Use Passkey or 2FA to confirm your identity before revealing this channel key.",
     "Use Passkey to sign in without entering your password.": "Use Passkey to sign in without entering your password.",

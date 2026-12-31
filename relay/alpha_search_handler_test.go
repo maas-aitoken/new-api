@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -74,6 +75,80 @@ func TestBuildAlphaSearchRequestBodyRewritesModel(t *testing.T) {
 			out, err := buildAlphaSearchRequestBody([]byte(tt.raw), "gpt-5.1", "gpt-5.1-mapped")
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, string(out))
+		})
+	}
+}
+
+// An OpenAI channel relays /v1/alpha/search once alpha_search_enabled is on:
+// the raw body reaches the same path upstream, the response returns unchanged
+// and the call settles one web search. With the setting off, or on a channel
+// that cannot relay the endpoint, the call fails retryably without sending
+// anything.
+func TestAlphaSearchHelper(t *testing.T) {
+	service.InitHttpClient()
+	gin.SetMode(gin.TestMode)
+	batch, logConsume := common.BatchUpdateEnabled, common.LogConsumeEnabled
+	common.BatchUpdateEnabled, common.LogConsumeEnabled = true, false
+	t.Cleanup(func() { common.BatchUpdateEnabled, common.LogConsumeEnabled = batch, logConsume })
+
+	const body = `{"id":"session-1","model":"gpt-6-astra","input":[],"commands":{"search_query":[{"q":"weather"}]},"max_output_tokens":2000}`
+	const response = `{"output":"weather results","results":[{"type":"text_result","url":"https://example.com/"}]}`
+	tests := []struct {
+		name        string
+		channelType int
+		enabled     bool
+		relayed     bool
+	}{
+		{name: "OpenAI channel with alpha search enabled", channelType: constant.ChannelTypeOpenAI, enabled: true, relayed: true},
+		{name: "OpenAI channel by default", channelType: constant.ChannelTypeOpenAI},
+		{name: "channel without the endpoint", channelType: constant.ChannelTypeDeepSeek, enabled: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			var gotBody []byte
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				gotBody, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, response)
+			}))
+			t.Cleanup(upstream.Close)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-6-astra")
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channelType)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-test")
+			common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AlphaSearchEnabled: tc.enabled})
+
+			request, err := helper.GetAndValidateRequest(c, types.RelayFormatOpenAIAlphaSearch)
+			require.NoError(t, err)
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAIAlphaSearch, request, nil)
+			require.NoError(t, err)
+			info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(body)}
+			_, err = helper.ModelPriceHelper(c, info, 0, request.GetTokenCountMeta())
+			require.NoError(t, err)
+			settlement := &recordedSettlement{}
+			info.Billing = settlement
+
+			apiErr := AlphaSearchHelper(c, info)
+			if !tc.relayed {
+				require.NotNil(t, apiErr)
+				assert.False(t, types.IsSkipRetryError(apiErr))
+				assert.Empty(t, gotPath)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, "/v1/alpha/search", gotPath)
+			assert.Equal(t, body, string(gotBody))
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.Equal(t, response, recorder.Body.String())
+			assert.Equal(t, []int{5000}, settlement.settled)
 		})
 	}
 }

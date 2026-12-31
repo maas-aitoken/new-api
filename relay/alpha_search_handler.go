@@ -22,20 +22,25 @@ import (
 func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 
+	var supported bool
 	switch info.ChannelType {
 	case constant.ChannelTypeSub2API,
 		constant.ChannelTypeNewAPI,
 		constant.ChannelTypeCodex,
 		constant.ChannelTypeAdvancedCustom:
+		supported = true
+	case constant.ChannelTypeOpenAI:
+		supported = info.ChannelOtherSettings.AlphaSearchEnabled
 	default:
 		// Provider plugin channels serve the paths of their relay routes.
-		if info.ApiType != constant.APITypeProviderPlugin {
-			// Allow retry onto another channel that may support this endpoint.
-			return types.NewError(
-				errors.New("channel does not support /v1/alpha/search"),
-				types.ErrorCodeInvalidRequest,
-			)
-		}
+		supported = info.ApiType == constant.APITypeProviderPlugin
+	}
+	if !supported {
+		// Allow retry onto another channel that may support this endpoint.
+		return types.NewError(
+			errors.New("channel does not support /v1/alpha/search"),
+			types.ErrorCodeInvalidRequest,
+		)
 	}
 
 	request, ok := info.Request.(*dto.AlphaSearchRequest)
