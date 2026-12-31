@@ -1377,6 +1377,14 @@ func (channel *Channel) GetHeaderOverride() map[string]any {
 	return headerOverride
 }
 
+// GetAutoDisabledChannels returns every automatically disabled channel with its
+// key, for the probes that decide whether to re-enable it.
+func GetAutoDisabledChannels() ([]*Channel, error) {
+	var channels []*Channel
+	err := DB.Where("status = ?", common.ChannelStatusAutoDisabled).Find(&channels).Error
+	return channels, err
+}
+
 func GetChannelsByIds(ids []int) ([]*Channel, error) {
 	var channels []*Channel
 	err := DB.Where("id in (?)", ids).Find(&channels).Error

@@ -30,7 +30,7 @@ func setupUsageAnalyticsControllerTestDB(t *testing.T) {
 	t.Helper()
 	db := setupModelListControllerTestDB(t)
 	// Tokens: self usage includes the business keys the user takes part in as a member.
-	require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.Log{}, &model.UserDataScope{}, &model.UserDataScopeOrg{}, &model.UserQuotaManagerUser{}, &model.UserQuotaManagerOrg{}, &model.Token{}))
+	require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.Log{}, &model.UserDataScope{}, &model.UserDataScopeOrg{}, &model.UserQuotaManagerUser{}, &model.UserQuotaManagerOrg{}, &model.UserFinanceExporter{}, &model.Token{}))
 	rows := []model.QuotaData{
 		{UserID: 1, Username: "alice", ModelName: "gpt-a", CreatedAt: 3600, Count: 2, Quota: 100, TokenUsed: 40, LastCalledAt: 3601},
 		{UserID: 2, Username: "bob", ModelName: "gpt-b", CreatedAt: 3600, Count: 5, Quota: 300, TokenUsed: 90, LastCalledAt: 3602},
@@ -730,6 +730,51 @@ func TestUsageDataScopeFlagsTheSelfFilters(t *testing.T) {
 		require.NotNil(t, scope.Data.SelfFilters)
 		assert.True(t, *scope.Data.SelfFilters)
 	}
+}
+
+// The usage details sheet is for administrators and accounts granted finance export; the scope tells the console.
+func TestUsageDetailNeedsFinanceExport(t *testing.T) {
+	setupUsageAnalyticsControllerTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Supplier{}, &model.SupplierChannel{}, &model.IselfHourlyUsage{}))
+	type scopeResponse struct {
+		Success bool `json:"success"`
+		Data    struct {
+			FinanceExport bool `json:"finance_export"`
+		} `json:"data"`
+	}
+	type detailResponse struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Rows []model.UsageDetailRow `json:"rows"`
+		} `json:"data"`
+	}
+	const target = "/api/data/usage-detail?start_timestamp=1&end_timestamp=7200"
+	detailStatus := func(role int) int {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", 1)
+		ctx.Set("role", role)
+		ctx.Request = httptest.NewRequest(http.MethodGet, target, nil)
+		GetUsageDetail(ctx)
+		return recorder.Code
+	}
+	assert.False(t, serveUsageAnalyticsAs[scopeResponse](t, GetUsageDataScope, 1, common.RoleCommonUser, "/api/data/scope").Data.FinanceExport)
+	assert.Equal(t, http.StatusForbidden, detailStatus(common.RoleCommonUser))
+
+	require.NoError(t, model.DB.Create(&model.User{Id: 1, Username: "alice", Password: "unused-password-hash", AffCode: "fe-alice", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, model.AddFinanceExporters([]int{1}, 3))
+	assert.True(t, serveUsageAnalyticsAs[scopeResponse](t, GetUsageDataScope, 1, common.RoleCommonUser, "/api/data/scope").Data.FinanceExport)
+	// A granted account still sees only its own scope.
+	detail := serveUsageAnalyticsAs[detailResponse](t, GetUsageDetail, 1, common.RoleCommonUser, target)
+	require.True(t, detail.Success)
+	require.Len(t, detail.Data.Rows, 1)
+	assert.Equal(t, "alice", detail.Data.Rows[0].Username)
+	assert.Equal(t, model.SupplierSourceDirect, detail.Data.Rows[0].Source)
+
+	require.NoError(t, model.RemoveFinanceExporter(1))
+	admin := serveUsageAnalyticsAs[detailResponse](t, GetUsageDetail, 1, common.RoleAdminUser, target)
+	require.True(t, admin.Success)
+	assert.Len(t, admin.Data.Rows, 2)
 }
 
 // The bills API answers "未出账" until every supplier with usage in the month is settled, then the

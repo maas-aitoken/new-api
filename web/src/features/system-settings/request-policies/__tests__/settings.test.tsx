@@ -304,6 +304,22 @@ describe('request policy settings', () => {
     expect(api.patch).not.toHaveBeenCalled()
   })
 
+  it('the attempt threshold defaults to 20 and accepts 0 to turn it off', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    const attempts = await screen.findByRole('spinbutton', {
+      name: 'Minimum attempts in window',
+    })
+    expect(attempts).toHaveValue(20)
+    fireEvent.change(attempts, { target: { value: '0' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        { options: { AutomaticDisableFailureRateMinAttempts: '0' } }
+      )
+    )
+  })
+
   it('failure rate gate outside 1-100 is rejected', async () => {
     await renderPolicies('/system-settings/request-policies/health')
     const gate = await screen.findByRole('spinbutton', {

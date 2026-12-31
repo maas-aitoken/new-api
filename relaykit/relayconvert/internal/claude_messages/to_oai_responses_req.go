@@ -188,6 +188,22 @@ func claudeMessagesToResponsesInput(messages []dto.ClaudeMessage) (json.RawMessa
 						"file_data": source,
 					})
 				}
+			case "thinking":
+				// A replayed thinking block is a standalone reasoning item, placed
+				// where the block sat, so it precedes the tool call it led to.
+				// ponytail: every thinking block is replayed; context_management's
+				// clear_thinking keep setting is ignored. Honor it if a client's
+				// prompt grows too large.
+				if block.Thinking == nil || strings.TrimSpace(*block.Thinking) == "" {
+					continue
+				}
+				flushContent()
+				input = append(input, map[string]any{
+					"type": "reasoning",
+					"content": []map[string]any{
+						{"type": "reasoning_text", "text": *block.Thinking},
+					},
+				})
 			case "tool_use":
 				flushContent()
 				arguments, err := kitutil.Marshal(block.Input)

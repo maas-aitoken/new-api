@@ -60,6 +60,7 @@ func requestPolicyDefaultOptions() map[string]string {
 	defaults["AutomaticDisableFailureRateEnabled"] = strconv.FormatBool(common.AutomaticDisableFailureRateEnabled)
 	defaults["AutomaticDisableFailureRateWindowMinutes"] = strconv.Itoa(common.AutomaticDisableFailureRateWindowMinutes)
 	defaults["AutomaticDisableFailureRateThreshold"] = strconv.Itoa(common.AutomaticDisableFailureRateThreshold)
+	defaults["AutomaticDisableFailureRateMinAttempts"] = strconv.Itoa(common.AutomaticDisableFailureRateMinAttempts)
 	defaults["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	defaults["ChannelDisableThreshold"] = strconv.FormatFloat(common.ChannelDisableThreshold, 'f', -1, 64)
 	return defaults
@@ -70,7 +71,7 @@ func IsRequestPolicyOption(key string) bool {
 		return true
 	}
 	switch key {
-	case "AutomaticEnableChannelEnabled", "ChannelDisableThreshold", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_channel_minutes", "monitor_setting.channel_test_concurrency", "monitor_setting.channel_test_mode", "RetryTimes", "AutomaticRetryStatusCodes", "AutomaticDisableChannelEnabled", "AutomaticDisableFailureRateEnabled", "AutomaticDisableFailureRateWindowMinutes", "AutomaticDisableFailureRateThreshold", "AutomaticDisableStatusCodes", "AutomaticDisableKeywords", "UpstreamRefusalRetryEnabled", "UpstreamRefusalRetryAutoOnly", "UpstreamRefusalOpeningTexts":
+	case "AutomaticEnableChannelEnabled", "ChannelDisableThreshold", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_channel_minutes", "monitor_setting.channel_test_concurrency", "monitor_setting.channel_test_mode", "RetryTimes", "AutomaticRetryStatusCodes", "AutomaticDisableChannelEnabled", "AutomaticDisableFailureRateEnabled", "AutomaticDisableFailureRateWindowMinutes", "AutomaticDisableFailureRateThreshold", "AutomaticDisableFailureRateMinAttempts", "AutomaticDisableStatusCodes", "AutomaticDisableKeywords", "UpstreamRefusalRetryEnabled", "UpstreamRefusalRetryAutoOnly", "UpstreamRefusalOpeningTexts":
 		return true
 	}
 	return false
@@ -149,6 +150,10 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 	failureRateThreshold, err := strconv.Atoi(raw["AutomaticDisableFailureRateThreshold"])
 	if err != nil || failureRateThreshold < 1 || failureRateThreshold > 100 {
 		return nil, fmt.Errorf("failure rate threshold must be between 1 and 100")
+	}
+	failureRateMinAttempts, err := strconv.Atoi(raw["AutomaticDisableFailureRateMinAttempts"])
+	if err != nil || failureRateMinAttempts < 0 {
+		return nil, fmt.Errorf("failure rate minimum attempts must be a non-negative integer")
 	}
 	snapshot.RetryCodes, err = operation_setting.ParseHTTPStatusCodeRanges(raw["AutomaticRetryStatusCodes"])
 	if err != nil {

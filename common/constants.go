@@ -156,6 +156,7 @@ var AutomaticDisableChannelEnabled = false
 var AutomaticDisableFailureRateEnabled = false
 var AutomaticDisableFailureRateWindowMinutes = 30
 var AutomaticDisableFailureRateThreshold = 100
+var AutomaticDisableFailureRateMinAttempts = 20
 var AutomaticEnableChannelEnabled = false
 var QuotaRemindEnabled = true
 var QuotaRemindThreshold = 1000

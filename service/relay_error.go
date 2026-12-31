@@ -161,17 +161,26 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	if modelName == "" {
 		modelName = c.GetString("model")
 	}
-	modelCircuitMatched := operation_setting.IsChannelModelCircuitBreakerEnabled() &&
-		channelError.AutoBan && modelName != "" && IsChannelModelFailureMatch(err)
-	if modelCircuitMatched {
+	reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+	breakerEnabled := operation_setting.IsChannelModelCircuitBreakerEnabled()
+	alertRuleMatched, alertRuleDisableReason := EvaluateChannelErrorAlertRules(
+		channelError.ChannelId, channelError.ChannelName, modelName, err, reason,
+		channelError.AutoBan,
+	)
+	modelCircuitMatched := breakerEnabled && channelError.AutoBan && modelName != "" && IsChannelModelFailureMatch(err)
+	if alertRuleDisableReason == "" && modelCircuitMatched {
 		if RecordChannelModelFailure(channelError.ChannelId, modelName) {
-			reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
 			gopool.Go(func() {
 				DisableChannelModel(channelError.ChannelId, modelName, channelError.ChannelName, reason, err.UpstreamStatusCode(), channelError.AutoBan)
 			})
 		}
-	} else if ShouldDisableChannel(err) && channelError.AutoBan {
-		reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+	}
+	if alertRuleDisableReason != "" {
+		gopool.Go(func() {
+			DisableChannel(channelError, alertRuleDisableReason)
+		})
+	}
+	if !modelCircuitMatched && !alertRuleMatched && ShouldDisableChannel(err) && channelError.AutoBan {
 		gopool.Go(func() {
 			DisableChannel(channelError, reason)
 		})
@@ -186,6 +195,9 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			ClearChannelFailureRateCounters(channelError.ChannelId)
 			reason := fmt.Sprintf("channel failure rate %d%% (%d/%d attempts within %d minutes) reached the %d%% gate",
 				failures*100/total, failures, total, common.AutomaticDisableFailureRateWindowMinutes, channelFailureRateThreshold())
+			if common.AutomaticDisableFailureRateMinAttempts > 0 {
+				reason += fmt.Sprintf(" with at least %d attempts", common.AutomaticDisableFailureRateMinAttempts)
+			}
 			gopool.Go(func() {
 				DisableChannel(channelError, reason)
 			})

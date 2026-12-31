@@ -11,7 +11,37 @@ const (
 	ChannelModelEventProbeSuccess = "probe_success"
 	ChannelModelEventProbeFailed  = "probe_failed"
 	ChannelModelEventRecovered    = "recovered"
+
+	// Channel error alert rule events share the table but are listed apart
+	// from circuit breaker events.
+	ChannelModelEventRuleAlert            = "rule_alert"
+	ChannelModelEventRuleChannelDisabled  = "rule_channel_disabled"
+	ChannelModelEventRuleProbeSuccess     = "rule_probe_success"
+	ChannelModelEventRuleProbeFailed      = "rule_probe_failed"
+	ChannelModelEventRuleChannelRecovered = "rule_channel_recovered"
 )
+
+// ChannelModelRuleEvents lists the event types written by channel error alert rules.
+var ChannelModelRuleEvents = []string{
+	ChannelModelEventRuleAlert,
+	ChannelModelEventRuleChannelDisabled,
+	ChannelModelEventRuleProbeSuccess,
+	ChannelModelEventRuleProbeFailed,
+	ChannelModelEventRuleChannelRecovered,
+}
+
+// GetLatestChannelRuleEvent returns the newest alert rule event of a channel,
+// or nil when it has none. Recovery reads it to pace probes and to carry the
+// consecutive success count across probe runs and nodes.
+func GetLatestChannelRuleEvent(channelID int) (*ChannelModelEvent, error) {
+	var events []ChannelModelEvent
+	err := DB.Where("channel_id = ? AND event IN ?", channelID, ChannelModelRuleEvents).
+		Order("id DESC").Limit(1).Find(&events).Error
+	if err != nil || len(events) == 0 {
+		return nil, err
+	}
+	return &events[0], nil
+}
 
 type ChannelModelEvent struct {
 	Id           int64  `json:"id" gorm:"primaryKey"`
@@ -39,10 +69,12 @@ type ChannelModelEventQuery struct {
 	ChannelId int
 	Model     string
 	Event     string
-	StartTime int64
-	EndTime   int64
-	Offset    int
-	Limit     int
+	// RuleEvents selects alert rule events instead of circuit breaker events.
+	RuleEvents bool
+	StartTime  int64
+	EndTime    int64
+	Offset     int
+	Limit      int
 }
 
 func GetChannelModelEvents(query ChannelModelEventQuery) ([]ChannelModelEvent, int64, error) {
@@ -55,6 +87,11 @@ func GetChannelModelEvents(query ChannelModelEventQuery) ([]ChannelModelEvent, i
 	}
 	if event := strings.TrimSpace(query.Event); event != "" {
 		db = db.Where("event = ?", event)
+	}
+	if query.RuleEvents {
+		db = db.Where("event IN ?", ChannelModelRuleEvents)
+	} else {
+		db = db.Where("event NOT IN ?", ChannelModelRuleEvents)
 	}
 	if query.StartTime > 0 {
 		db = db.Where("created_at >= ?", query.StartTime)

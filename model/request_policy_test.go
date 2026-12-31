@@ -143,6 +143,9 @@ func TestRequestPolicyValidatesFailureRateSettings(t *testing.T) {
 		{"AutomaticDisableFailureRateThreshold": "0"},
 		{"AutomaticDisableFailureRateThreshold": "101"},
 		{"AutomaticDisableFailureRateThreshold": "abc"},
+		{"AutomaticDisableFailureRateMinAttempts": "-1"},
+		{"AutomaticDisableFailureRateMinAttempts": "1.5"},
+		{"AutomaticDisableFailureRateMinAttempts": "abc"},
 	} {
 		snapshot, err := BuildRequestPolicy(invalid)
 		assert.Error(t, err)
@@ -152,4 +155,9 @@ func TestRequestPolicyValidatesFailureRateSettings(t *testing.T) {
 	snapshot, err = BuildRequestPolicy(nil)
 	require.NoError(t, err)
 	assert.False(t, snapshot.FailureRateDisable)
+	assert.Equal(t, "20", snapshot.Options["AutomaticDisableFailureRateMinAttempts"])
+
+	snapshot, err = BuildRequestPolicy(map[string]string{"AutomaticDisableFailureRateMinAttempts": "0"})
+	require.NoError(t, err)
+	assert.Equal(t, "0", snapshot.Options["AutomaticDisableFailureRateMinAttempts"])
 }

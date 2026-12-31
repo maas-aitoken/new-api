@@ -29,6 +29,7 @@ import (
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(channelModelRecoveryHandler{})
+	service.RegisterSystemTaskHandler(channelErrorAlertRecoveryHandler{})
 	service.RegisterSystemTaskHandler(capabilityGateEventCleanupHandler{})
 	service.RegisterSystemTaskHandler(autoRouteLogCleanupHandler{})
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
@@ -43,6 +44,31 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
 	service.RegisterSystemTaskHandler(tokenDailySpendAlertHandler{})
+	service.RegisterSystemTaskHandler(supplierBillSettleHandler{})
+}
+
+// supplierBillSettleHandler settles the supplier bills a confirmation marked settling. The confirm API
+// enqueues it; the schedule only sweeps up a request whose enqueue was lost, so it runs while one waits.
+type supplierBillSettleHandler struct{}
+
+func (supplierBillSettleHandler) Type() string { return model.SystemTaskTypeSupplierBillSettle }
+
+func (supplierBillSettleHandler) Enabled() bool {
+	waiting, err := model.HasSettlingSupplierBills()
+	return err == nil && waiting
+}
+
+func (supplierBillSettleHandler) Interval() time.Duration { return time.Minute }
+
+func (supplierBillSettleHandler) NewPayload() any { return nil }
+
+func (supplierBillSettleHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	settled, failed, err := model.SettlePendingSupplierBills(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]any{"settled": settled, "failed": failed}, err)
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks
@@ -246,6 +272,38 @@ func (channelModelRecoveryHandler) Interval() time.Duration {
 }
 
 func (channelModelRecoveryHandler) NewPayload() any { return nil }
+
+// channelErrorAlertRecoveryHandler probes the channels alert rules disabled
+// and re-enables them; see runChannelErrorAlertRecoveryTask.
+type channelErrorAlertRecoveryHandler struct{}
+
+func (channelErrorAlertRecoveryHandler) Type() string {
+	return model.SystemTaskTypeChannelAlertRecovery
+}
+
+func (channelErrorAlertRecoveryHandler) Enabled() bool {
+	setting := operation_setting.GetMonitorSetting()
+	return setting.ChannelErrorAlertRulesEnabled && setting.ChannelErrorAlertRecoveryEnabled
+}
+
+func (channelErrorAlertRecoveryHandler) Interval() time.Duration {
+	minutes := operation_setting.GetMonitorSetting().ChannelErrorAlertRecoveryIntervalMinutes
+	if minutes < 1 {
+		minutes = operation_setting.DefaultChannelModelRecoveryIntervalMinutes
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+func (channelErrorAlertRecoveryHandler) NewPayload() any { return nil }
+
+func (channelErrorAlertRecoveryHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	summary, err := runChannelErrorAlertRecoveryTask(ctx, probeChannelForAlertRecovery, service.NewSystemTaskProgressReporter(task, runnerID))
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
 
 // capabilityGateEventCleanupHandler 清理超过保留期的能力门控事件。
 // 它必须是独立任务：挂在渠道恢复任务上时，只要断路器没开、也没有过期的

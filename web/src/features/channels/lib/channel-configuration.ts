@@ -69,6 +69,7 @@ const CONFIGURATION_BLOCKS = {
       'pass_through_body_enabled',
       'responses_websocket_enabled',
       'ollama_openai_chat',
+      'alpha_search_enabled',
       'system_prompt',
       'system_prompt_override',
     ],
@@ -178,6 +179,7 @@ export function getChannelConfigurationState(
         (pluginChannel && plugin?.responsesWebsocket === true)) &&
         values.responses_websocket_enabled) ||
       (values.type === CHANNEL_TYPE_OLLAMA && values.ollama_openai_chat) ||
+      (values.type === 1 && values.alpha_search_enabled) ||
       values.system_prompt?.trim() ||
       values.system_prompt_override
     ),

@@ -25,6 +25,7 @@ type supplierRequest struct {
 	SettlementMethod string  `json:"settlement_method"`
 	Currency         string  `json:"currency"`
 	FinanceCode      string  `json:"finance_code"`
+	AllocationBasis  string  `json:"allocation_basis"`
 	DefaultRate      float64 `json:"default_rate"`
 	Description      string  `json:"description"`
 	Enabled          *bool   `json:"enabled"`
@@ -68,10 +69,10 @@ func supplierToJSON(s model.Supplier) gin.H {
 	if s.FinanceCode != nil {
 		financeCode = *s.FinanceCode
 	}
-	return gin.H{"id": s.Id, "name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": financeCode, "default_rate": supplierFloat(s.DefaultRateMicros), "enabled": s.Enabled, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "channel_count": s.ChannelCount, "model_count": s.ModelCount, "service_status": s.ServiceStatus, "created_time": s.CreatedTime, "updated_time": s.UpdatedTime}
+	return gin.H{"id": s.Id, "name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": financeCode, "allocation_basis": s.AllocationBasis, "default_rate": supplierFloat(s.DefaultRateMicros), "enabled": s.Enabled, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "channel_count": s.ChannelCount, "model_count": s.ModelCount, "service_status": s.ServiceStatus, "created_time": s.CreatedTime, "updated_time": s.UpdatedTime}
 }
 func supplierBillToJSON(b model.SupplierBill) gin.H {
-	return gin.H{"id": b.Id, "supplier_id": b.SupplierId, "bill_month": b.BillMonth, "version": b.Version, "status": b.Status, "currency": b.Currency, "amount": supplierFloat(b.AmountMicros), "rate": supplierFloat(b.RateMicros), "cny_amount": supplierFloat(b.CNYAmountMicros), "estimated_snapshot": supplierFloat(b.EstimatedSnapshotMicros), "remark": b.Remark, "settled_at": b.SettledAt, "settled_by": b.SettledBy, "superseded_by": b.SupersededBy, "created_at": b.CreatedAt, "updated_at": b.UpdatedAt}
+	return gin.H{"id": b.Id, "supplier_id": b.SupplierId, "bill_month": b.BillMonth, "version": b.Version, "status": b.Status, "currency": b.Currency, "amount": supplierFloat(b.AmountMicros), "rate": supplierFloat(b.RateMicros), "cny_amount": supplierFloat(b.CNYAmountMicros), "estimated_snapshot": supplierFloat(b.EstimatedSnapshotMicros), "remark": b.Remark, "settled_at": b.SettledAt, "settled_by": b.SettledBy, "superseded_by": b.SupersededBy, "settle_error": b.SettleError, "created_at": b.CreatedAt, "updated_at": b.UpdatedAt}
 }
 func supplierAdjustmentToJSON(a model.SupplierBillAdjustment) gin.H {
 	return gin.H{"id": a.Id, "bill_id": a.BillId, "fee_month": a.FeeMonth, "type": a.Type, "currency": a.Currency, "amount": supplierFloat(a.AmountMicros), "rate": supplierFloat(a.RateMicros), "cny_amount": supplierFloat(a.CNYAmountMicros), "reason": a.Reason, "created_at": a.CreatedAt, "created_by": a.CreatedBy}
@@ -119,7 +120,7 @@ func CreateSupplier(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
-	s := model.Supplier{Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, FinanceCode: &req.FinanceCode, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
+	s := model.Supplier{Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, FinanceCode: &req.FinanceCode, AllocationBasis: req.AllocationBasis, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
 	if err := model.CreateSupplier(&s, c.GetInt("id")); err != nil {
 		supplierError(c, err)
 		return
@@ -133,7 +134,7 @@ func UpdateSupplier(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
-	s := model.Supplier{Id: req.Id, Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, FinanceCode: &req.FinanceCode, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
+	s := model.Supplier{Id: req.Id, Name: req.Name, Type: req.Type, Website: req.Website, Owner: req.Owner, Contact: req.Contact, SettlementMethod: req.SettlementMethod, Currency: req.Currency, FinanceCode: &req.FinanceCode, AllocationBasis: req.AllocationBasis, DefaultRateMicros: supplierMicrosFromFloat(req.DefaultRate), Description: req.Description}
 	if err := model.UpdateSupplier(&s, c.GetInt("id")); err != nil {
 		supplierError(c, err)
 		return
@@ -426,11 +427,15 @@ func ConfirmSupplierBill(c *gin.Context) {
 	}
 	billID, _ := strconv.Atoi(c.Param("bill_id"))
 	version, _ := strconv.Atoi(c.Query("version"))
-	if err := model.ConfirmSupplierBill(id, billID, version, c.GetInt("id")); err != nil {
+	if err := model.RequestSupplierBillSettlement(id, billID, version, c.GetInt("id")); err != nil {
 		supplierError(c, err)
 		return
 	}
-	common.ApiSuccess(c, nil)
+	// The bill is settled by a system task; when this enqueue fails, the task's scheduled sweep picks it up.
+	if _, _, err := service.EnqueueSystemTask(model.SystemTaskTypeSupplierBillSettle, nil); err != nil {
+		common.SysError(common.LogText("failed to enqueue supplier bill settlement: %s", err.Error()))
+	}
+	common.ApiSuccess(c, gin.H{"status": model.SupplierBillSettling})
 }
 func GetSupplierAllocations(c *gin.Context) {
 	id, ok := supplierID(c)
@@ -505,6 +510,27 @@ func GetSupplierFinanceRatios(c *gin.Context) {
 		writeSupplierFinanceRatiosError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
 	default:
 		writeSupplierFinanceRatios(c, http.StatusOK, ratios)
+	}
+}
+
+// GetSupplierFinanceReport replies like Cloud's internal monthly report: a bare JSON array of
+// channels and Kratos error bodies; month comes from the query and defaults to last month.
+func GetSupplierFinanceReport(c *gin.Context) {
+	month := strings.TrimSpace(c.Query("month"))
+	if month == "" {
+		month = model.DefaultSupplierBillMonth()
+	}
+	report, err := model.GetSupplierFinanceReport(month)
+	switch {
+	case errors.Is(err, model.ErrSupplierFinanceMonth):
+		writeSupplierFinanceRatiosError(c, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+	case errors.Is(err, model.ErrSupplierCostDiffUnset):
+		writeSupplierFinanceRatiosError(c, http.StatusInternalServerError, "COST_DIFF_ACCOUNT_UNSET", err.Error())
+	case err != nil:
+		common.SysError(common.LogText("finance monthly report failed: %v", err))
+		writeSupplierFinanceRatiosError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
+	default:
+		writeSupplierFinanceRatios(c, http.StatusOK, report)
 	}
 }
 

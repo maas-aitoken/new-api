@@ -363,6 +363,7 @@ const SENSITIVE_FORM_FIELDS = [
   'allow_speed',
   'claude_beta_query',
   'ollama_openai_chat',
+  'alpha_search_enabled',
   'disable_task_polling_sleep',
   'upstream_model_update_check_enabled',
   'upstream_model_update_auto_sync_enabled',
@@ -1915,7 +1916,18 @@ export function ChannelMutateDrawer({
         setConfigurationSection(getChannelConfigurationSection(field))
         setPendingErrorFocus(field)
       }
-      toast.error(t('Please fix the highlighted fields before saving'))
+      const messages = Object.entries(
+        errors as Record<string, { message?: string } | undefined>
+      ).flatMap(([name, error]) => {
+        const message =
+          typeof error?.message === 'string' && error.message
+            ? t(error.message)
+            : ''
+        return message ? [`${name}: ${message}`] : []
+      })
+      toast.error(t('Please fix the highlighted fields before saving'), {
+        description: messages.length > 0 ? messages.join('; ') : undefined,
+      })
     },
     [t]
   )
@@ -1926,13 +1938,25 @@ export function ChannelMutateDrawer({
       const panel = channelFormRef.current?.querySelector(
         '[role="tabpanel"]:not([hidden])'
       )
-      const invalid = panel?.querySelector<HTMLElement>('[aria-invalid="true"]')
-      const item = invalid?.closest<HTMLElement>('[data-slot="form-item"]')
+      const fieldItem = panel
+        ? [...panel.querySelectorAll<HTMLElement>('[data-field-name]')].find(
+            (candidate) => candidate.dataset.fieldName === pendingErrorFocus
+          )
+        : undefined
+      const invalid =
+        fieldItem?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
+        panel?.querySelector<HTMLElement>('[aria-invalid="true"]')
+      const item =
+        fieldItem ?? invalid?.closest<HTMLElement>('[data-slot="form-item"]')
       const controls =
-        'input:not([type="hidden"]), textarea, button, [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
+        'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="combobox"]'
+      const fallbackControls = `${controls}, button, [tabindex]:not([tabindex="-1"])`
       const focusTarget = invalid?.matches(controls)
         ? invalid
-        : item?.querySelector<HTMLElement>(controls)
+        : (item?.querySelector<HTMLElement>(controls) ??
+          (invalid?.matches(fallbackControls)
+            ? invalid
+            : item?.querySelector<HTMLElement>(fallbackControls)))
       item?.scrollIntoView({ block: 'center', behavior: 'smooth' })
       focusTarget?.focus({ preventScroll: true })
       setPendingErrorFocus(null)
@@ -2159,6 +2183,25 @@ export function ChannelMutateDrawer({
               )}
             </FormDescription>
           </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked}
+              checked={field.value === true}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
+  const alphaSearchFields = currentType === 1 && (
+    <FormField
+      control={form.control}
+      name='alpha_search_enabled'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between px-4 py-3'>
+          <FormLabel>{t('Relay /v1/alpha/search')}</FormLabel>
           <FormControl>
             <Switch
               disabled={sensitiveLocked}
@@ -5146,6 +5189,7 @@ export function ChannelMutateDrawer({
                 />
                 {formatFields}
                 {ollamaOpenAIChatFields}
+                {alphaSearchFields}
                 {thinkingFields}
                 {passthroughFields}
                 {systemPromptFields}

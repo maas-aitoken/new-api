@@ -50,7 +50,7 @@ func TestIncreaseUserSubscriptionQuota(t *testing.T) {
 				&SubscriptionTierDropNotice{}))
 			t.Cleanup(func() {
 				operation_setting.SetQuotaManagerSettings(false, 0, "")
-				operation_setting.SetQuotaLockedResetMaxAmount(0)
+				operation_setting.SetQuotaResetMaxAmount(0)
 			})
 			operation_setting.SetQuotaTierEnabled(true)
 			t.Cleanup(func() { operation_setting.SetQuotaTierEnabled(false) })
@@ -64,11 +64,11 @@ func TestIncreaseUserSubscriptionQuota(t *testing.T) {
 				"usage alert once per crossing":   testSubscriptionUsageAlertOncePerCrossing,
 				"resolves quota managers":         testQuotaManagerResolution,
 				"lock pauses until the manager":   testQuotaLockPausesUntilTheManagerActs,
-				"locked tier drops at the reset":  testLockedQuotaTierDropsAtTheReset,
+				"tier drops at the reset":         testQuotaTierDropsAtTheReset,
 			} {
 				operation_setting.SetQuotaTierEnabled(true)
 				operation_setting.SetQuotaManagerSettings(false, 0, "")
-				operation_setting.SetQuotaLockedResetMaxAmount(0)
+				operation_setting.SetQuotaResetMaxAmount(0)
 				// Plans of one case would join the tier ladder of the next.
 				for _, table := range []string{"users", "tokens", "logs", "quota_data", "subscription_plans", "user_subscriptions", "subscription_pre_consume_records", "subscription_usage_alerts",
 					"user_data_scopes", "user_data_scope_orgs", "user_quota_manager_users", "user_quota_manager_orgs", "user_quota_policies", "subscription_tier_lock_alerts",
@@ -653,13 +653,14 @@ func testQuotaLockPausesUntilTheManagerActs(t *testing.T) {
 	assert.Nil(t, lock)
 }
 
-// The monthly reset moves a locked member down to the smallest tier covering last month's spend,
-// at most the configured quota, and never up; members not locked keep their tier.
-func testLockedQuotaTierDropsAtTheReset(t *testing.T) {
+// The monthly reset moves everyone down to the smallest tier covering last month's spend (a
+// quarter more when not locked), at most the configured quota, and never up; only a locked
+// member is told, and an unlimited tier not locked is kept.
+func testQuotaTierDropsAtTheReset(t *testing.T) {
 	operation_setting.SetQuotaManagerSettings(true, 0, "")
-	operation_setting.SetQuotaLockedResetMaxAmount(3000)
+	operation_setting.SetQuotaResetMaxAmount(3000)
 	tiers := map[int64]SubscriptionPlan{}
-	for _, amount := range []int64{200, 500, 1000, 2000, 3000, 5000, 10000} {
+	for _, amount := range []int64{200, 500, 1000, 2000, 3000, 5000, 10000, 0} {
 		tiers[amount] = seedQuotaIncreasePlan(t, SubscriptionPlan{Title: fmt.Sprintf("tier-%d", amount), TotalAmount: amount, QuotaResetPeriod: SubscriptionResetMonthly}, true)
 	}
 	now := GetDBTimestamp()
@@ -689,7 +690,13 @@ func testLockedQuotaTierDropsAtTheReset(t *testing.T) {
 		{"reset-idle", 3000, 0, true, 200},
 		// Locked at 2000 with spend past it: the reset never raises.
 		{"reset-low", 2000, 2500, true, 2000},
-		{"reset-unlocked", 10000, 50000, false, 10000},
+		{"reset-unlocked-heavy", 10000, 50000, false, 3000},
+		// 450 × 1.25 needs more than 500.
+		{"reset-unlocked-light", 3000, 450, false, 1000},
+		{"reset-unlocked-exact", 5000, 1600, false, 2000},
+		{"reset-unlocked-idle", 3000, 0, false, 200},
+		{"reset-unlocked-low", 500, 800, false, 500},
+		{"reset-unlocked-unlimited", 0, 50000, false, 0},
 	}
 	subs := make([]UserSubscription, len(cases))
 	for i, tc := range cases {
@@ -733,7 +740,7 @@ func testLockedQuotaTierDropsAtTheReset(t *testing.T) {
 	}, told)
 
 	// Without a configured quota (0) a locked member keeps the tier.
-	operation_setting.SetQuotaLockedResetMaxAmount(0)
+	operation_setting.SetQuotaResetMaxAmount(0)
 	_, kept := member("reset-off", 10000, 50000, true)
 	_, err = ResetDueSubscriptions(100)
 	require.NoError(t, err)
@@ -741,4 +748,15 @@ func testLockedQuotaTierDropsAtTheReset(t *testing.T) {
 	require.NoError(t, DB.First(&stored, kept.Id).Error)
 	assert.EqualValues(t, 10000, stored.AmountTotal)
 	assert.Zero(t, stored.AmountUsed)
+
+	// With quota tiers off nobody drops.
+	operation_setting.SetQuotaResetMaxAmount(3000)
+	operation_setting.SetQuotaTierEnabled(false)
+	_, untouched := member("reset-tiers-off", 10000, 50000, false)
+	_, err = ResetDueSubscriptions(100)
+	require.NoError(t, err)
+	var off UserSubscription
+	require.NoError(t, DB.First(&off, untouched.Id).Error)
+	assert.EqualValues(t, 10000, off.AmountTotal)
+	assert.Zero(t, off.AmountUsed)
 }

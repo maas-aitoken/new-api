@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -107,6 +108,42 @@ func TestClaudeMessagesRequestToOpenAIChatToolResultContent(t *testing.T) {
 			assert.Equal(t, "what do you see?", parts[len(parts)-1].Text)
 		})
 	}
+}
+
+// Claude Code replays every prior assistant turn verbatim, signature included,
+// so a thinking block arrives next to the tool call it preceded.
+func TestClaudeMessagesRequestToOpenAIChatReplaysThinking(t *testing.T) {
+	got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
+		Model:     "deepseek-test",
+		MaxTokens: lo.ToPtr(uint(64)),
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: "remember the code, then say OK"},
+			{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+				{Type: "thinking", Thinking: lo.ToPtr("The code is PINEAPPLE-4821."), Signature: ""},
+				{Type: "tool_use", Id: "toolu_1", Name: "save", Input: map[string]any{}},
+			}},
+			{Role: "user", Content: []dto.ClaudeMediaMessage{
+				{Type: "tool_result", ToolUseId: "toolu_1", Content: "saved"},
+			}},
+			{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+				{Type: "thinking", Thinking: lo.ToPtr("It saved fine.")},
+				{Type: "thinking", Thinking: lo.ToPtr("  ")},
+			}},
+		},
+	}, &convmeta.Values{})
+	require.NoError(t, err)
+
+	// [user, assistant(thinking+tool_use), tool, assistant(thinking only)]
+	require.Len(t, got.Messages, 4)
+	assert.Equal(t, "The code is PINEAPPLE-4821.", got.Messages[1].GetReasoningContent())
+	assert.Equal(t, "toolu_1", got.Messages[1].ParseToolCalls()[0].ID)
+
+	// A blank thinking block contributes nothing; a thinking-only turn survives.
+	assert.Equal(t, "It saved fine.", got.Messages[3].GetReasoningContent())
+
+	encoded, err := kitutil.Marshal(got)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"reasoning_content":"The code is PINEAPPLE-4821."`)
 }
 
 func TestClaudeMessagesRequestToOpenAIChatKeepsParallelToolResultsContiguous(t *testing.T) {

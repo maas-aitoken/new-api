@@ -65,8 +65,14 @@ func channelFailureRateThreshold() int {
 	return threshold
 }
 
-func channelFailureRateReached(failures, total, threshold int) bool {
-	return total > 0 && failures*100 >= threshold*total
+func channelFailureRateReached(failures, total, threshold, minAttempts int) bool {
+	if total <= 0 {
+		return false
+	}
+	if minAttempts > 0 && total < minAttempts {
+		return false
+	}
+	return failures*100 >= threshold*total
 }
 
 // RecordChannelFailureRateResult records one channel attempt result and reports
@@ -78,19 +84,20 @@ func RecordChannelFailureRateResult(channelID int, failed bool) (total int, fail
 	}
 	window := channelFailureRateWindow()
 	threshold := channelFailureRateThreshold()
+	minAttempts := max(common.AutomaticDisableFailureRateMinAttempts, 0)
 	now := channelFailureRateNow()
 
 	if common.RedisEnabled && common.RDB != nil {
 		redisTotal, redisFailures, err := recordRedisChannelFailureRate(channelID, failed, now, window)
 		if err == nil {
 			total, failures = int(redisTotal), int(redisFailures)
-			return total, failures, channelFailureRateReached(failures, total, threshold)
+			return total, failures, channelFailureRateReached(failures, total, threshold, minAttempts)
 		}
 		common.SysLog(fmt.Sprintf("failed to record channel failure rate in Redis: channel_id=%d, error=%v", channelID, err))
 	}
 
 	total, failures = recordMemoryChannelFailureRate(channelID, failed, now, window)
-	return total, failures, channelFailureRateReached(failures, total, threshold)
+	return total, failures, channelFailureRateReached(failures, total, threshold, minAttempts)
 }
 
 // ClearChannelFailureRateCounters resets the sliding window of a channel after

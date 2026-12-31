@@ -1044,6 +1044,50 @@ test('an invalid setting in another category is revealed and focused on submissi
   )
 })
 
+test('a validation error on a multi-select field is revealed and focused on submission', async () => {
+  const user = userEvent.setup()
+  editingChannel.models = ''
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  await waitFor(() =>
+    expect(
+      screen.getByRole('tab', { name: /Connection & Models/ })
+    ).toHaveAttribute('aria-selected', 'true')
+  )
+  const modelsInput = within(
+    screen.getByRole('group', { name: 'Models' })
+  ).getByRole('combobox')
+  await waitFor(() => expect(modelsInput).toHaveFocus())
+  expect(modelsInput).toHaveAttribute('aria-invalid', 'true')
+})
+
+test('a channel with legacy non-object setting JSON can still be saved from the edit drawer', async () => {
+  editingChannel.setting = 'null'
+  editingChannel.settings = 'null'
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put.mock.calls[0]?.[1]).toMatchObject({
+    id: 42,
+    setting: expect.any(String),
+    settings: expect.any(String),
+  })
+  expect(JSON.parse(put.mock.calls[0]?.[1]?.setting as string)).toEqual(
+    expect.any(Object)
+  )
+  expect(JSON.parse(put.mock.calls[0]?.[1]?.settings as string)).toEqual(
+    expect.any(Object)
+  )
+})
+
 test.each([
   ['batch', 'Batch Add (one key per line)'],
   ['multi_to_single', 'Multi-Key Mode (multiple keys, one channel)'],
@@ -1808,7 +1852,7 @@ test('configuration from fields unsupported by the selected provider stays unmar
     setting:
       '{"task_plugin_key":"video-a","force_format":true,"responses_websocket_enabled":true}',
     settings:
-      '{"allow_speed":true,"allow_service_tier":true,"upstream_model_update_check_enabled":true,"ollama_openai_chat":true}',
+      '{"allow_speed":true,"allow_service_tier":true,"upstream_model_update_check_enabled":true,"ollama_openai_chat":true,"alpha_search_enabled":true}',
   }
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
@@ -1823,6 +1867,32 @@ test('configuration from fields unsupported by the selected provider stays unmar
       name: 'Use OpenAI-compatible Ollama chat API',
     })
   ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('switch', { name: 'Relay /v1/alpha/search' })
+  ).not.toBeInTheDocument()
+})
+
+test('turning on /v1/alpha/search relay on an OpenAI channel marks Request & Response and saves the setting', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const requestTab = screen.getByRole('tab', { name: /Request & Response/ })
+  expect(requestTab).not.toHaveAccessibleName(/Configured/)
+  await user.click(requestTab)
+  const toggle = screen.getByRole('switch', { name: 'Relay /v1/alpha/search' })
+  expect(toggle).not.toBeChecked()
+  await user.click(toggle)
+  expect(toggle).toBeChecked()
+  expect(requestTab).toHaveAccessibleName(/Configured/)
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { settings: string }
+  expect(JSON.parse(payload.settings)).toMatchObject({
+    alpha_search_enabled: true,
+  })
 })
 
 test('an Ollama channel marks a saved OpenAI-compatible chat setting in Request & Response and saves the toggled value', async () => {

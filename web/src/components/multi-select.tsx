@@ -71,6 +71,9 @@ interface MultiSelectProps {
   emptyText?: string
   /** Optional `id` to wire labels/aria-describedby to the input. */
   id?: string
+  'aria-invalid'?: React.AriaAttributes['aria-invalid']
+  'aria-describedby'?: string
+  'data-form-root'?: string
   /** Disable the entire control. */
   disabled?: boolean
   /**
@@ -413,6 +416,9 @@ export function MultiSelect(props: MultiSelectProps) {
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           aria-label={placeholder}
+          aria-invalid={props['aria-invalid']}
+          aria-describedby={props['aria-describedby']}
+          data-form-root={props['data-form-root']}
         />
       </ComboboxChips>
 

@@ -313,6 +313,9 @@ type ChannelOtherSettings struct {
 	// /v1/chat/completions endpoint. When unset, chat completions keep using
 	// the native /api/chat protocol.
 	OllamaOpenAIChat bool `json:"ollama_openai_chat,omitempty"`
+	// AlphaSearchEnabled lets an OpenAI channel relay /v1/alpha/search for
+	// upstreams that serve Codex standalone web search on that path.
+	AlphaSearchEnabled bool `json:"alpha_search_enabled,omitempty"`
 	// ToolLossPolicy is a channel-level opt-in for request-phase conversion
 	// rejection. Empty follows the default allow policy. Accepted values:
 	// "", "allow", "safe", "strict".
