@@ -189,6 +189,9 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.GET("/data-scopes/:manager_id", controller.GetUserDataScope)
 				adminRoute.PUT("/data-scopes/:manager_id", controller.UpdateUserDataScope)
 				adminRoute.DELETE("/data-scopes/:manager_id", controller.DeleteUserDataScope)
+				adminRoute.GET("/finance-exporters", controller.ListFinanceExporters)
+				adminRoute.POST("/finance-exporters", controller.AddFinanceExporters)
+				adminRoute.DELETE("/finance-exporters/:user_id", controller.RemoveFinanceExporter)
 				adminRoute.GET("/quota-managers", controller.ListQuotaManagerGrants)
 				adminRoute.GET("/quota-managers/:manager_id", controller.GetQuotaManagerGrant)
 				adminRoute.PUT("/quota-managers/:manager_id", controller.UpdateQuotaManagerGrant)
@@ -441,6 +444,8 @@ func SetApiRouter(router *gin.Engine) {
 		dataRoute.GET("/platforms", middleware.UserAuth(), controller.GetUsagePlatforms)
 		dataRoute.GET("/analytics", middleware.UserAuth(), controller.GetUsageAnalytics)
 		dataRoute.GET("/analytics/self", middleware.UserAuth(), controller.GetSelfUsageAnalytics)
+		// The export's usage details sheet; the handler checks the finance export grant.
+		dataRoute.GET("/usage-detail", middleware.UserAuth(), controller.GetUsageDetail)
 		dataRoute.GET("/org-options", middleware.UserAuth(), controller.GetUsageOrgOptions)
 		dataRoute.GET("/iself", middleware.AdminAuth(), controller.GetAdminIselfUsageAnalytics)
 		dataRoute.GET("/iself/self", middleware.UserAuth(), controller.GetSelfIselfUsageAnalytics)
@@ -545,8 +550,10 @@ func SetApiRouter(router *gin.Engine) {
 			supplierRoute.DELETE("/:id/bills/adjustments/:adjustment_id", controller.DeleteSupplierAdjustment)
 			supplierRoute.POST("/:id/bills/:bill_id/confirm", controller.ConfirmSupplierBill)
 		}
-		// Settled supplier bills split by user, in Cloud's finance ratios format; tokens need finance:read (administrators only).
+		// Settled supplier bills split by user, in Cloud's finance ratios and internal monthly report formats;
+		// tokens need finance:read (administrators only).
 		apiRouter.POST("/finance/monthly-ratios", middleware.AdminAuth(), controller.GetSupplierFinanceRatios)
+		apiRouter.GET("/finance/monthly-report", middleware.AdminAuth(), controller.GetSupplierFinanceReport)
 
 		modelsRoute := apiRouter.Group("/models")
 		modelsRoute.Use(middleware.AdminAuth())

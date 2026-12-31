@@ -38,6 +38,7 @@ const (
 	SystemTaskTypeChannelBalance       = "channel_balance"
 	SystemTaskTypeCleanup              = "system_task_cleanup"
 	SystemTaskTypeTokenDailySpend      = "token_daily_spend_alert"
+	SystemTaskTypeSupplierBillSettle   = "supplier_bill_settle"
 
 	systemTaskCleanupBatchSize = 500
 )

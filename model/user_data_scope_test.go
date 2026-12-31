@@ -43,7 +43,7 @@ func TestUserDataScope(t *testing.T) {
 				db = openDialectAnalyticsDB(t, dialect.dbType, dsn)
 			}
 			useDialectAnalyticsDB(t, db, db, dialect.dbType)
-			require.NoError(t, db.AutoMigrate(&UserDataScope{}, &UserDataScopeOrg{}, &UserQuotaManagerUser{}, &UserQuotaManagerOrg{}))
+			require.NoError(t, db.AutoMigrate(&UserDataScope{}, &UserDataScopeOrg{}, &UserQuotaManagerUser{}, &UserQuotaManagerOrg{}, &UserFinanceExporter{}))
 			for name, run := range map[string]func(*testing.T){
 				"replace":                testUserDataScopeReplace,
 				"deleted users hidden":   testUserDataScopeHidesDeletedUsers,
@@ -51,8 +51,9 @@ func TestUserDataScope(t *testing.T) {
 				"accounts by email":      testUserAccountsByEmail,
 				"granted departments":    testUserDataScopeDepartments,
 				"usage viewer scope":     testUsageViewerScope,
+				"finance exporters":      testFinanceExporters,
 			} {
-				for _, table := range []string{"user_data_scopes", "user_data_scope_orgs", "users"} {
+				for _, table := range []string{"user_data_scopes", "user_data_scope_orgs", "user_finance_exporters", "users"} {
 					require.NoError(t, db.Exec("DELETE FROM "+table).Error)
 				}
 				t.Run(name, run)
@@ -241,6 +242,47 @@ func testUsageViewerScope(t *testing.T) {
 	scope, err := GetUsageViewerScope(top.Id)
 	require.NoError(t, err)
 	assert.Nil(t, scope.UserIDs, "the whole company")
+
+	// Every business unit granted as a whole (here BU and Fin) may export the usage details; one is not enough.
+	scope, err = GetUsageViewerScope(granted.Id)
+	require.NoError(t, err)
+	assert.False(t, scope.AllBusinessUnits)
+	_, _, err = ReplaceUserDataScope(granted.Id, nil, []string{"Fin", "BU"}, 1)
+	require.NoError(t, err)
+	scope, err = GetUsageViewerScope(granted.Id)
+	require.NoError(t, err)
+	assert.True(t, scope.AllBusinessUnits)
+	assert.Len(t, scope.UserIDs, 10)
+}
+
+func testFinanceExporters(t *testing.T) {
+	alice := seedUserDataScopeUser(t, "fe-alice", "Alice", "BU/Ops")
+	bob := seedUserDataScopeUser(t, "fe-bob", "Bob", "BU/Sales")
+	gone := seedUserDataScopeUser(t, "fe-gone", "Gone", "")
+	require.NoError(t, AddFinanceExporters([]int{alice.Id, bob.Id, alice.Id}, 1))
+	// Granting again keeps the grant; an unknown account fails the whole save.
+	require.NoError(t, AddFinanceExporters([]int{bob.Id}, 1))
+	require.Error(t, AddFinanceExporters([]int{gone.Id + 1000}, 1))
+	require.NoError(t, AddFinanceExporters([]int{gone.Id}, 1))
+	require.NoError(t, DB.Delete(&gone).Error)
+
+	rows, total, err := ListFinanceExporters("", 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total, "deleted accounts are left out")
+	names := []string{rows[0].Username, rows[1].Username}
+	assert.ElementsMatch(t, []string{alice.Username, bob.Username}, names)
+	rows, total, err = ListFinanceExporters("BOB", 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	assert.Equal(t, bob.Id, rows[0].Id)
+
+	require.NoError(t, RemoveFinanceExporter(alice.Id))
+	granted, err := IsFinanceExporter(alice.Id)
+	require.NoError(t, err)
+	assert.False(t, granted)
+	granted, err = IsFinanceExporter(bob.Id)
+	require.NoError(t, err)
+	assert.True(t, granted)
 }
 
 func testUserDataScopeHidesDeletedUsers(t *testing.T) {

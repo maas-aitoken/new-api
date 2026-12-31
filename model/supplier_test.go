@@ -1,13 +1,17 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -56,7 +60,7 @@ func TestSupplierBillVersionAndAdjustmentRules(t *testing.T) {
 	require.Equal(t, int64(14_600_000), draftRows[0].EstimatedMicros)
 	require.NoError(t, AddSupplierBillAdjustment(supplier.Id, saved.Id, SupplierBillAdjustment{FeeMonth: "2026-10", Type: SupplierAdjustmentCharge, Currency: "CNY", AmountMicros: 1_000_000, RateMicros: supplierMicros, Reason: "late invoice"}))
 	require.ErrorIs(t, AddSupplierBillAdjustment(supplier.Id, saved.Id, SupplierBillAdjustment{FeeMonth: "2026-11", Type: SupplierAdjustmentCharge, Currency: "CNY", AmountMicros: 1_000_000, RateMicros: supplierMicros, Reason: "invalid month"}), ErrSupplierFeeMonth)
-	require.NoError(t, ConfirmSupplierBill(supplier.Id, saved.Id, 1, 1))
+	require.NoError(t, confirmSupplierBill(supplier.Id, saved.Id, 1, 1))
 	require.NoError(t, DB.Model(&QuotaData{}).Where("channel_id = ?", 10).Updates(map[string]any{"quota": 2_000_000}).Error)
 	settledRows, err := GetSupplierSettlementRows("2026-11")
 	require.NoError(t, err)
@@ -76,7 +80,7 @@ func TestSupplierBillVersionAndAdjustmentRules(t *testing.T) {
 	require.Equal(t, saved.Id, revisionRows[0].BillId)
 	require.Equal(t, int64(100_000_000), revisionRows[0].AmountMicros)
 	require.Equal(t, revised.Id, revisionRows[0].RevisionDraftId)
-	require.NoError(t, ConfirmSupplierBill(supplier.Id, revised.Id, revised.Version, 1))
+	require.NoError(t, confirmSupplierBill(supplier.Id, revised.Id, revised.Version, 1))
 	var old SupplierBill
 	require.NoError(t, DB.First(&old, saved.Id).Error)
 	require.Equal(t, SupplierBillSuperseded, old.Status)
@@ -88,6 +92,131 @@ func TestSupplierBillVersionAndAdjustmentRules(t *testing.T) {
 func mustSupplierMonthTimestamp(month string) int64 {
 	parsed, _ := parseSupplierMonth(month)
 	return parsed.AddDate(0, 0, 1).Unix()
+}
+
+// confirmSupplierBill confirms like the API and then runs the settlement task; a settlement that
+// failed in the task returns its stored reason.
+func confirmSupplierBill(supplierID, billID, version, operatorID int) error {
+	if err := RequestSupplierBillSettlement(supplierID, billID, version, operatorID); err != nil {
+		return err
+	}
+	if _, _, err := SettlePendingSupplierBills(context.Background()); err != nil {
+		return err
+	}
+	var bill SupplierBill
+	if err := DB.First(&bill, billID).Error; err != nil {
+		return err
+	}
+	if bill.Status != SupplierBillSettled {
+		return errors.New(bill.SettleError)
+	}
+	return nil
+}
+
+// By charged quota (the default) the cheaper channel pays less; by list price every channel of a
+// supplier gets the same discount whatever its multiplier. Moved iSelf usage carries its list price.
+func TestSupplierAllocationBasis(t *testing.T) {
+	t.Cleanup(newSupplierSQLite(t, "supplier-allocation-basis-"+strconv.FormatInt(time.Now().UnixNano(), 10)))
+	start, end, err := supplierMonthWindow("2026-11")
+	require.NoError(t, err)
+	hour := start + 86400
+	gateway := User{Id: 70, Username: "gw-basis", Password: "password-gw", AffCode: "aff-gw-basis", Status: common.UserStatusEnabled}
+	carol := User{Id: 71, Username: "carol-basis", Password: "password-ca", AffCode: "aff-ca-basis", Email: "carol-basis@example.com", Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(&gateway).Error)
+	require.NoError(t, DB.Create(&carol).Error)
+	// Channel a charges 0.05 of list (50 of 1000), channel b 0.1 (100 of 1000); 40 of b's 100 is iSelf for carol.
+	var iself []IselfHourlyUsage
+	for _, b := range []int{82, 84} {
+		iself = append(iself, IselfHourlyUsage{ForwarderID: int64(gateway.Id), Forwarder: gateway.Username, Applicant: carol.Username, ChannelID: b, ModelName: "m", Count: 1, Quota: 40, ListQuotaDelta: 360})
+	}
+	require.NoError(t, ReplaceIselfHourlyUsage(PlatformLocal, hour, iself))
+	fills := make([]IselfHourlyFill, 0, (end-start)/3600)
+	for h := start; h < end; h += 3600 {
+		if h != hour {
+			fills = append(fills, IselfHourlyFill{Platform: PlatformLocal, Hour: h})
+		}
+	}
+	require.NoError(t, DB.CreateInBatches(fills, 200).Error)
+
+	settle := func(name, basis string, a, b int) map[string]int64 {
+		supplier := &Supplier{Name: name, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY", AllocationBasis: basis}
+		require.NoError(t, CreateSupplier(supplier))
+		for _, id := range []int{a, b} {
+			require.NoError(t, DB.Create(&Channel{Id: id, Name: "basis-" + strconv.Itoa(id), Models: "m", Status: common.ChannelStatusEnabled}).Error)
+		}
+		require.NoError(t, AddSupplierChannels(supplier.Id, []SupplierChannelRef{{ChannelId: a}, {ChannelId: b}}, nil))
+		require.NoError(t, DB.Create(&[]QuotaData{
+			{UserID: carol.Id, Username: carol.Username, ChannelID: a, ModelName: "m", Quota: 50, ListQuotaDelta: 950, Count: 1, CreatedAt: hour},
+			{UserID: gateway.Id, Username: gateway.Username, ChannelID: b, ModelName: "m", Quota: 100, ListQuotaDelta: 900, Count: 1, CreatedAt: hour},
+		}).Error)
+		bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 30_000_000, RateMicros: supplierMicros}, 0, false)
+		require.NoError(t, err)
+		require.NoError(t, confirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
+		allocations, err := GetSupplierBillAllocations(bill.Id)
+		require.NoError(t, err)
+		got := map[string]int64{}
+		for _, row := range allocations {
+			got[strconv.Itoa(row.ChannelId-a)+"/"+row.Username+"/"+row.Source] = row.ActualMicros
+		}
+		return got
+	}
+	// List 1000 + 600 + 400 shares ¥30 at one discount; charged 50 + 60 + 40 weights by the multipliers.
+	assert.Equal(t, map[string]int64{"0/carol-basis/direct": 15_000_000, "1/gw-basis/direct": 9_000_000, "1/carol-basis/iself": 6_000_000}, settle("By list", SupplierAllocationList, 81, 82))
+	assert.Equal(t, map[string]int64{"0/carol-basis/direct": 10_000_000, "1/gw-basis/direct": 12_000_000, "1/carol-basis/iself": 8_000_000}, settle("By charge", "", 83, 84))
+	assert.ErrorContains(t, CreateSupplier(&Supplier{Name: "Bad basis", AllocationBasis: "mixed"}), "Invalid allocation basis")
+}
+
+// Confirming only marks the bill settling, which locks it; the task settles it, or puts it back to
+// draft with the reason when the month's usage is no longer final, and a new confirmation then works.
+func TestSupplierBillSettlesInBackground(t *testing.T) {
+	// A shared in-memory database outlives the test, so each run gets its own.
+	t.Cleanup(newSupplierSQLite(t, "supplier-settle-background-"+strconv.FormatInt(time.Now().UnixNano(), 10)))
+	supplier := &Supplier{Name: "Background Supplier", Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY"}
+	require.NoError(t, CreateSupplier(supplier))
+	require.NoError(t, DB.Create(&Channel{Id: 40, Name: "background-channel", Models: "gpt", Status: common.ChannelStatusEnabled}).Error)
+	require.NoError(t, DB.Create(&SupplierChannel{SupplierId: supplier.Id, ChannelId: 40}).Error)
+	start := mustSupplierMonthTimestamp("2026-11")
+	require.NoError(t, DB.Create(&QuotaData{UserID: 41, Username: "carol", ChannelID: 40, ModelName: "gpt", Quota: 2_000_000, Count: 2, CreatedAt: start}).Error)
+	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 30_000_000, RateMicros: supplierMicros}, 0, false)
+	require.NoError(t, err)
+
+	require.NoError(t, RequestSupplierBillSettlement(supplier.Id, bill.Id, bill.Version, 7))
+	rows, err := GetSupplierSettlementRows("2026-11")
+	require.NoError(t, err)
+	assert.Equal(t, []any{SupplierBillSettling, bill.Id}, []any{rows[0].Status, rows[0].BillId})
+	waiting, err := HasSettlingSupplierBills()
+	require.NoError(t, err)
+	assert.True(t, waiting)
+	assert.ErrorIs(t, RequestSupplierBillSettlement(supplier.Id, bill.Id, bill.Version, 7), ErrSupplierBillSettling)
+	_, err = SaveSupplierBillDraft(SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 1_000_000, RateMicros: supplierMicros}, bill.Version, false)
+	assert.ErrorIs(t, err, ErrSupplierBillSettling)
+	assert.ErrorIs(t, AddSupplierBillAdjustment(supplier.Id, bill.Id, SupplierBillAdjustment{FeeMonth: "2026-10", Type: SupplierAdjustmentCharge, Currency: "CNY", AmountMicros: 1_000_000, RateMicros: supplierMicros, Reason: "late"}), ErrSupplierBillSettling)
+
+	// One recorded iSelf hour makes the month's iSelf usage incomplete before the task runs.
+	require.NoError(t, DB.Create(&IselfHourlyFill{Platform: PlatformLocal, Hour: start}).Error)
+	settled, failed, err := SettlePendingSupplierBills(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, [2]int{0, 1}, [2]int{settled, failed})
+	var stored SupplierBill
+	require.NoError(t, DB.First(&stored, bill.Id).Error)
+	assert.Equal(t, []any{SupplierBillDraft, 0, ErrSupplierIselfBehind.Error()}, []any{stored.Status, stored.SettlingBy, stored.SettleError})
+	rows, err = GetSupplierSettlementRows("2026-11")
+	require.NoError(t, err)
+	assert.Equal(t, []any{SupplierBillDraft, ErrSupplierIselfBehind.Error()}, []any{rows[0].Status, rows[0].SettleError})
+	var failure SupplierOperationLog
+	require.NoError(t, DB.Where("bill_id = ? AND action = ?", bill.Id, "bill.settle.failed").First(&failure).Error)
+	assert.Equal(t, []any{7, "failed"}, []any{failure.OperatorId, failure.Result})
+
+	require.NoError(t, DB.Where("platform = ?", PlatformLocal).Delete(&IselfHourlyFill{}).Error)
+	require.NoError(t, confirmSupplierBill(supplier.Id, bill.Id, bill.Version, 7))
+	require.NoError(t, DB.First(&stored, bill.Id).Error)
+	assert.Equal(t, []any{SupplierBillSettled, 7, 0, ""}, []any{stored.Status, stored.SettledBy, stored.SettlingBy, stored.SettleError})
+	var total int64
+	require.NoError(t, DB.Model(&SupplierBillAllocation{}).Where("bill_id = ?", bill.Id).Select("COALESCE(SUM(actual_micros), 0)").Scan(&total).Error)
+	assert.Equal(t, bill.CNYAmountMicros, total)
+	waiting, err = HasSettlingSupplierBills()
+	require.NoError(t, err)
+	assert.False(t, waiting)
 }
 
 // A difference for an earlier month is entered on a later month's bill, but is queryable under the
@@ -148,7 +277,7 @@ func TestSupplierAllocationSplitsByUser(t *testing.T) {
 
 	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 100_000_000, RateMicros: supplierMicros}, 0, false)
 	require.NoError(t, err)
-	require.NoError(t, ConfirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
+	require.NoError(t, confirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
 
 	allocations, err := GetSupplierBillAllocations(bill.Id)
 	require.NoError(t, err)
@@ -305,6 +434,157 @@ func checkSupplierFinanceRatios(t *testing.T, suffix string) {
 	assert.ErrorIs(t, err, ErrSupplierCostDiffUnset)
 }
 
+func TestSupplierFinanceReport(t *testing.T) {
+	// Registered first, so the DB is restored after the check's own cleanup has run on it.
+	t.Cleanup(newSupplierSQLite(t, "supplier-finance-report"))
+	checkSupplierFinanceReport(t, "x1", 80)
+}
+
+// checkSupplierFinanceReport reads October's settled bills back in Cloud's internal monthly report
+// shape: a channel per finance code, the bill in CNY cents per user, model and source, the original
+// cost from the list price with Cloud's tax (gpt: fee), and the month's requests and disjoint tokens,
+// iSelf ones moved to the person they were made for and external ones as a total only. Usage on
+// channels bound to no supplier is free: no cost, the original cost from its own list price.
+func checkSupplierFinanceReport(t *testing.T, suffix string, channelID int) {
+	account := "rep" + suffix + "@example.com"
+	t.Setenv("SUPPLIER_COST_DIFF_ACCOUNT", account)
+	previousRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 7
+	t.Cleanup(func() { operation_setting.USDExchangeRate = previousRate })
+	_, end, err := supplierMonthWindow("2026-10")
+	require.NoError(t, err)
+	ts := mustSupplierMonthTimestamp("2026-10")
+	gptChannel, externalChannel, freeChannel, unbilledChannel, freeExternalChannel := channelID+1, channelID+2, channelID+3, channelID+4, channelID+5
+
+	alice := User{Username: "ral" + suffix, Email: "ral" + suffix + "@example.com", DisplayName: "Alice Fixture", Password: "password-ral", AffCode: "rep-al-" + suffix, Status: common.UserStatusEnabled, SecondaryOrganization: "Org Two", TertiaryOrganization: "Org Three", Team: "Team A"}
+	bob := User{Username: "rbob" + suffix, Password: "password-rbob", AffCode: "rep-bob-" + suffix, Status: common.UserStatusEnabled}
+	gateway := User{Username: "rgw" + suffix, Password: "password-rgw", AffCode: "rep-gw-" + suffix, Status: common.UserStatusEnabled}
+	carol := User{Username: "rca" + suffix, Email: "rca" + suffix + "@example.com", Password: "password-rca", AffCode: "rep-ca-" + suffix, Status: common.UserStatusEnabled, Team: "Team C"}
+	owner := User{Username: "rep" + suffix, Email: account, DisplayName: "Ledger Owner", Password: "password-rep", AffCode: "rep-owner-" + suffix, Status: common.UserStatusEnabled, SecondaryOrganization: "Finance", TertiaryOrganization: "Ledger", Team: "Close"}
+	require.NoError(t, DB.Create(&[]*User{&alice, &bob, &gateway, &carol, &owner}).Error)
+	// A database shared with earlier runs may hold the gpt code already.
+	require.NoError(t, DB.Model(&Supplier{}).Where("finance_code = ?", "gpt").Update("finance_code", nil).Error)
+	code := func(value string) *string { return &value }
+	cnySupplier := &Supplier{Name: "Report CNY " + suffix, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY", FinanceCode: code("rep-a" + suffix)}
+	gptSupplier := &Supplier{Name: "Report GPT " + suffix, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "USD", FinanceCode: code("gpt")}
+	// A supplier without a finance code is not reported, nor free.
+	unbilledSupplier := &Supplier{Name: "Report plain " + suffix, Type: SupplierTypeThirdParty, SettlementMethod: SupplierSettlementMonthly, Currency: "CNY"}
+	require.NoError(t, CreateSupplier(cnySupplier))
+	require.NoError(t, CreateSupplier(gptSupplier))
+	require.NoError(t, CreateSupplier(unbilledSupplier))
+	require.NoError(t, DB.Create(&[]SupplierChannel{
+		{SupplierId: cnySupplier.Id, Platform: PlatformLocal, ChannelId: channelID},
+		{SupplierId: cnySupplier.Id, Platform: "aitoken_jp", ChannelId: externalChannel},
+		{SupplierId: gptSupplier.Id, Platform: PlatformLocal, ChannelId: gptChannel},
+		{SupplierId: unbilledSupplier.Id, Platform: PlatformLocal, ChannelId: unbilledChannel},
+	}).Error)
+
+	require.NoError(t, DB.Create(&[]QuotaData{
+		// Input includes the cache reads and writes.
+		{UserID: alice.Id, Username: alice.Username, ChannelID: channelID, ModelName: "claude-opus-4.8x", Count: 3, Quota: 3_000_000, ListQuotaDelta: 1_000_000, InputTokens: 1000, CompletionTokens: 200, CacheReadTokens: 300, CacheWriteTokens: 100, TokenUsed: 1200, CreatedAt: ts},
+		// Next month's usage is not this bill's.
+		{UserID: alice.Id, Username: alice.Username, ChannelID: channelID, ModelName: "claude-opus-4.8x", Count: 9, Quota: 9_000_000, InputTokens: 9000, TokenUsed: 9000, CreatedAt: end},
+		// An older row only has the cache creation count.
+		{UserID: bob.Id, Username: bob.Username, ChannelID: channelID, ModelName: "gpt-5", Count: 2, Quota: 1_000_000, InputTokens: 500, CompletionTokens: 50, CacheCreationTokens: 40, TokenUsed: 550, CreatedAt: ts},
+		{UserID: gateway.Id, Username: gateway.Username, ChannelID: channelID, ModelName: "claude-opus-4.8x", Count: 4, Quota: 1_000_000, InputTokens: 400, CompletionTokens: 40, TokenUsed: 440, CreatedAt: ts},
+		// Usage without a share of the bill is still listed.
+		{UserID: carol.Id, Username: carol.Username, ChannelID: channelID, ModelName: "glm", Count: 1, InputTokens: 10, CompletionTokens: 5, TokenUsed: 15, CreatedAt: ts},
+		{UserID: 1, Username: "Admin", ChannelID: channelID, ModelName: "gpt-5", Count: 7, Quota: 7_000_000, InputTokens: 70, TokenUsed: 70, CreatedAt: ts},
+		{UserID: bob.Id, Username: bob.Username, ChannelID: gptChannel, ModelName: "gpt-5", Count: 1, Quota: 1_000_000, InputTokens: 100, CompletionTokens: 10, TokenUsed: 110, CreatedAt: ts},
+		{UserID: carol.Id, Username: carol.Username, ChannelID: freeChannel, ModelName: "qwen", Count: 2, Quota: 500_000, ListQuotaDelta: 500_000, InputTokens: 20, CompletionTokens: 10, TokenUsed: 30, CreatedAt: ts},
+		{UserID: bob.Id, Username: bob.Username, ChannelID: unbilledChannel, ModelName: "qwen", Count: 9, Quota: 9_000_000, InputTokens: 90, TokenUsed: 90, CreatedAt: ts},
+	}).Error)
+	iself := IselfHourlyUsage{Platform: PlatformLocal, Hour: ts, ForwarderID: int64(gateway.Id), Forwarder: gateway.Username, Applicant: alice.Email, ChannelID: channelID, ModelName: "claude-opus-4.8x", Count: 3, Quota: 750_000, InputTokens: 300, CompletionTokens: 30}
+	require.NoError(t, DB.Create(&iself).Error)
+	t.Cleanup(func() { require.NoError(t, DB.Delete(&IselfHourlyUsage{}, iself.ID).Error) })
+	require.NoError(t, DB.Create(&[]ExternalFlowData{
+		{Platform: "aitoken_jp", RemoteUserID: 7, LocalUserID: alice.Id, RemoteUsername: "alice-remote", RemoteChannelID: externalChannel, ModelName: "gpt-5", WindowStart: ts, WindowEnd: ts + 3599, Count: 5, Quota: 2_000_000, TokenUsed: 900},
+		{Platform: "aitoken_jp", RemoteUserID: 8, LocalUserID: bob.Id, RemoteUsername: "bob-remote", RemoteChannelID: freeExternalChannel, ModelName: "qwen", WindowStart: ts, WindowEnd: ts + 3599, Count: 1, Quota: 250_000, ListQuotaDelta: 250_000, TokenUsed: 40},
+	}).Error)
+
+	// October: 100 CNY whose cent rounding leaves 0.01, two adjustments; 10 USD at 7.1 on gpt.
+	october := SupplierBill{SupplierId: cnySupplier.Id, BillMonth: "2026-10", Version: 1, Status: SupplierBillSettled, Currency: "CNY", AmountMicros: 100_000_000, RateMicros: supplierMicros, CNYAmountMicros: 100_000_000}
+	gptBill := SupplierBill{SupplierId: gptSupplier.Id, BillMonth: "2026-10", Version: 1, Status: SupplierBillSettled, Currency: "USD", AmountMicros: 10_000_000, RateMicros: 7_100_000, CNYAmountMicros: 71_000_000}
+	require.NoError(t, DB.Create(&[]*SupplierBill{&october, &gptBill}).Error)
+	require.NoError(t, DB.Create(&[]SupplierBillAllocation{
+		{BillId: october.Id, ChannelId: channelID, UserId: alice.Id, Username: alice.Username, ModelName: "claude-opus-4.8x", Source: SupplierSourceDirect, ActualMicros: 43_333_334, ListQuotaMicros: 4_000_000},
+		{BillId: october.Id, ChannelId: channelID, UserId: alice.Id, Username: alice.Username, ModelName: "claude-opus-4.8x", Source: SupplierSourceIself, ActualMicros: 3_333_333, ListQuotaMicros: 1_000_000},
+		{BillId: october.Id, ChannelId: channelID, UserId: gateway.Id, Username: gateway.Username, ModelName: "claude-opus-4.8x", Source: SupplierSourceDirect, ActualMicros: 3_333_333, ListQuotaMicros: 333_333},
+		// Settled before list prices were kept: the original cost is the cost.
+		{BillId: october.Id, ChannelId: channelID, UserId: bob.Id, Username: bob.Username, ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 20_000_000},
+		{BillId: october.Id, Platform: "aitoken_jp", ChannelId: externalChannel, UserId: alice.Id, Username: "alice-remote", ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 30_000_000, ListQuotaMicros: 3_000_000},
+		{BillId: gptBill.Id, ChannelId: gptChannel, UserId: bob.Id, Username: bob.Username, ModelName: "gpt-5", Source: SupplierSourceDirect, ActualMicros: 71_000_000, ListQuotaMicros: 5_000_000},
+	}).Error)
+	require.NoError(t, DB.Create(&[]SupplierBillAdjustment{
+		{BillId: october.Id, FeeMonth: "2026-09", Type: SupplierAdjustmentCharge, Currency: "CNY", AmountMicros: 5_000_000, RateMicros: supplierMicros, CNYAmountMicros: 5_000_000, Reason: "underbilled"},
+		{BillId: october.Id, FeeMonth: "2026-08", Type: SupplierAdjustmentCredit, Currency: "CNY", AmountMicros: 2_000_000, RateMicros: supplierMicros, CNYAmountMicros: 2_000_000, Reason: "refund"},
+	}).Error)
+
+	got, err := GetSupplierFinanceReport("2026-10")
+	require.NoError(t, err)
+	// Earlier runs on a shared database add their own channels and free usage.
+	got = slices.DeleteFunc(got, func(channel SupplierFinanceReportChannel) bool {
+		return channel.Channel != "free" && channel.Channel != "gpt" && channel.Channel != "rep-a"+suffix
+	})
+	if len(got) > 0 && got[0].Channel == "free" {
+		got[0].Users = slices.DeleteFunc(got[0].Users, func(user SupplierFinanceReportUser) bool { return !strings.Contains(user.Email, suffix) })
+	}
+	detail := func(model, requests, tokens string, cost float64, source string, originalCost float64, remark, prompt, completion, cacheWrite, cacheRead string) SupplierFinanceReportDetail {
+		return SupplierFinanceReportDetail{ModelName: model, RequestTotal: requests, TokenTotal: tokens, Cost: cost, Source: source, OriginalCost: originalCost,
+			Remark: remark, PromptTokens: prompt, CompletionTokens: completion, CacheWriteTokens: cacheWrite, CacheReadTokens: cacheRead}
+	}
+	assert.Equal(t, []SupplierFinanceReportChannel{
+		{Channel: "free", Users: []SupplierFinanceReportUser{
+			{Username: bob.Username, Email: bob.Username, RequestTotal: "1", TokenTotal: "40", OriginalCost: 7.42,
+				PromptTokens: "0", CompletionTokens: "0", CacheWriteTokens: "0", CacheReadTokens: "0", Detail: []SupplierFinanceReportDetail{
+					detail("qwen", "1", "40", 0, "direct", 7.42, "", "0", "0", "0", "0"),
+				}},
+			{Username: carol.Username, Email: carol.Email, Department: "Team C", Business: "Team C", RequestTotal: "2", TokenTotal: "30", OriginalCost: 14.84,
+				PromptTokens: "20", CompletionTokens: "10", CacheWriteTokens: "0", CacheReadTokens: "0", Detail: []SupplierFinanceReportDetail{
+					detail("qwen", "2", "30", 0, "direct", 14.84, "", "20", "10", "0", "0"),
+				}},
+		}},
+		{Channel: "gpt", Users: []SupplierFinanceReportUser{
+			{Username: bob.Username, Email: bob.Username, RequestTotal: "1", TokenTotal: "110", Cost: 71, OriginalCost: 73.5,
+				PromptTokens: "100", CompletionTokens: "10", CacheWriteTokens: "0", CacheReadTokens: "0", Detail: []SupplierFinanceReportDetail{
+					detail("gpt-5", "1", "110", 71, "direct", 73.5, "", "100", "10", "0", "0"),
+				}},
+		}},
+		{Channel: "rep-a" + suffix, Users: []SupplierFinanceReportUser{
+			{Username: "Alice Fixture", Email: alice.Email, Department: "Org Two/Org Three/Team A", Business: "Org Two", RequestTotal: "11", TokenTotal: "2430",
+				Cost: 76.66, OriginalCost: 118.72, PromptTokens: "900", CompletionTokens: "230", CacheWriteTokens: "100", CacheReadTokens: "300", Detail: []SupplierFinanceReportDetail{
+					detail("claude-opus-4-8", "3", "1200", 43.33, "direct", 59.36, "", "600", "200", "100", "300"),
+					detail("claude-opus-4-8", "3", "330", 3.33, "iself", 14.84, "", "300", "30", "0", "0"),
+					detail("gpt-5", "5", "900", 30, "direct", 44.52, "", "0", "0", "0", "0"),
+				}},
+			{Username: bob.Username, Email: bob.Username, RequestTotal: "2", TokenTotal: "550", Cost: 20, OriginalCost: 20,
+				PromptTokens: "460", CompletionTokens: "50", CacheWriteTokens: "40", CacheReadTokens: "0", Detail: []SupplierFinanceReportDetail{
+					detail("gpt-5", "2", "550", 20, "direct", 20, "", "460", "50", "40", "0"),
+				}},
+			{Username: carol.Username, Email: carol.Email, Department: "Team C", Business: "Team C", RequestTotal: "1", TokenTotal: "15",
+				PromptTokens: "10", CompletionTokens: "5", CacheWriteTokens: "0", CacheReadTokens: "0", Detail: []SupplierFinanceReportDetail{
+					detail("glm", "1", "15", 0, "direct", 0, "", "10", "5", "0", "0"),
+				}},
+			{Username: "Ledger Owner", Email: account, Department: "Finance/Ledger/Close", Business: "Finance", RequestTotal: "0", TokenTotal: "0", Cost: 3.01, OriginalCost: 3.01,
+				PromptTokens: "0", CompletionTokens: "0", CacheWriteTokens: "0", CacheReadTokens: "0", Detail: []SupplierFinanceReportDetail{
+					detail("cost-diff", "0", "0", 3, "cost_diff", 3, "调整2026-08月差值；调整2026-09月差值", "0", "0", "0", "0"),
+					detail("finance-diff", "0", "0", 0.01, "diff", 0.01, "", "0", "0", "0", "0"),
+				}},
+			{Username: gateway.Username, Email: gateway.Username, RequestTotal: "1", TokenTotal: "110", Cost: 3.33, OriginalCost: 4.95,
+				PromptTokens: "100", CompletionTokens: "10", CacheWriteTokens: "0", CacheReadTokens: "0", Detail: []SupplierFinanceReportDetail{
+					detail("claude-opus-4-8", "1", "110", 3.33, "direct", 4.95, "", "100", "10", "0", "0"),
+				}},
+		}},
+	}, got)
+
+	// No settled bill that month: an empty array; a bad month is refused.
+	got, err = GetSupplierFinanceReport("2026-07")
+	require.NoError(t, err)
+	assert.Equal(t, []SupplierFinanceReportChannel{}, got)
+	_, err = GetSupplierFinanceReport("2026-13")
+	assert.ErrorIs(t, err, ErrSupplierFinanceMonth)
+}
+
 func TestSupplierChargesIselfUsageToApplicants(t *testing.T) {
 	// Registered first, so the DB is restored after the check's own cleanup has run on it.
 	t.Cleanup(newSupplierSQLite(t, "supplier-iself-applicants"))
@@ -344,7 +624,7 @@ func checkIselfSupplierSettlement(t *testing.T, suffix string, channelID, userID
 
 	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 100_000_000, RateMicros: supplierMicros}, 0, false)
 	require.NoError(t, err)
-	require.ErrorIs(t, ConfirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1), ErrSupplierIselfBehind)
+	require.ErrorIs(t, confirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1), ErrSupplierIselfBehind)
 	fills := make([]IselfHourlyFill, 0, (end-start)/3600)
 	for h := start; h < end; h += 3600 {
 		if h != hour {
@@ -352,7 +632,7 @@ func checkIselfSupplierSettlement(t *testing.T, suffix string, channelID, userID
 		}
 	}
 	require.NoError(t, DB.CreateInBatches(fills, 200).Error)
-	require.NoError(t, ConfirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
+	require.NoError(t, confirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
 
 	allocations, err := GetSupplierBillAllocations(bill.Id)
 	require.NoError(t, err)
@@ -364,6 +644,28 @@ func checkIselfSupplierSettlement(t *testing.T, suffix string, channelID, userID
 	assert.Equal(t, map[string][2]int64{
 		alice.Username + "/direct": {500_000, 33_333_333}, alice.Username + "/iself": {600_000, 40_000_000}, gateway.Username + "/direct": {400_000, 26_666_667},
 	}, byUser)
+
+	// The usage details split the same way, with the bill shares and the channel's supplier; a scope
+	// without the forwarding account still moves its iSelf usage to the applicant.
+	monthStart, monthEnd, err := UsageBillMonthWindow("2026-11")
+	require.NoError(t, err)
+	detail := func(userIDs []int) map[string][3]int64 {
+		rows, err := GetUsageDetail(UsageDetailParams{Start: monthStart, End: monthEnd, UserIDs: userIDs, Platforms: []string{PlatformLocal}, Month: "2026-11"})
+		require.NoError(t, err)
+		got := map[string][3]int64{}
+		for _, row := range rows {
+			assert.Equal(t, supplier.Name, row.SupplierName)
+			assert.Equal(t, channelID, row.ChannelID)
+			got[row.Username+"/"+row.Source] = [3]int64{row.Quota, row.RequestCount, row.ActualMicros}
+		}
+		return got
+	}
+	assert.Equal(t, map[string][3]int64{
+		alice.Username + "/direct": {500_000, 1, 33_333_333}, alice.Username + "/iself": {600_000, 2, 40_000_000}, gateway.Username + "/direct": {400_000, 1, 26_666_667},
+	}, detail([]int{gateway.Id, alice.Id}))
+	assert.Equal(t, map[string][3]int64{
+		alice.Username + "/direct": {500_000, 1, 33_333_333}, alice.Username + "/iself": {600_000, 2, 40_000_000},
+	}, detail([]int{alice.Id}))
 }
 
 // checkExternalSupplierSettlement binds this platform's channel `shared` and the external channel
@@ -434,9 +736,9 @@ func checkExternalSupplierSettlement(t *testing.T, platform string, shared int) 
 
 	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: mixed.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 40_000_000, RateMicros: supplierMicros}, 0, false)
 	require.NoError(t, err)
-	require.ErrorIs(t, ConfirmSupplierBill(mixed.Id, bill.Id, bill.Version, 1), ErrSupplierExternalBehind)
+	require.ErrorIs(t, confirmSupplierBill(mixed.Id, bill.Id, bill.Version, 1), ErrSupplierExternalBehind)
 	require.NoError(t, DB.Create(&ExternalUsageSyncState{Platform: platform, LastSuccessEnd: end + 3600}).Error)
-	require.NoError(t, ConfirmSupplierBill(mixed.Id, bill.Id, bill.Version, 1))
+	require.NoError(t, confirmSupplierBill(mixed.Id, bill.Id, bill.Version, 1))
 	allocations, err := GetSupplierBillAllocations(bill.Id)
 	require.NoError(t, err)
 	require.Len(t, allocations, 3)
@@ -451,6 +753,21 @@ func checkExternalSupplierSettlement(t *testing.T, platform string, shared int) 
 	require.NoError(t, err)
 	require.Len(t, detail.Allocations, 2)
 	assert.Equal(t, []string{PlatformLocal, platform}, []string{detail.Allocations[0].Platform, detail.Allocations[1].Platform})
+
+	// The usage details read the flow like settlement: bob's rows carry the external channel and its supplier.
+	monthStart, monthEnd, err := UsageBillMonthWindow("2026-11")
+	require.NoError(t, err)
+	usage, err := GetUsageDetail(UsageDetailParams{Start: monthStart, End: monthEnd, UserIDs: []int{12}, Platforms: []string{platform}, Month: "2026-11"})
+	require.NoError(t, err)
+	got := map[string][]any{}
+	for _, row := range usage {
+		got[row.Source+"/"+strconv.Itoa(row.ChannelID)] = []any{row.SupplierName, row.ChannelName, row.Quota, row.ActualMicros}
+	}
+	assert.Equal(t, map[string][]any{
+		"direct/" + strconv.Itoa(shared):   {remote.Name, "", int64(1_000_000), int64(0)},
+		"direct/" + strconv.Itoa(disabled): {mixed.Name, "remote-disabled", int64(1_000_000), int64(8_000_000)},
+		"iself/" + strconv.Itoa(disabled):  {mixed.Name, "", int64(1_000_000), int64(8_000_000)},
+	}, got)
 
 	require.NoError(t, RemoveSupplierChannel(mixed.Id, SupplierChannelRef{Platform: platform, ChannelId: disabled}, nil))
 	rows, err = GetSupplierChannelRows(mixed.Id)
@@ -586,7 +903,7 @@ func TestSupplierDatabaseMatrix(t *testing.T) {
 			require.Equal(t, int64(1), codes["E_UPSTREAM"])
 			bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: supplier.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 5_000_000, RateMicros: supplierMicros}, 0, false)
 			require.NoError(t, err)
-			require.NoError(t, ConfirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
+			require.NoError(t, confirmSupplierBill(supplier.Id, bill.Id, bill.Version, 1))
 			// Two users on one channel + model: both rows stored, summing to the bill, collapsed to one in detail.
 			var allocationCount int64
 			require.NoError(t, DB.Model(&SupplierBillAllocation{}).Where("bill_id = ?", bill.Id).Count(&allocationCount).Error)
@@ -601,6 +918,7 @@ func TestSupplierDatabaseMatrix(t *testing.T) {
 			checkExternalSupplierSettlement(t, "jp"+runSuffix, channelID+10)
 			checkIselfSupplierSettlement(t, runSuffix, channelID+20, channelID+30)
 			checkSupplierFinanceRatios(t, runSuffix)
+			checkSupplierFinanceReport(t, runSuffix, channelID+40)
 		})
 	}
 }
@@ -656,7 +974,7 @@ func TestSupplierReviewRegressionScenarios(t *testing.T) {
 	require.NoError(t, DB.Create(&QuotaData{ChannelID: deleted.Id, ModelName: "gone", Quota: 500000, CreatedAt: mustSupplierMonthTimestamp("2026-11")}).Error)
 	bill, err := SaveSupplierBillDraft(SupplierBill{SupplierId: rebuilt.Id, BillMonth: "2026-11", Currency: "CNY", AmountMicros: 10_000_000, RateMicros: supplierMicros}, 1, false)
 	require.NoError(t, err)
-	require.NoError(t, ConfirmSupplierBill(rebuilt.Id, bill.Id, bill.Version, 1))
+	require.NoError(t, confirmSupplierBill(rebuilt.Id, bill.Id, bill.Version, 1))
 	var allocation SupplierBillAllocation
 	require.NoError(t, DB.Where("bill_id = ?", bill.Id).First(&allocation).Error)
 	require.Equal(t, "#502", allocation.ChannelName)

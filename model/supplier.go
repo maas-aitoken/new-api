@@ -2,6 +2,7 @@ package model
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -29,12 +30,19 @@ const (
 	SupplierSettlementMonthly  = "monthly"
 	SupplierSettlementInternal = "internal"
 	SupplierBillDraft          = "draft"
+	SupplierBillSettling       = "settling"
 	SupplierBillSettled        = "settled"
 	SupplierBillSuperseded     = "superseded"
 	SupplierAdjustmentCharge   = "charge"
 	SupplierAdjustmentCredit   = "credit"
 	SupplierSourceDirect       = "direct"
 	SupplierSourceIself        = "iself"
+	// A supplier's bill is shared by charged quota (weighted by the channel model multipliers, Cloud's
+	// discountWeightedGroups) or by list price (one discount for the whole supplier, Cloud's plain groups).
+	// Charged is the default: bills were split that way before the choice existed, and most suppliers
+	// price each model series differently.
+	SupplierAllocationList    = "list"
+	SupplierAllocationCharged = "charged"
 )
 
 const supplierMicros int64 = 1_000_000
@@ -55,6 +63,7 @@ var (
 	ErrSupplierBillNotFound    = errors.New("Supplier bill not found")
 	ErrSupplierBillRequired    = errors.New("Import the supplier bill before adding adjustments")
 	ErrSupplierBillSettled     = errors.New("Settled supplier bills are read-only")
+	ErrSupplierBillSettling    = errors.New("The bill is being settled; wait until it finishes")
 	ErrSupplierBillVersion     = errors.New("Supplier bill version changed; reload and try again")
 	ErrSupplierFeeMonth        = errors.New("Adjustment month must be earlier than the bill month")
 	ErrSupplierChannelConflict = errors.New("One or more channels are already assigned to another supplier")
@@ -81,6 +90,7 @@ type Supplier struct {
 	DefaultRateMicros        int64          `json:"-" gorm:"not null"`
 	Enabled                  bool           `json:"enabled" gorm:"not null"`
 	ParticipatesInSettlement bool           `json:"participates_in_settlement" gorm:"not null"`
+	AllocationBasis          string         `json:"allocation_basis" gorm:"type:varchar(16);not null;default:'charged'"`
 	Description              string         `json:"description,omitempty" gorm:"type:text"`
 	CreatedTime              int64          `json:"created_time" gorm:"bigint"`
 	UpdatedTime              int64          `json:"updated_time" gorm:"bigint"`
@@ -146,8 +156,11 @@ type SupplierBill struct {
 	SettledAt               int64  `json:"settled_at" gorm:"bigint"`
 	SettledBy               int    `json:"settled_by"`
 	SupersededBy            int    `json:"superseded_by"`
-	CreatedAt               int64  `json:"created_at" gorm:"bigint"`
-	UpdatedAt               int64  `json:"updated_at" gorm:"bigint"`
+	// SettlingBy asked for the settlement that runs in the background; SettleError is why the last one failed.
+	SettlingBy  int    `json:"settling_by" gorm:"not null;default:0"`
+	SettleError string `json:"settle_error" gorm:"size:1024;not null;default:''"`
+	CreatedAt   int64  `json:"created_at" gorm:"bigint"`
+	UpdatedAt   int64  `json:"updated_at" gorm:"bigint"`
 }
 
 type SupplierBillAdjustment struct {
@@ -165,21 +178,23 @@ type SupplierBillAdjustment struct {
 }
 
 type SupplierBillAllocation struct {
-	Id              int    `json:"id"`
-	BillId          int    `json:"bill_id" gorm:"not null;index"`
-	Platform        string `json:"platform" gorm:"type:varchar(32);not null;default:'local'"`
-	PlatformLabel   string `json:"platform_label,omitempty" gorm:"-"`
-	ChannelId       int    `json:"channel_id" gorm:"not null;index"`
-	ChannelName     string `json:"channel_name" gorm:"size:128;not null;default:''"`
-	UserId          int    `json:"user_id" gorm:"not null;default:0;index"`
-	Username        string `json:"username" gorm:"size:64;not null;default:''"`
-	ModelName       string `json:"model_name" gorm:"size:128;not null;default:''"`
-	Source          string `json:"source" gorm:"type:varchar(16);not null;default:'direct'"` // iself: iSelf usage charged to the person it was made for
-	QuotaMicros     int64  `json:"quota_micros" gorm:"not null"`
-	ShareMicros     int64  `json:"share_micros" gorm:"not null"`
-	EstimatedMicros int64  `json:"estimated_micros" gorm:"not null"`
-	ActualMicros    int64  `json:"actual_micros" gorm:"not null"`
-	CreatedAt       int64  `json:"created_at" gorm:"bigint"`
+	Id            int    `json:"id"`
+	BillId        int    `json:"bill_id" gorm:"not null;index"`
+	Platform      string `json:"platform" gorm:"type:varchar(32);not null;default:'local'"`
+	PlatformLabel string `json:"platform_label,omitempty" gorm:"-"`
+	ChannelId     int    `json:"channel_id" gorm:"not null;index"`
+	ChannelName   string `json:"channel_name" gorm:"size:128;not null;default:''"`
+	UserId        int    `json:"user_id" gorm:"not null;default:0;index"`
+	Username      string `json:"username" gorm:"size:64;not null;default:''"`
+	ModelName     string `json:"model_name" gorm:"size:128;not null;default:''"`
+	Source        string `json:"source" gorm:"type:varchar(16);not null;default:'direct'"` // iself: iSelf usage charged to the person it was made for
+	QuotaMicros   int64  `json:"quota_micros" gorm:"not null"`
+	// ListQuotaMicros is the list price of the row in quota; 0 on rows settled before it was kept.
+	ListQuotaMicros int64 `json:"list_quota_micros" gorm:"not null;default:0"`
+	ShareMicros     int64 `json:"share_micros" gorm:"not null"`
+	EstimatedMicros int64 `json:"estimated_micros" gorm:"not null"`
+	ActualMicros    int64 `json:"actual_micros" gorm:"not null"`
+	CreatedAt       int64 `json:"created_at" gorm:"bigint"`
 }
 
 type SupplierOperationLog struct {
@@ -256,6 +271,10 @@ type SupplierSettlementRow struct {
 	Version              int     `json:"version"`
 	RevisionDraftId      int     `json:"revision_draft_id"`
 	RevisionDraftVersion int     `json:"revision_draft_version"`
+	// RevisionDraftStatus is "settling" while the correction is being settled.
+	RevisionDraftStatus string `json:"revision_draft_status,omitempty"`
+	// SettleError is why the last settlement of the unsettled version failed.
+	SettleError string `json:"settle_error,omitempty"`
 }
 
 func (Supplier) TableName() string               { return "suppliers" }
@@ -338,6 +357,12 @@ func normalizeSupplier(s *Supplier) error {
 		default:
 			s.FinanceCode = &code
 		}
+	}
+	if s.AllocationBasis == "" {
+		s.AllocationBasis = SupplierAllocationCharged
+	}
+	if s.AllocationBasis != SupplierAllocationList && s.AllocationBasis != SupplierAllocationCharged {
+		return errors.New("Invalid allocation basis")
 	}
 	s.ParticipatesInSettlement = s.Type != SupplierTypeInternal && s.SettlementMethod != SupplierSettlementInternal
 	return nil
@@ -541,6 +566,8 @@ func SupplierServiceStatusFromChannels(statuses []string) string {
 }
 
 func UpdateSupplier(s *Supplier, operatorIDs ...int) error {
+	// A client that does not send the allocation basis keeps the saved one.
+	keepBasis := s.AllocationBasis == ""
 	if err := normalizeSupplier(s); err != nil {
 		return err
 	}
@@ -549,6 +576,9 @@ func UpdateSupplier(s *Supplier, operatorIDs ...int) error {
 		var saved Supplier
 		if err := lockForUpdate(tx).First(&saved, s.Id).Error; err != nil {
 			return ErrSupplierNotFound
+		}
+		if keepBasis {
+			s.AllocationBasis = saved.AllocationBasis
 		}
 		var duplicate Supplier
 		if err := tx.Where("name_key = ? AND id <> ?", s.NameKey, s.Id).First(&duplicate).Error; err == nil {
@@ -567,11 +597,11 @@ func UpdateSupplier(s *Supplier, operatorIDs ...int) error {
 				return ErrSupplierFinanceCodeUsed
 			}
 		}
-		before, _ := common.Marshal(map[string]any{"name": saved.Name, "type": saved.Type, "website": saved.Website, "owner": saved.Owner, "contact": saved.Contact, "settlement_method": saved.SettlementMethod, "currency": saved.Currency, "finance_code": saved.FinanceCode, "description": saved.Description})
-		if err := tx.Model(&Supplier{}).Where("id = ?", s.Id).Updates(map[string]any{"name": s.Name, "name_key": s.NameKey, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": financeCode, "default_rate_micros": s.DefaultRateMicros, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "updated_time": now}).Error; err != nil {
+		before, _ := common.Marshal(map[string]any{"name": saved.Name, "type": saved.Type, "website": saved.Website, "owner": saved.Owner, "contact": saved.Contact, "settlement_method": saved.SettlementMethod, "currency": saved.Currency, "finance_code": saved.FinanceCode, "allocation_basis": saved.AllocationBasis, "description": saved.Description})
+		if err := tx.Model(&Supplier{}).Where("id = ?", s.Id).Updates(map[string]any{"name": s.Name, "name_key": s.NameKey, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": financeCode, "allocation_basis": s.AllocationBasis, "default_rate_micros": s.DefaultRateMicros, "participates_in_settlement": s.ParticipatesInSettlement, "description": s.Description, "updated_time": now}).Error; err != nil {
 			return err
 		}
-		after, _ := common.Marshal(map[string]any{"name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": s.FinanceCode, "description": s.Description})
+		after, _ := common.Marshal(map[string]any{"name": s.Name, "type": s.Type, "website": s.Website, "owner": s.Owner, "contact": s.Contact, "settlement_method": s.SettlementMethod, "currency": s.Currency, "finance_code": s.FinanceCode, "allocation_basis": s.AllocationBasis, "description": s.Description})
 		operatorID := 0
 		if len(operatorIDs) > 0 {
 			operatorID = operatorIDs[0]
@@ -997,6 +1027,8 @@ type supplierUsageRow struct {
 	ModelName  string
 	Source     string
 	Quota      int64
+	// ListQuota is the list price: the charged quota plus list_quota_delta.
+	ListQuota int64
 }
 
 func supplierMonthWindow(month string) (int64, int64, error) {
@@ -1022,7 +1054,7 @@ func supplierUsage(supplierIDs []int, start, end int64, byUser bool) ([]supplier
 		externalGroup += ", external_flow_data.local_user_id, external_flow_data.remote_username, external_flow_data.iself_applicant"
 	}
 	var rows []supplierUsageRow
-	if err := DB.Table("quota_data").Select(localSelect+", COALESCE(SUM(quota_data.quota),0) AS quota").
+	if err := DB.Table("quota_data").Select(localSelect+", COALESCE(SUM(quota_data.quota),0) AS quota, COALESCE(SUM(quota_data.quota + quota_data.list_quota_delta),0) AS list_quota").
 		Joins("JOIN supplier_channels ON supplier_channels.channel_id = quota_data.channel_id AND supplier_channels.platform = ?", PlatformLocal).
 		Where("supplier_channels.supplier_id IN ? AND quota_data.created_at >= ? AND quota_data.created_at < ?", supplierIDs, start, end).
 		Where("LOWER(TRIM(COALESCE(quota_data.username, ''))) <> ?", supplierTestAccount).
@@ -1039,7 +1071,7 @@ func supplierUsage(supplierIDs []int, start, end int64, byUser bool) ([]supplier
 		}
 	}
 	var external []supplierUsageRow
-	if err := DB.Table("external_flow_data").Select(externalSelect+", COALESCE(SUM(external_flow_data.quota),0) AS quota").
+	if err := DB.Table("external_flow_data").Select(externalSelect+", COALESCE(SUM(external_flow_data.quota),0) AS quota, COALESCE(SUM(external_flow_data.quota + external_flow_data.list_quota_delta),0) AS list_quota").
 		Joins("JOIN supplier_channels ON supplier_channels.platform = external_flow_data.platform AND supplier_channels.channel_id = external_flow_data.remote_channel_id").
 		Where("supplier_channels.supplier_id IN ? AND external_flow_data.window_start >= ? AND external_flow_data.window_start < ?", supplierIDs, start, end).
 		Where("LOWER(TRIM(external_flow_data.remote_username)) <> ?", supplierTestAccount).
@@ -1078,7 +1110,8 @@ func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]
 		applicant, model string
 		channel          int
 	}
-	moves := make(map[moveKey]int64)
+	// Charged and list quota of each move; the list price moves with the charge.
+	moves := make(map[moveKey][2]int64)
 	order := make([]moveKey, 0)
 	applicants := make([]string, 0)
 	for _, row := range usage {
@@ -1087,7 +1120,8 @@ func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]
 			order = append(order, key)
 			applicants = append(applicants, row.Applicant)
 		}
-		moves[key] += row.Quota
+		move := moves[key]
+		moves[key] = [2]int64{move[0] + row.Quota, move[1] + row.Quota + row.ListQuotaDelta}
 	}
 	owners, err := resolveIselfOwners(applicants)
 	if err != nil {
@@ -1123,20 +1157,29 @@ func splitLocalIselfSupplierUsage(rows []supplierUsageRow, start, end int64) ([]
 		if !ok {
 			continue
 		}
-		moved := max(min(moves[key], rows[i].Quota), 0)
+		move := moves[key]
+		moved := max(min(move[0], rows[i].Quota), 0)
 		if moved == 0 {
 			continue
 		}
+		// A move the forwarder's row cannot cover in full takes the same share of its list price.
+		movedList := move[1]
+		if moved < move[0] {
+			movedList = decimal.NewFromInt(move[1]).Mul(decimal.NewFromInt(moved)).Div(decimal.NewFromInt(move[0])).IntPart()
+		}
+		movedList = max(min(movedList, rows[i].ListQuota), 0)
 		rows[i].Quota -= moved
+		rows[i].ListQuota -= movedList
 		target := rowKey{key.channel, key.model, owner.UserID, owner.Username, SupplierSourceIself}
 		if j, ok := rowAt[target]; ok {
 			rows[j].Quota += moved
+			rows[j].ListQuota += movedList
 			continue
 		}
 		rowAt[target] = len(rows)
-		rows = append(rows, supplierUsageRow{SupplierId: rows[i].SupplierId, Platform: PlatformLocal, ChannelId: key.channel, UserId: owner.UserID, Username: owner.Username, ModelName: key.model, Source: SupplierSourceIself, Quota: moved})
+		rows = append(rows, supplierUsageRow{SupplierId: rows[i].SupplierId, Platform: PlatformLocal, ChannelId: key.channel, UserId: owner.UserID, Username: owner.Username, ModelName: key.model, Source: SupplierSourceIself, Quota: moved, ListQuota: movedList})
 	}
-	return slices.DeleteFunc(rows, func(row supplierUsageRow) bool { return row.Quota <= 0 }), nil
+	return slices.DeleteFunc(rows, func(row supplierUsageRow) bool { return row.Quota <= 0 && row.ListQuota <= 0 }), nil
 }
 
 func estimateMicros(rows []supplierUsageRow) int64 {
@@ -1340,7 +1383,8 @@ func GetSupplierSettlementRows(month string) ([]SupplierSettlementRow, error) {
 			if bill.Status == SupplierBillSettled && settled == nil {
 				settled = bill
 			}
-			if bill.Status == SupplierBillDraft && draft == nil {
+			// A bill being settled is still the unsettled version, shown with its status.
+			if (bill.Status == SupplierBillDraft || bill.Status == SupplierBillSettling) && draft == nil {
 				draft = bill
 			}
 		}
@@ -1363,6 +1407,12 @@ func GetSupplierSettlementRows(month string) ([]SupplierSettlementRow, error) {
 		}
 		if settled != nil && draft != nil {
 			item.RevisionDraftId, item.RevisionDraftVersion = draft.Id, draft.Version
+			if draft.Status == SupplierBillSettling {
+				item.RevisionDraftStatus = SupplierBillSettling
+			}
+		}
+		if draft != nil {
+			item.SettleError = draft.SettleError
 		}
 		rows = append(rows, item)
 	}
@@ -1415,6 +1465,9 @@ func SaveSupplierBillDraft(req SupplierBill, expectedVersion int, revision bool,
 			}
 			params, _ := common.Marshal(map[string]any{"bill_id": returnValue.Id, "version": returnValue.Version, "amount": returnValue.AmountMicros, "currency": returnValue.Currency, "rate": returnValue.RateMicros})
 			return AddSupplierOperationLog(tx, req.SupplierId, operatorID, "bill.draft", string(params), "success", returnValue.Id)
+		}
+		if current.Status == SupplierBillSettling {
+			return ErrSupplierBillSettling
 		}
 		if current.Status == SupplierBillSettled && !revision {
 			return ErrSupplierBillSettled
@@ -1491,8 +1544,8 @@ func AddSupplierBillAdjustment(supplierID, billID int, adjustment SupplierBillAd
 		if err := lockForUpdate(tx).Where("id = ? AND supplier_id = ?", billID, supplierID).First(&bill).Error; err != nil {
 			return ErrSupplierBillNotFound
 		}
-		if bill.Status != SupplierBillDraft {
-			return ErrSupplierBillSettled
+		if err := supplierBillEditable(bill.Status); err != nil {
+			return err
 		}
 		adjustment.BillId, adjustment.AmountMicros, adjustment.RateMicros, adjustment.CNYAmountMicros, adjustment.CreatedAt = billID, amount, rate, cny, common.GetTimestamp()
 		if err := tx.Create(&adjustment).Error; err != nil {
@@ -1517,8 +1570,8 @@ func DeleteSupplierBillAdjustment(supplierID, adjustmentID int, operatorIDs ...i
 		if err := lockForUpdate(tx).Where("id = ? AND supplier_id = ?", adjustment.BillId, supplierID).First(&bill).Error; err != nil {
 			return ErrSupplierBillNotFound
 		}
-		if bill.Status != SupplierBillDraft {
-			return ErrSupplierBillSettled
+		if err := supplierBillEditable(bill.Status); err != nil {
+			return err
 		}
 		if err := tx.Delete(&SupplierBillAdjustment{}, adjustmentID).Error; err != nil {
 			return err
@@ -1532,7 +1585,58 @@ func DeleteSupplierBillAdjustment(supplierID, adjustmentID int, operatorIDs ...i
 	})
 }
 
-func ConfirmSupplierBill(supplierID, billID, expectedVersion, operatorID int) error {
+// supplierBillEditable tells whether a bill version may still change: only a draft may.
+func supplierBillEditable(status string) error {
+	switch status {
+	case SupplierBillDraft:
+		return nil
+	case SupplierBillSettling:
+		return ErrSupplierBillSettling
+	default:
+		return ErrSupplierBillSettled
+	}
+}
+
+// supplierSettlementReady checks that a supplier's usage of [start, end) is final: every bound external
+// platform has synced an hour past the end, and every hour of iSelf usage is recorded.
+func supplierSettlementReady(tx *gorm.DB, supplierID int, start, end int64) error {
+	// The month's last external hour is final once a sync an hour past the month end has succeeded.
+	var platforms []string
+	if err := tx.Model(&SupplierChannel{}).Where("supplier_id = ? AND platform <> ?", supplierID, PlatformLocal).Distinct("platform").Pluck("platform", &platforms).Error; err != nil {
+		return err
+	}
+	for _, platform := range platforms {
+		var state ExternalUsageSyncState
+		if err := tx.Where("platform = ?", platform).Limit(1).Find(&state).Error; err != nil {
+			return err
+		}
+		if state.LastSuccessEnd < end+3600 {
+			return ErrSupplierExternalBehind
+		}
+	}
+	// iSelf usage is charged to its applicants, so every hour of the month must be recorded.
+	var localBindings int64
+	if err := tx.Model(&SupplierChannel{}).Where("supplier_id = ? AND platform = ?", supplierID, PlatformLocal).Count(&localBindings).Error; err != nil {
+		return err
+	}
+	if localBindings > 0 {
+		platforms = append(platforms, PlatformLocal)
+	}
+	for _, platform := range platforms {
+		complete, err := iselfSplitComplete(tx, platform, start, end)
+		if err != nil {
+			return err
+		}
+		if !complete {
+			return ErrSupplierIselfBehind
+		}
+	}
+	return nil
+}
+
+// RequestSupplierBillSettlement checks a draft and marks it settling. Allocating a month can take longer
+// than a request may, so SettlePendingSupplierBills does that work in a system task.
+func RequestSupplierBillSettlement(supplierID, billID, expectedVersion, operatorID int) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var bill SupplierBill
 		if err := lockForUpdate(tx).Where("id = ? AND supplier_id = ?", billID, supplierID).First(&bill).Error; err != nil {
@@ -1541,55 +1645,82 @@ func ConfirmSupplierBill(supplierID, billID, expectedVersion, operatorID int) er
 		if bill.Version != expectedVersion {
 			return ErrSupplierBillVersion
 		}
-		if bill.Status != SupplierBillDraft {
-			return ErrSupplierBillSettled
+		if err := supplierBillEditable(bill.Status); err != nil {
+			return err
 		}
 		start, end, err := supplierMonthWindow(bill.BillMonth)
 		if err != nil {
 			return err
 		}
-		// The month's last external hour is final once a sync an hour past the month end has succeeded.
-		var platforms []string
-		if err := tx.Model(&SupplierChannel{}).Where("supplier_id = ? AND platform <> ?", supplierID, PlatformLocal).Distinct("platform").Pluck("platform", &platforms).Error; err != nil {
+		if err := supplierSettlementReady(tx, supplierID, start, end); err != nil {
 			return err
 		}
-		for _, platform := range platforms {
-			var state ExternalUsageSyncState
-			if err := tx.Where("platform = ?", platform).Limit(1).Find(&state).Error; err != nil {
-				return err
-			}
-			if state.LastSuccessEnd < end+3600 {
-				return ErrSupplierExternalBehind
-			}
+		return tx.Model(&SupplierBill{}).Where("id = ? AND version = ?", bill.Id, bill.Version).
+			Updates(map[string]any{"status": SupplierBillSettling, "settling_by": operatorID, "settle_error": "", "updated_at": common.GetTimestamp()}).Error
+	})
+}
+
+// HasSettlingSupplierBills tells whether a requested settlement still waits.
+func HasSettlingSupplierBills() (bool, error) {
+	var count int64
+	err := DB.Model(&SupplierBill{}).Where("status = ?", SupplierBillSettling).Count(&count).Error
+	return count > 0, err
+}
+
+// SettlePendingSupplierBills settles the settling bills, oldest request first, until none is left or ctx
+// ends. A bill that cannot be settled goes back to draft with the reason in settle_error.
+func SettlePendingSupplierBills(ctx context.Context) (settled, failed int, err error) {
+	for ctx.Err() == nil {
+		var bill SupplierBill
+		if err := DB.Where("status = ?", SupplierBillSettling).Order("updated_at, id").Limit(1).Find(&bill).Error; err != nil {
+			return settled, failed, err
 		}
-		// iSelf usage is charged to its applicants, so every hour of the month must be recorded.
-		var localBindings int64
-		if err := tx.Model(&SupplierChannel{}).Where("supplier_id = ? AND platform = ?", supplierID, PlatformLocal).Count(&localBindings).Error; err != nil {
+		if bill.Id == 0 {
+			return settled, failed, nil
+		}
+		cause := settleSupplierBill(bill.Id)
+		if cause == nil {
+			settled++
+			continue
+		}
+		failed++
+		if err := failSupplierBillSettlement(bill, cause); err != nil {
+			return settled, failed, err
+		}
+	}
+	return settled, failed, ctx.Err()
+}
+
+// settleSupplierBill allocates the supplier's usage of the month to one settling bill; a correction
+// supersedes the version settled before it.
+func settleSupplierBill(billID int) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var bill SupplierBill
+		if err := lockForUpdate(tx).Where("id = ? AND status = ?", billID, SupplierBillSettling).Limit(1).Find(&bill).Error; err != nil {
 			return err
 		}
-		if localBindings > 0 {
-			platforms = append(platforms, PlatformLocal)
+		if bill.Id == 0 {
+			// Settled or reset by another runner meanwhile.
+			return nil
 		}
-		for _, platform := range platforms {
-			complete, err := iselfSplitComplete(tx, platform, start, end)
-			if err != nil {
-				return err
-			}
-			if !complete {
-				return ErrSupplierIselfBehind
-			}
-		}
-		usage, err := supplierUsage([]int{supplierID}, start, end, true)
+		start, end, err := supplierMonthWindow(bill.BillMonth)
 		if err != nil {
 			return err
 		}
-		estimate := estimateMicros(usage)
-		if err := tx.Model(&SupplierBill{}).Where("id = ? AND version = ?", bill.Id, bill.Version).Updates(map[string]any{"status": SupplierBillSettled, "estimated_snapshot_micros": estimate, "settled_at": common.GetTimestamp(), "settled_by": operatorID, "updated_at": common.GetTimestamp()}).Error; err != nil {
+		if err := supplierSettlementReady(tx, bill.SupplierId, start, end); err != nil {
+			return err
+		}
+		usage, err := supplierUsage([]int{bill.SupplierId}, start, end, true)
+		if err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		if err := tx.Model(&SupplierBill{}).Where("id = ? AND version = ?", bill.Id, bill.Version).Updates(map[string]any{"status": SupplierBillSettled, "estimated_snapshot_micros": estimateMicros(usage), "settled_at": now, "settled_by": bill.SettlingBy, "settling_by": 0, "updated_at": now}).Error; err != nil {
 			return err
 		}
 		if bill.Version > 1 {
 			var old SupplierBill
-			if err := lockForUpdate(tx).Where("supplier_id = ? AND bill_month = ? AND status = ? AND id <> ?", supplierID, bill.BillMonth, SupplierBillSettled, bill.Id).Order("version DESC").First(&old).Error; err == nil {
+			if err := lockForUpdate(tx).Where("supplier_id = ? AND bill_month = ? AND status = ? AND id <> ?", bill.SupplierId, bill.BillMonth, SupplierBillSettled, bill.Id).Order("version DESC").First(&old).Error; err == nil {
 				if err := tx.Model(&SupplierBill{}).Where("id = ?", old.Id).Updates(map[string]any{"status": SupplierBillSuperseded, "superseded_by": bill.Id}).Error; err != nil {
 					return err
 				}
@@ -1597,24 +1728,54 @@ func ConfirmSupplierBill(supplierID, billID, expectedVersion, operatorID int) er
 				return err
 			}
 		}
-		if err := createSupplierAllocations(tx, bill.Id, usage, bill.CNYAmountMicros); err != nil {
+		var supplier Supplier
+		if err := tx.Unscoped().Select("id, allocation_basis").First(&supplier, bill.SupplierId).Error; err != nil {
+			return err
+		}
+		if err := createSupplierAllocations(tx, bill.Id, usage, bill.CNYAmountMicros, supplier.AllocationBasis); err != nil {
 			return err
 		}
 		params, _ := common.Marshal(map[string]any{"bill_id": bill.Id, "version": bill.Version, "amount": bill.CNYAmountMicros, "currency": bill.Currency, "rate": bill.RateMicros})
-		return AddSupplierOperationLog(tx, supplierID, operatorID, "bill.settle", string(params), "success", bill.Id)
+		return AddSupplierOperationLog(tx, bill.SupplierId, bill.SettlingBy, "bill.settle", string(params), "success", bill.Id)
 	})
 }
 
-func createSupplierAllocations(tx *gorm.DB, billID int, usage []supplierUsageRow, totalMicros int64) error {
+// failSupplierBillSettlement puts a bill that could not be settled back to draft, keeping why.
+func failSupplierBillSettlement(bill SupplierBill, cause error) error {
+	message := cause.Error()
+	// The column holds 1024 characters; a cut multi-byte character is dropped.
+	if len(message) > 1024 {
+		message = strings.ToValidUTF8(message[:1024], "")
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&SupplierBill{}).Where("id = ? AND status = ?", bill.Id, SupplierBillSettling).
+			Updates(map[string]any{"status": SupplierBillDraft, "settling_by": 0, "settle_error": message, "updated_at": common.GetTimestamp()})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		params, _ := common.Marshal(map[string]any{"bill_id": bill.Id, "version": bill.Version, "error": message})
+		return AddSupplierOperationLog(tx, bill.SupplierId, bill.SettlingBy, "bill.settle.failed", string(params), "failed", bill.Id)
+	})
+}
+
+// createSupplierAllocations shares totalMicros over the usage rows by list price or by charged quota
+// (basis), largest remainder first.
+func createSupplierAllocations(tx *gorm.DB, billID int, usage []supplierUsageRow, totalMicros int64, basis string) error {
 	if err := tx.Where("bill_id = ?", billID).Delete(&SupplierBillAllocation{}).Error; err != nil {
 		return err
 	}
 	if len(usage) == 0 {
 		return nil
 	}
+	weight := func(row supplierUsageRow) int64 {
+		if basis == SupplierAllocationList {
+			return max(row.ListQuota, 0)
+		}
+		return max(row.Quota, 0)
+	}
 	sum := int64(0)
 	for _, row := range usage {
-		sum += row.Quota
+		sum += weight(row)
 	}
 	if sum <= 0 {
 		return nil
@@ -1627,7 +1788,7 @@ func createSupplierAllocations(tx *gorm.DB, billID int, usage []supplierUsageRow
 	parts := make([]part, len(usage))
 	distributed := int64(0)
 	for i, row := range usage {
-		exact := decimal.NewFromInt(totalMicros).Mul(decimal.NewFromInt(row.Quota)).Div(decimal.NewFromInt(sum))
+		exact := decimal.NewFromInt(totalMicros).Mul(decimal.NewFromInt(weight(row))).Div(decimal.NewFromInt(sum))
 		floor := exact.IntPart()
 		parts[i] = part{row: row, floor: floor, remainder: exact.Sub(decimal.NewFromInt(floor))}
 		distributed += floor
@@ -1665,6 +1826,7 @@ func createSupplierAllocations(tx *gorm.DB, billID int, usage []supplierUsageRow
 			names[ref] = channel.Name
 		}
 	}
+	allocations := make([]SupplierBillAllocation, 0, len(parts))
 	for _, p := range parts {
 		channelName := names[SupplierChannelRef{Platform: p.row.Platform, ChannelId: p.row.ChannelId}]
 		if channelName == "" {
@@ -1672,11 +1834,10 @@ func createSupplierAllocations(tx *gorm.DB, billID int, usage []supplierUsageRow
 		}
 		estimated := decimal.NewFromInt(p.row.Quota).Div(decimal.NewFromFloat(common.QuotaPerUnit)).Mul(decimal.NewFromFloat(operation_setting.USDExchangeRate)).Mul(decimal.NewFromInt(supplierMicros)).IntPart()
 		source := cmp.Or(p.row.Source, SupplierSourceDirect)
-		if err := tx.Create(&SupplierBillAllocation{BillId: billID, Platform: p.row.Platform, ChannelId: p.row.ChannelId, ChannelName: channelName, UserId: p.row.UserId, Username: p.row.Username, ModelName: p.row.ModelName, Source: source, QuotaMicros: p.row.Quota, EstimatedMicros: estimated, ActualMicros: p.floor, ShareMicros: decimal.NewFromInt(p.row.Quota).Mul(decimal.NewFromInt(supplierMicros)).Div(decimal.NewFromInt(sum)).IntPart(), CreatedAt: now}).Error; err != nil {
-			return err
-		}
+		allocations = append(allocations, SupplierBillAllocation{BillId: billID, Platform: p.row.Platform, ChannelId: p.row.ChannelId, ChannelName: channelName, UserId: p.row.UserId, Username: p.row.Username, ModelName: p.row.ModelName, Source: source, QuotaMicros: p.row.Quota, ListQuotaMicros: p.row.ListQuota, EstimatedMicros: estimated, ActualMicros: p.floor, ShareMicros: decimal.NewFromInt(weight(p.row)).Mul(decimal.NewFromInt(supplierMicros)).Div(decimal.NewFromInt(sum)).IntPart(), CreatedAt: now})
 	}
-	return nil
+	// A month has thousands of user x channel x model rows; one insert each kept the bill locked for long.
+	return tx.CreateInBatches(allocations, 200).Error
 }
 
 // Allocations list this platform's channels first, like the bound channels.

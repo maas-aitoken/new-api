@@ -44,6 +44,31 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelQuotaAlertHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
 	service.RegisterSystemTaskHandler(tokenDailySpendAlertHandler{})
+	service.RegisterSystemTaskHandler(supplierBillSettleHandler{})
+}
+
+// supplierBillSettleHandler settles the supplier bills a confirmation marked settling. The confirm API
+// enqueues it; the schedule only sweeps up a request whose enqueue was lost, so it runs while one waits.
+type supplierBillSettleHandler struct{}
+
+func (supplierBillSettleHandler) Type() string { return model.SystemTaskTypeSupplierBillSettle }
+
+func (supplierBillSettleHandler) Enabled() bool {
+	waiting, err := model.HasSettlingSupplierBills()
+	return err == nil && waiting
+}
+
+func (supplierBillSettleHandler) Interval() time.Duration { return time.Minute }
+
+func (supplierBillSettleHandler) NewPayload() any { return nil }
+
+func (supplierBillSettleHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	settled, failed, err := model.SettlePendingSupplierBills(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]any{"settled": settled, "failed": failed}, err)
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks

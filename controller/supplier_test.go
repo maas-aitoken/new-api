@@ -18,10 +18,12 @@ import (
 // enabled administrator when it is used.
 func TestSupplierFinanceRatiosAPIServesAdministratorsOnly(t *testing.T) {
 	admin, _ := setupAccessTokenAudit(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.Supplier{}, &model.SupplierChannel{}, &model.SupplierBill{}, &model.SupplierBillAdjustment{}, &model.SupplierBillAllocation{}, &model.SupplierOperationLog{}))
-	require.NoError(t, model.DB.Model(admin).Updates(map[string]any{"email": "owner@example.com", "secondary_organization": "Org Two", "tertiary_organization": "Org Three", "team": "Team A"}).Error)
+	require.NoError(t, model.DB.AutoMigrate(&model.Supplier{}, &model.SupplierChannel{}, &model.SupplierBill{}, &model.SupplierBillAdjustment{}, &model.SupplierBillAllocation{}, &model.SupplierOperationLog{},
+		&model.QuotaData{}, &model.ExternalFlowData{}, &model.IselfHourlyUsage{}))
+	require.NoError(t, model.DB.Model(admin).Updates(map[string]any{"email": "owner@example.com", "display_name": "Fixture Owner", "secondary_organization": "Org Two", "tertiary_organization": "Org Three", "team": "Team A"}).Error)
 	router := newAccessTokenTestRouter()
 	router.POST("/api/finance/monthly-ratios", middleware.AdminAuth(), GetSupplierFinanceRatios)
+	router.GET("/api/finance/monthly-report", middleware.AdminAuth(), GetSupplierFinanceReport)
 
 	code := "fixture-gpt"
 	supplier := &model.Supplier{Name: "Fixture GPT", Currency: "USD", FinanceCode: &code}
@@ -79,6 +81,24 @@ func TestSupplierFinanceRatiosAPIServesAdministratorsOnly(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Contains(t, body, `"reason":"CODEC"`)
 
+	// The internal monthly report is a bare array in Cloud's field order: CNY cents, counts as strings.
+	report := func(credential, query string) (int, string) {
+		response := accessTokenRequest(router, "GET", "/api/finance/monthly-report"+query, credential, "", "")
+		return response.Code, response.Body.String()
+	}
+	status, body = report(financeToken, "?month=2026-11")
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, `[{"channel":"fixture-gpt","users":[{"username":"Fixture Owner","email":"owner@example.com","department":"Org Two/Org Three/Team A",`+
+		`"requestTotal":"0","tokenTotal":"0","business":"Org Two","cost":71,"detail":[{"modelName":"gpt-5","requestTotal":"0","tokenTotal":"0","cost":71,`+
+		`"source":"direct","originalCost":71,"remark":"","promptTokens":"0","completionTokens":"0","cacheWriteTokens":"0","cacheReadTokens":"0"}],`+
+		`"originalCost":71,"promptTokens":"0","completionTokens":"0","cacheWriteTokens":"0","cacheReadTokens":"0"}]}]`, body)
+	status, body = report(financeToken, "?month=2026-10")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, `[]`, body)
+	status, body = report(financeToken, "?month=2026-13")
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.JSONEq(t, `{"code":400,"reason":"INVALID_ARGUMENT","message":"month must use YYYY-MM format","metadata":{}}`, body)
+
 	for _, test := range []struct {
 		name, credential, code string
 		status                 int
@@ -88,6 +108,10 @@ func TestSupplierFinanceRatiosAPIServesAdministratorsOnly(t *testing.T) {
 		{"common user session", memberBrowser, "AUTH_INSUFFICIENT_PRIVILEGE", http.StatusForbidden},
 	} {
 		status, body = request(test.credential, `{"month":"2026-11","channel":"fixture-gpt"}`)
+		assert.Equal(t, test.status, status, test.name)
+		assert.Contains(t, body, `"code":"`+test.code+`"`, test.name)
+		assert.NotContains(t, body, "owner@example.com", test.name)
+		status, body = report(test.credential, "?month=2026-11")
 		assert.Equal(t, test.status, status, test.name)
 		assert.Contains(t, body, `"code":"`+test.code+`"`, test.name)
 		assert.NotContains(t, body, "owner@example.com", test.name)
