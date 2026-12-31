@@ -140,7 +140,7 @@ func ListQuotaPlans(c *gin.Context) {
 		return cmp.Or(cmp.Compare(rank(a.TotalAmount), rank(b.TotalAmount)), cmp.Compare(a.Id, b.Id))
 	})
 	common.ApiSuccess(c, gin.H{"plans": options, "manager_max_amount": limit,
-		"locked_reset_max_amount": operation_setting.GetQuotaLockedResetMaxAmount()})
+		"locked_reset_max_amount": operation_setting.GetQuotaResetMaxAmount()})
 }
 
 type quotaMemberUpdateRequest struct {

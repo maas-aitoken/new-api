@@ -1391,7 +1391,7 @@ func (r *SubscriptionPreConsumeRecord) BeforeUpdate(tx *gorm.DB) error {
 	return nil
 }
 
-// maybeResetUserSubscriptionWithPlanTx starts the due period; true when a locked member moved
+// maybeResetUserSubscriptionWithPlanTx starts the due period; true when the member moved
 // to another plan (call forgetSwitchedSubscriptions after the commit).
 func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, plan *SubscriptionPlan, now int64) (bool, error) {
 	if tx == nil || sub == nil || plan == nil {
@@ -1430,7 +1430,7 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 	if err := tx.Save(sub).Error; err != nil {
 		return false, err
 	}
-	return resetLockedQuotaTierTx(tx, sub, plan, lastUsed)
+	return resetQuotaTierTx(tx, sub, plan, lastUsed)
 }
 
 // forgetSwitchedSubscriptions drops the cached plan and group of subscriptions whose plan a
@@ -1576,7 +1576,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	if err != nil {
 		return nil, err
 	}
-	forgetSwitchedSubscriptions(userId, switched, common.LogText("locked quota reset"))
+	forgetSwitchedSubscriptions(userId, switched, common.LogText("quota tier reset"))
 	return returnValue, nil
 }
 
@@ -1648,7 +1648,7 @@ func ResetDueSubscriptions(limit int) (int, error) {
 			return resetCount, err
 		}
 		if moved {
-			forgetSwitchedSubscriptions(subCopy.UserId, []int{subCopy.Id}, common.LogText("locked quota reset"))
+			forgetSwitchedSubscriptions(subCopy.UserId, []int{subCopy.Id}, common.LogText("quota tier reset"))
 		}
 	}
 	return resetCount, nil

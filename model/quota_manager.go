@@ -356,9 +356,9 @@ func userQuotaLocked(tx *gorm.DB, userId int) (bool, error) {
 	return policy.Locked, err
 }
 
-// lockedResetQuotaTier is a locked member's next-period tier: the smallest enabled tier within
-// limit covering last period's spend, else the largest; nil keeps the tier (never raises).
-func lockedResetQuotaTier(plans []SubscriptionPlan, currentTotal int64, lastUsed int64, limit int64) *SubscriptionPlan {
+// resetQuotaTier is a member's next-period tier: the smallest enabled tier within limit
+// covering need, else the largest; nil keeps the tier (never raises).
+func resetQuotaTier(plans []SubscriptionPlan, currentTotal int64, need int64, limit int64) *SubscriptionPlan {
 	var covering, largest *SubscriptionPlan
 	for i := range plans {
 		plan := &plans[i]
@@ -368,7 +368,7 @@ func lockedResetQuotaTier(plans []SubscriptionPlan, currentTotal int64, lastUsed
 		if largest == nil || plan.TotalAmount > largest.TotalAmount {
 			largest = plan
 		}
-		if plan.TotalAmount >= lastUsed && (covering == nil || plan.TotalAmount < covering.TotalAmount) {
+		if plan.TotalAmount >= need && (covering == nil || plan.TotalAmount < covering.TotalAmount) {
 			covering = plan
 		}
 	}
@@ -382,22 +382,32 @@ func lockedResetQuotaTier(plans []SubscriptionPlan, currentTotal int64, lastUsed
 	return target
 }
 
-// resetLockedQuotaTierTx moves a locked member down at the monthly reset; true when the plan
-// changed. plan is the subscription's plan before.
-func resetLockedQuotaTierTx(tx *gorm.DB, sub *UserSubscription, plan *SubscriptionPlan, lastUsed int64) (bool, error) {
-	limit := operation_setting.GetQuotaLockedResetMaxAmount()
-	if limit <= 0 {
+// resetQuotaTierTx moves a member down at the monthly reset; true when the plan changed. plan
+// is the subscription's plan before. A locked member gets the tier covering last period's spend
+// and is told, since usage pauses there. Anyone else gets a quarter more than that spend, like
+// the initial tier seeding, so a normal month stays under the 80% reminder; their unlimited
+// tier is kept and the drop is not told, since a used-up tier still rises automatically.
+func resetQuotaTierTx(tx *gorm.DB, sub *UserSubscription, plan *SubscriptionPlan, lastUsed int64) (bool, error) {
+	limit := operation_setting.GetQuotaResetMaxAmount()
+	if limit <= 0 || !operation_setting.IsQuotaTierEnabled() {
 		return false, nil
 	}
 	locked, err := userQuotaLocked(tx, sub.UserId)
-	if err != nil || !locked {
+	if err != nil {
 		return false, err
+	}
+	need := lastUsed
+	if !locked {
+		if sub.AmountTotal <= 0 {
+			return false, nil
+		}
+		need = lastUsed + lastUsed/4
 	}
 	var plans []SubscriptionPlan
 	if err := tx.Where("enabled = ?", true).Find(&plans).Error; err != nil {
 		return false, err
 	}
-	target := lockedResetQuotaTier(plans, sub.AmountTotal, lastUsed, limit)
+	target := resetQuotaTier(plans, sub.AmountTotal, need, limit)
 	if target == nil {
 		return false, nil
 	}
@@ -405,6 +415,9 @@ func resetLockedQuotaTierTx(tx *gorm.DB, sub *UserSubscription, plan *Subscripti
 	fromAmount := sub.AmountTotal
 	if _, err := switchSubscriptionPlanTx(tx, sub, plan, target); err != nil {
 		return false, err
+	}
+	if !locked {
+		return true, nil
 	}
 	notice := SubscriptionTierDropNotice{UserId: sub.UserId, UserSubscriptionId: sub.Id, PlanId: target.Id,
 		FromAmount: fromAmount, ToAmount: target.TotalAmount, LastUsed: lastUsed, CreatedAt: common.GetTimestamp()}
