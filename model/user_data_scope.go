@@ -362,6 +362,8 @@ type UsageViewerScope struct {
 	// Filters the console preselects; nil leaves them open.
 	DefaultBusinessUnit *string
 	DefaultDepartment   *string
+	// AllBusinessUnits: every business unit is granted or headed as a whole (UserIDs then lists everyone).
+	AllBusinessUnits bool
 }
 
 // GetUsageViewerScope adds the department the viewer heads (is_charge) to the permission settings;
@@ -431,8 +433,13 @@ func GetUsageViewerScope(viewerId int) (*UsageViewerScope, error) {
 	pairs := make(map[orgPair]bool)
 	units := make(map[string]bool)
 	wholeUnit := false
+	allUnitsCovered, anyUnit := true, false
 	for _, person := range people {
 		path := normalizeOrgPath(person.OrgStr)
+		if unit, _, _ := strings.Cut(path, "/"); unit != "" {
+			anyUnit = true
+			allUnitsCovered = allUnitsCovered && orgPathCovered(unit, unitRoots)
+		}
 		if !picked[person.Id] && !orgPathCovered(path, roots) {
 			continue
 		}
@@ -441,6 +448,7 @@ func GetUsageViewerScope(viewerId int) (*UsageViewerScope, error) {
 		units[person.BusinessUnit] = true
 		wholeUnit = wholeUnit || orgPathCovered(path, unitRoots)
 	}
+	scope.AllBusinessUnits = anyUnit && allUnitsCovered
 
 	if len(units) != 1 {
 		return scope, nil

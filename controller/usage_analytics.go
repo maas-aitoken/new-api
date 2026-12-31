@@ -242,6 +242,11 @@ func GetUsageDataScope(c *gin.Context) {
 			scope = &model.UsageViewerScope{UserIDs: []int{c.GetInt("id")}}
 		}
 	}
+	financeExport, err := usageFinanceExportAllowed(c, scope)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	common.ApiSuccess(c, gin.H{
 		"all_users":             scope.UserIDs == nil,
 		"user_count":            len(scope.UserIDs),
@@ -249,7 +254,90 @@ func GetUsageDataScope(c *gin.Context) {
 		"default_department":    scope.DefaultDepartment,
 		// The own-usage endpoints narrow by token_id and iself; an older new-api has no such flag.
 		"self_filters": true,
+		// The export may add the usage details sheet (GET /api/data/usage-detail).
+		"finance_export": financeExport,
 	})
+}
+
+// usageFinanceExportAllowed: administrators, accounts granted finance export in the permission
+// settings, and viewers of the whole company or of every business unit get the usage details.
+func usageFinanceExportAllowed(c *gin.Context, scope *model.UsageViewerScope) (bool, error) {
+	if c.GetInt("role") >= common.RoleAdminUser || scope.UserIDs == nil || scope.AllBusinessUnits {
+		return true, nil
+	}
+	return model.IsFinanceExporter(c.GetInt("id"))
+}
+
+// GetUsageDetail is the usage details sheet of the export: per person, platform, model, channel and
+// source, with the supplier of the channel. `month` reads a bill month with its settled shares instead
+// of the timestamps; `self=1` keeps the caller's own usage.
+func GetUsageDetail(c *gin.Context) {
+	scope, maxDays, err := usageViewerScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	allowed, err := usageFinanceExportAllowed(c, scope)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !allowed {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("You are not allowed to export the usage details"))
+		return
+	}
+	month := strings.TrimSpace(c.Query("month"))
+	var start, end int64
+	if month != "" {
+		if start, end, err = model.UsageBillMonthWindow(month); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		settled, err := model.UsageBillMonthSettled(month)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if !settled {
+			common.ApiErrorT(c, "The month is not billed yet")
+			return
+		}
+	} else {
+		var ok bool
+		if start, end, ok = parseUsageAnalyticsRange(c, maxDays); !ok {
+			return
+		}
+	}
+	userIDs, err := usageUserFilter(c, scope)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if c.Query("self") == "1" {
+		userIDs = []int{c.GetInt("id")}
+	}
+	platform := usagePlatformFromQuery(c)
+	platforms := []string{platform}
+	if platform == "all" {
+		configs, err := service.LoadExternalPlatformConfigs()
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		platforms = []string{model.PlatformLocal}
+		for _, config := range configs {
+			platforms = append(platforms, config.Name)
+		}
+	}
+	rows, err := model.GetUsageDetail(model.UsageDetailParams{
+		Start: start, End: end, ModelName: c.Query("model"), Org: usageOrgFilterFromQuery(c), UserIDs: userIDs,
+		Platforms: platforms, Month: month, AllPlatforms: platform == "all",
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"rows": rows})
 }
 
 func GetUsageOrgOptions(c *gin.Context) {

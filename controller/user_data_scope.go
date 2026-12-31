@@ -178,3 +178,45 @@ func deleteDataGrant(c *gin.Context, grant model.DataGrant) {
 	}
 	common.ApiSuccess(c, nil)
 }
+
+// ListFinanceExporters pages the accounts granted finance export.
+func ListFinanceExporters(c *gin.Context) {
+	pageInfo := common.GetPageQuery(c)
+	exporters, total, err := model.ListFinanceExporters(c.Query("keyword"), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(exporters)
+	common.ApiSuccess(c, pageInfo)
+}
+
+// AddFinanceExporters grants finance export to `user_ids`.
+func AddFinanceExporters(c *gin.Context) {
+	var req struct {
+		UserIds []int `json:"user_ids"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if err := model.AddFinanceExporters(req.UserIds, c.GetInt("id")); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, nil)
+}
+
+func RemoveFinanceExporter(c *gin.Context) {
+	userId, err := strconv.Atoi(c.Param("user_id"))
+	if err != nil || userId <= 0 {
+		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
+	if err := model.RemoveFinanceExporter(userId); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, nil)
+}

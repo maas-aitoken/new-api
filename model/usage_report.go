@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 var ErrUsageBillMonth = errors.New("Invalid bill month")
@@ -139,36 +140,54 @@ func GetUsageBillReport(params UsageAnalyticsParams, platforms []string, month s
 		entries = append(entries, usageReportEntry{row: share.UsageAnalyticsUserAttributes.row(share.UserID, share.Username, share.ModelName), actual: share.Actual})
 	}
 
-	if account := SupplierCostDiffAccount(); allPlatforms && account != "" {
-		var adjustments []SupplierBillAdjustment
-		if err := DB.Where("bill_id IN (?)", settledBills).Find(&adjustments).Error; err != nil {
+	if allPlatforms {
+		diff, err := usageBillCostDiff(params, settledBills)
+		if err != nil {
 			return nil, err
 		}
-		total := int64(0)
-		for _, adjustment := range adjustments {
-			if adjustment.Type == SupplierAdjustmentCredit {
-				total -= adjustment.CNYAmountMicros
-			} else {
-				total += adjustment.CNYAmountMicros
-			}
-		}
-		if total != 0 {
-			var owner User
-			if err := DB.Unscoped().Where("LOWER(email) = ? OR username = ?", strings.ToLower(account), account).Order("id").Limit(1).Find(&owner).Error; err != nil {
-				return nil, err
-			}
-			visible := params.UserID == 0 && params.UserIDs == nil
-			if owner.Id > 0 {
-				visible = (params.UserID == 0 || params.UserID == owner.Id) && (params.UserIDs == nil || slices.Contains(params.UserIDs, owner.Id))
-			}
-			if visible && params.Org.Matches(owner.SecondaryOrganization, owner.TertiaryOrganization, owner.Team) {
-				attributes := UsageAnalyticsUserAttributes{DisplayName: owner.DisplayName, Email: owner.Email,
-					BusinessUnit: owner.SecondaryOrganization, Department: owner.TertiaryOrganization, Team: owner.Team}
-				entries = append(entries, usageReportEntry{row: attributes.row(owner.Id, cmp.Or(owner.Username, account), supplierCostDiffModel), actual: total})
-			}
+		if diff != nil {
+			entries = append(entries, *diff)
 		}
 	}
 	return buildUsageReport(entries, true), nil
+}
+
+// usageBillCostDiff is the net adjustment of the settled bills as the "cost-diff" model of
+// SupplierCostDiffAccount; nil while the account is unset, the net is zero or params cannot see it.
+func usageBillCostDiff(params UsageAnalyticsParams, settledBills *gorm.DB) (*usageReportEntry, error) {
+	account := SupplierCostDiffAccount()
+	if account == "" {
+		return nil, nil
+	}
+	var adjustments []SupplierBillAdjustment
+	if err := DB.Where("bill_id IN (?)", settledBills).Find(&adjustments).Error; err != nil {
+		return nil, err
+	}
+	total := int64(0)
+	for _, adjustment := range adjustments {
+		if adjustment.Type == SupplierAdjustmentCredit {
+			total -= adjustment.CNYAmountMicros
+		} else {
+			total += adjustment.CNYAmountMicros
+		}
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	var owner User
+	if err := DB.Unscoped().Where("LOWER(email) = ? OR username = ?", strings.ToLower(account), account).Order("id").Limit(1).Find(&owner).Error; err != nil {
+		return nil, err
+	}
+	visible := params.UserID == 0 && params.UserIDs == nil
+	if owner.Id > 0 {
+		visible = (params.UserID == 0 || params.UserID == owner.Id) && (params.UserIDs == nil || slices.Contains(params.UserIDs, owner.Id))
+	}
+	if !visible || !params.Org.Matches(owner.SecondaryOrganization, owner.TertiaryOrganization, owner.Team) {
+		return nil, nil
+	}
+	attributes := UsageAnalyticsUserAttributes{DisplayName: owner.DisplayName, Email: owner.Email,
+		BusinessUnit: owner.SecondaryOrganization, Department: owner.TertiaryOrganization, Team: owner.Team}
+	return &usageReportEntry{row: attributes.row(owner.Id, cmp.Or(owner.Username, account), supplierCostDiffModel), actual: total}, nil
 }
 
 // UsageAnalyticsUserAttributes are the account columns of usageUserAttributesSelect.

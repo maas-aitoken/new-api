@@ -15,8 +15,9 @@ type QuotaTierSetting struct {
 	ManagersEnabled bool `json:"managers_enabled"`
 	// ManagerMaxAmount is the largest tier quota a non-admin manager may set; 0 = no limit.
 	ManagerMaxAmount int64 `json:"manager_max_amount"`
-	// LockedResetMaxAmount caps the tier a locked member drops to at each monthly reset; 0 keeps the tier.
-	LockedResetMaxAmount int64 `json:"locked_reset_max_amount"`
+	// ResetMaxAmount caps the tier everyone drops to at each monthly reset; 0 keeps the tier.
+	// The key predates the rule covering members who are not locked.
+	ResetMaxAmount int64 `json:"locked_reset_max_amount"`
 	// ExcludedManagerEmails never manage quotas nor appear as a contact; comma or newline separated.
 	ExcludedManagerEmails string `json:"excluded_manager_emails"`
 	// ConsoleURL is the MaaS console address linked from notices to quota managers.
@@ -47,13 +48,13 @@ func GetQuotaManagerMaxAmount() int64 {
 	return max(quotaTierSetting.ManagerMaxAmount, 0)
 }
 
-func GetQuotaLockedResetMaxAmount() int64 {
-	return max(quotaTierSetting.LockedResetMaxAmount, 0)
+func GetQuotaResetMaxAmount() int64 {
+	return max(quotaTierSetting.ResetMaxAmount, 0)
 }
 
-// SetQuotaLockedResetMaxAmount is for tests.
-func SetQuotaLockedResetMaxAmount(amount int64) {
-	quotaTierSetting.LockedResetMaxAmount = amount
+// SetQuotaResetMaxAmount is for tests.
+func SetQuotaResetMaxAmount(amount int64) {
+	quotaTierSetting.ResetMaxAmount = amount
 }
 
 // QuotaManagerExcluded matches the email case-insensitively.

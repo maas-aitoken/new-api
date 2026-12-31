@@ -127,6 +127,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/data-scopes/:manager_id":             accessTokenScopeRule("user:read"),
 	"PUT /api/user/data-scopes/:manager_id":             accessTokenScopeRule("user:write"),
 	"DELETE /api/user/data-scopes/:manager_id":          accessTokenScopeRule("user:write"),
+	"GET /api/user/finance-exporters":                   accessTokenScopeRule("user:read"),
+	"POST /api/user/finance-exporters":                  accessTokenScopeRule("user:write"),
+	"DELETE /api/user/finance-exporters/:user_id":       accessTokenScopeRule("user:write"),
 	"GET /api/user/quota-managers":                      accessTokenScopeRule("user:read"),
 	"GET /api/user/quota-managers/:manager_id":          accessTokenScopeRule("user:read"),
 	"PUT /api/user/quota-managers/:manager_id":          accessTokenScopeRule("user:write"),
@@ -303,6 +306,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 
 	// router/api-router.go: /api/finance, read by finance systems with an administrator's token.
 	"POST /api/finance/monthly-ratios": accessTokenScopeRule("finance:read"),
+	"GET /api/finance/monthly-report":  accessTokenScopeRule("finance:read"),
 
 	// router/api-router.go: /api/redemption
 	"GET /api/redemption/":           accessTokenScopeRule("redemption:read"),
@@ -353,6 +357,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/data/platforms":            accessTokenScopeRule("usage:read"),
 	"GET /api/data/analytics":            accessTokenUsageViewerRule,
 	"GET /api/data/analytics/self":       accessTokenScopeRule("usage:read"),
+	"GET /api/data/usage-detail":         accessTokenUsageViewerRule,
 	"GET /api/data/org-options":          accessTokenUsageViewerRule,
 	"GET /api/data/iself":                accessTokenScopeRule("dashboard:read"),
 	"GET /api/data/iself/self":           accessTokenScopeRule("usage:read"),
